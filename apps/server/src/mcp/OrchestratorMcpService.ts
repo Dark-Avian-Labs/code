@@ -195,7 +195,6 @@ import {
   threadNotFound,
   validateThreadWaitTimeoutMs,
 } from "./threadAccess.ts";
-import { withoutControlCharacters } from "@t3tools/shared/controlCharacters";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -1626,9 +1625,7 @@ function timelineItem(input: {
   const { item } = input.row;
   const itemText = turnItemText(item);
   const text =
-    itemText === null
-      ? null
-      : withoutControlCharacters(withoutWebhookUrlToken(itemText + input.pastedTextSources));
+    itemText === null ? null : withoutWebhookUrlToken(itemText + input.pastedTextSources);
   const offset = textPageStart(text, input.textOffset ?? 0);
   const end = textPageEnd(text, offset, input.maxChars);
   const textTruncated = text !== null && text.length > end;

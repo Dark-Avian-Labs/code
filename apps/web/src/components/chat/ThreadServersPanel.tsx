@@ -43,7 +43,6 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
-import { visibleRowCount } from "./visibleRowCount";
 
 const SERVER_PAGE_COUNT = 4;
 
@@ -101,10 +100,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
   if (servers.length === 0) return null;
   const externalClickLabel = isMacPlatform(navigator.platform) ? "⌘-click" : "Ctrl-click";
   const threadRef = scopeThreadRef(props.environmentId, props.threadId);
-  const initialCount = visibleRowCount(servers.length, SERVER_PAGE_COUNT);
-  const shownCount = visibleRowCount(servers.length, visibleCount);
-  const hiddenCount = servers.length - shownCount;
-  const nextCount = visibleRowCount(servers.length, shownCount + SERVER_PAGE_COUNT) - shownCount;
+  const hiddenCount = Math.max(0, servers.length - visibleCount);
 
   const reportFailure = (title: string, error: unknown) => {
     toastManager.add(
@@ -192,7 +188,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
       title={gt({ context: "thread details section: running dev servers" })`Servers`}
     >
       <ul className="m-0 list-none p-0">
-        {servers.slice(0, shownCount).map((server, index) => {
+        {servers.slice(0, visibleCount).map((server, index) => {
           const key = serverKey(server);
           const stoppable = canStop && supportsStop && server.pid !== null;
           const forward = findPortForward(forwards, props.environmentId, server.port);
@@ -335,7 +331,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
           );
         })}
       </ul>
-      {initialCount < servers.length ? (
+      {servers.length > SERVER_PAGE_COUNT ? (
         <ThreadDetailsControl
           variant="ghost"
           size="sm"
@@ -353,7 +349,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
           )}
           {hiddenCount > 0 ? (
             <T>
-              Show <Var>{nextCount}</Var> more
+              Show <Var>{Math.min(hiddenCount, SERVER_PAGE_COUNT)}</Var> more
             </T>
           ) : (
             <T>Show less</T>

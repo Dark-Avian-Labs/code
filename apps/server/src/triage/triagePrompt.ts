@@ -1,8 +1,6 @@
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 
-/** Keep TRIAGE_PLAYBOOK byte-identical to .github/triage/PLAYBOOK.md after unescaping backticks and backslashes. */
-
-export const TRIAGE_PLAYBOOK = `# DAL Code triage playbook
+const TRIAGE_PLAYBOOK = `# DAL Code triage playbook
 
 You are a support engineer for DAL Code (https://github.com/pingdotgg/t3code), working
 inside a coding-agent session on the machine of a user whose install is misbehaving:

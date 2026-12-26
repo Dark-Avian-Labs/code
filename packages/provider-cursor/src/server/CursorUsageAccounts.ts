@@ -1,5 +1,4 @@
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { ProviderUsageScan } from "@t3tools/provider-core/server/usage";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -30,12 +29,8 @@ import {
 } from "./accountCache.ts";
 import * as CursorAccountReader from "./CursorAccountReader.ts";
 import { readStoredCursorApiKey } from "./credentialStore.ts";
-import { makeCursorLocalSdkUsageReader } from "./localSdkUsage.ts";
 
 const CURSOR_ACCOUNT_READ_ERROR = "Cursor account usage could not be read.";
-const CURSOR_ACCOUNT_STALE_ERROR = "Cursor has not reported your recent usage history.";
-/** How far this machine's clock may run ahead of Cursor's before a run counts twice. */
-const CURSOR_CLOCK_SKEW_MS = 60_000;
 
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
@@ -52,8 +47,6 @@ export class CursorUsageAccounts extends Context.Service<
       readonly windowStartMs: number;
       readonly retentionCutoffMs: number;
       readonly awaitRefresh: boolean;
-      readonly fromMemory?: boolean;
-      readonly maxStaleMs?: number;
     }) => Effect.Effect<ReadonlyArray<ProviderUsageScan>>;
     readonly awaitPersisted: Effect.Effect<void>;
   }
@@ -64,7 +57,6 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
   const accountReader = yield* CursorAccountReader.CursorAccountReader;
-  const readLocalSdkUsage = yield* makeCursorLocalSdkUsageReader;
   const digest = yield* Digest.Digest;
 
   const cachePath = path.join(host.paths.stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
@@ -169,16 +161,7 @@ const make = Effect.gen(function* () {
         retentionStartMs,
       );
       caches.set(credentialKey, merged.cache);
-      const { usageSinceMs } = result;
-      // Cursor's usage-events RPC can stop returning recent events while the cycle shows usage.
-      if (
-        usageSinceMs !== undefined &&
-        !merged.cache.records.some((record) => record.timestampMs >= usageSinceMs)
-      ) {
-        failures.set(credentialKey, { atMs: nowMs, error: CURSOR_ACCOUNT_STALE_ERROR });
-      } else {
-        failures.delete(credentialKey);
-      }
+      failures.delete(credentialKey);
       if (merged.changed) cacheDirty = true;
       yield* schedulePersist;
       if (merged.cache.sinceMs <= retentionStartMs && merged.cache.untilMs >= nowMs) break;
@@ -284,14 +267,7 @@ const make = Effect.gen(function* () {
   });
 
   const scan: CursorUsageAccounts["Service"]["scan"] = Effect.fn("CursorUsageAccounts.scan")(
-    function* ({
-      instances,
-      windowStartMs,
-      retentionCutoffMs,
-      awaitRefresh,
-      fromMemory = false,
-      maxStaleMs = 0,
-    }) {
+    function* ({ instances, windowStartMs, retentionCutoffMs, awaitRefresh }) {
       const apiKeys = yield* Effect.forEach(instances, ({ instanceId, environment }) =>
         environment.CURSOR_API_KEY?.trim()
           ? Effect.succeed(environment.CURSOR_API_KEY.trim())
@@ -326,50 +302,7 @@ const make = Effect.gen(function* () {
             byAccount.set(source.dir, source);
           }
         }
-        // Cursor's account history can stop short of the present or come back empty. The SDK's
-        // own store on this machine covers what came after the newest event Cursor returned;
-        // its runs name no account and Cursor's events name no run, so time is the only join.
-        let accountHistoryEndMs = Number.NEGATIVE_INFINITY;
-        for (const source of sources) {
-          for (const record of source?.files?.flatMap((file) => file.records) ?? []) {
-            if (record.timestampMs > accountHistoryEndMs) accountHistoryEndMs = record.timestampMs;
-          }
-        }
-        const localStartMs = Math.max(windowStartMs, accountHistoryEndMs + CURSOR_CLOCK_SKEW_MS);
-        const windows = (yield* HostProcess.Platform) === "win32";
-        const hostHome = yield* HostProcess.HomeDirectory;
-        const projectsDirs = new Set(
-          instances.flatMap(({ environment }, index) =>
-            apiKeys[index] === undefined
-              ? []
-              : [
-                  path.join(
-                    (windows ? environment.USERPROFILE : environment.HOME)?.trim() || hostHome,
-                    ".cursor",
-                    "projects",
-                  ),
-                ],
-          ),
-        );
-        const localSources = yield* Effect.forEach(
-          projectsDirs,
-          (projectsDir) =>
-            readLocalSdkUsage({ projectsDir, fromMemory, maxStaleMs }).pipe(
-              Effect.map((stores) => {
-                const files = stores.flatMap((store) => {
-                  const records = store.records.filter(
-                    (record) => record.timestampMs >= localStartMs,
-                  );
-                  return records.length === 0 ? [] : [{ path: store.path, records }];
-                });
-                return files.length === 0
-                  ? []
-                  : [{ dir: projectsDir, files, status: "ok" } satisfies ProviderUsageScan];
-              }),
-            ),
-          { concurrency: 2 },
-        );
-        return [...byAccount.values(), ...localSources.flat()];
+        return [...byAccount.values()];
       }
       return [];
     },

@@ -7,7 +7,6 @@ import { useEffect, useRef, useState } from "react";
 
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { requestMicrophone } from "../../speech/requestMicrophone";
-import { createSilentAudioContext } from "../../speech/silentAudioContext";
 import workletUrl from "../../speech/pcmWorklet.ts?worker&url";
 import { VoiceWaveform } from "../chat/VoiceInputPill";
 import { cn } from "../../lib/utils";
@@ -153,7 +152,7 @@ export function MicrophoneTest({
           { once: true },
         );
       }
-      const context = createSilentAudioContext();
+      const context = new AudioContext();
       current.context = context;
       await context.audioWorklet.addModule(workletUrl);
       if (capture.current !== current) return;
