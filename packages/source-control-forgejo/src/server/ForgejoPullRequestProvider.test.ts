@@ -1,8 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as TestClock from "effect/testing/TestClock";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 import * as ForgejoCli from "./ForgejoCli.ts";
@@ -81,7 +79,6 @@ const fastForwardOnlyProvider = (
   writes: Array<{ path: string; body: unknown; method?: string }>,
   mergeSettings: object = fastForwardOnlySettings,
   timeline: ReadonlyArray<{ type: string } | null> = [],
-  viewerDenied = false,
 ) =>
   ForgejoPullRequestProvider.make.pipe(
     Effect.provide(
@@ -100,17 +97,7 @@ const fastForwardOnlyProvider = (
           }
           switch (path) {
             case "user":
-              return viewerDenied
-                ? Effect.fail(
-                    new ForgejoCli.ForgejoCliError({
-                      command: "gt",
-                      cwd: input.cwd,
-                      reason: "forbidden",
-                      httpStatus: 403,
-                      detail: "Forgejo denied access.",
-                    }),
-                  )
-                : reply({ login: "maria" });
+              return reply({ login: "maria" });
             case "repos/maria/project":
               return reply({
                 full_name: "maria/project",
@@ -157,15 +144,6 @@ it.effect("offers a fast-forward merge on a repository that only allows fast-for
       (method) => detail.mergeCapabilities[method],
     );
     assert.deepStrictEqual(allowed, ["fast-forward"]);
-  }),
-);
-
-// A token scoped to repositories and issues reads pull requests but not `GET /user`.
-it.effect("reads pull request detail with a token that cannot read its own user", () =>
-  Effect.gen(function* () {
-    const provider = yield* fastForwardOnlyProvider([], fastForwardOnlySettings, [], true);
-    const detail = yield* provider.getChangeRequest(fastForwardOnly);
-    assert.strictEqual(detail.headSha, "head-sha");
   }),
 );
 
@@ -362,158 +340,167 @@ it.effect("lists organization labels after repository labels, tolerating a perso
   }),
 );
 
-it.effect("retries a merge Forgejo refuses while it is still computing mergeability", () =>
+it.effect("drafts and readies a pull request through Forgejo's WIP title prefix", () =>
   Effect.gen(function* () {
-    const merges: Array<string> = [];
-    const provider = yield* ForgejoPullRequestProvider.make.pipe(
-      Effect.provide(
-        Layer.mock(ForgejoCli.ForgejoCli)({
-          api: (input) => {
-            if (input.method === "POST") {
-              merges.push(input.path);
-              // Forgejo's answer while a pull request's status is still "checking".
-              return merges.length === 1
-                ? Effect.fail(
-                    new ForgejoCli.ForgejoCliError({
-                      command: "fj",
-                      cwd: "/forgejo",
-                      httpStatus: 405,
-                      detail:
-                        'Forgejo API request failed (HTTP 405): {"message":"Please try again later"}',
-                    }),
-                  )
-                : Effect.succeed(TestSourceControlHost.processOutput(""));
-            }
-            return Effect.succeed(
-              TestSourceControlHost.processOutput(
-                JSON.stringify(
-                  input.path === "repos/maria/project"
-                    ? { full_name: "maria/project", permissions: { push: true, admin: true } }
-                    : {},
-                ),
-              ),
-            );
-          },
+    const pullResponse = (title: string, draft?: boolean) =>
+      TestSourceControlHost.processOutput(
+        JSON.stringify({
+          number: 3,
+          title,
+          ...(draft === undefined ? {} : { draft }),
+          body: "",
+          html_url: "https://forge.example:3000/maria/project/pulls/3",
+          user: { login: "maria" },
+          state: "open",
+          merged: false,
+          head: { ref: "feature", sha: "head-sha", repo: null },
+          base: { ref: "main", sha: "base-sha", repo: null },
+          created_at: "2026-10-12T00:00:00Z",
+          updated_at: "2026-10-12T00:00:00Z",
+          closed_at: null,
+          merged_at: null,
+          labels: [],
         }),
-      ),
-    );
-    const fiber = yield* Effect.forkChild(
-      provider.runAction({ ...fastForwardOnly, action: "merge", mergeMethod: "merge" }),
-    );
-    yield* TestClock.adjust("1 minute");
-    yield* Fiber.join(fiber);
-    assert.deepStrictEqual(merges, [
-      "repos/maria/project/pulls/3/merge",
-      "repos/maria/project/pulls/3/merge",
-    ]);
-  }),
-);
+      );
+    const makeProvider = (
+      api: (
+        input: ForgejoCli.ForgejoApiInput,
+      ) => Effect.Effect<ReturnType<typeof TestSourceControlHost.processOutput>>,
+    ) =>
+      ForgejoPullRequestProvider.make.pipe(
+        Effect.provide(Layer.mock(ForgejoCli.ForgejoCli)({ api })),
+      );
 
-const actionsProvider = (
-  calls: Array<string>,
-  answer: (path: string) => Effect.Effect<string, ForgejoCli.ForgejoCliError>,
-) =>
-  ForgejoPullRequestProvider.make.pipe(
-    Effect.provide(
-      Layer.mock(ForgejoCli.ForgejoCli)({
-        api: (input) => {
-          calls.push(`${input.method ?? "GET"} ${input.path}`);
-          return answer(input.path).pipe(Effect.map(TestSourceControlHost.processOutput));
-        },
-      }),
-    ),
-  );
-const actionsRepo = { cwd: "/forgejo", repository: "maria/project", host: "forge.example:3000" };
-// Forgejo links a job's status to `actions/runs/{run number}/jobs/{index}`, the index in id order.
-const actionsAnswer = (path: string) =>
-  Effect.succeed(
-    path === "repos/maria/project/actions/runs?run_number=7"
-      ? JSON.stringify({ workflow_runs: [{ id: 41 }], total_count: 1 })
-      : path === "repos/maria/project/actions/runs/41/jobs"
-        ? JSON.stringify([{ id: 902 }, { id: 901 }])
-        : path === "repos/maria/project/actions/jobs/902/logs"
-          ? "setting up\nfirst-line\nboom-marker\nJob 'bad' failed\n"
-          : "",
-  );
-
-it.effect("reads the log of a failed Forgejo Actions job", () =>
-  Effect.gen(function* () {
-    const calls: Array<string> = [];
-    const provider = yield* actionsProvider(calls, actionsAnswer);
-    const logs = yield* provider.getCheckLogs!({
-      ...actionsRepo,
-      tailLines: 2,
-      checks: [
-        {
-          name: "/ bad (pull_request)",
-          url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/1",
-        },
-      ],
+    let title = "Add the relay";
+    let draft: boolean | undefined;
+    const patches: Array<unknown> = [];
+    const provider = yield* makeProvider((input) => {
+      assert.strictEqual(input.path, "repos/maria/project/pulls/3");
+      if (input.method === "PATCH") {
+        patches.push(input.body);
+        title = (input.body as { title: string }).title;
+      }
+      return Effect.succeed(pullResponse(title, draft));
     });
-    assert.deepStrictEqual(logs, [
-      {
-        name: "/ bad (pull_request)",
-        url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/1",
-        log: "boom-marker\nJob 'bad' failed",
-        truncated: true,
-        detail: null,
-      },
-    ]);
-  }),
-);
+    assert.includeMembers([...provider.capabilities.actions], ["draft", "ready"]);
+    const pr = {
+      cwd: "/forgejo",
+      repository: "maria/project",
+      host: "forge.example:3000",
+      number: 3,
+    };
 
-it.effect("re-runs a finished Forgejo Actions job and explains what it cannot re-run", () =>
-  Effect.gen(function* () {
-    const calls: Array<string> = [];
-    const provider = yield* actionsProvider(calls, actionsAnswer);
-    const reruns = yield* provider.rerunChecks!({
-      ...actionsRepo,
-      checks: [
-        { name: "ok", url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/0" },
-        { name: "external", url: "https://ci.example/builds/7" },
-        {
-          name: "elsewhere",
-          url: "https://other.example/maria/project/actions/runs/7/jobs/0",
-        },
-      ],
-    });
-    assert.deepStrictEqual(reruns, [
-      { name: "ok", rerun: true, detail: null },
-      {
-        name: "external",
-        rerun: false,
-        detail: "This check is not a Forgejo Actions job, so it cannot be re-run from here.",
-      },
-      {
-        name: "elsewhere",
-        rerun: false,
-        detail: "This check is not a Forgejo Actions job, so it cannot be re-run from here.",
-      },
-    ]);
-    assert.strictEqual(calls.filter((call) => call.startsWith("POST")).length, 1);
-    assert.include(calls, "POST repos/maria/project/actions/jobs/901/rerun");
+    const drafted = yield* provider.runAction({ ...pr, action: "draft" });
+    assert.strictEqual(drafted?.title, "WIP: Add the relay");
+    assert.strictEqual(drafted?.isDraft, true);
+    yield* provider.runAction({ ...pr, action: "draft" });
 
-    // Forgejo 16 and earlier have no job re-run endpoint.
-    const older = yield* actionsProvider([], (path) =>
-      path.endsWith("/rerun")
-        ? Effect.fail(
-            new ForgejoCli.ForgejoCliError({
-              command: "fj",
-              cwd: "/forgejo",
-              httpStatus: 404,
-              reason: "not-found",
-              detail: "Forgejo repository or pull request was not found.",
-            }),
-          )
-        : actionsAnswer(path),
+    const readied = yield* provider.runAction({ ...pr, action: "ready" });
+    assert.strictEqual(readied?.title, "Add the relay");
+    assert.strictEqual(readied?.isDraft, false);
+
+    title = "WIP: [WIP] Add the relay";
+    const stripped = yield* provider.runAction({ ...pr, action: "ready" });
+    assert.strictEqual(stripped?.title, "Add the relay");
+    assert.strictEqual(stripped?.isDraft, false);
+    yield* provider.runAction({ ...pr, action: "ready" });
+
+    assert.deepStrictEqual(patches, [
+      { title: "WIP: Add the relay" },
+      { title: "Add the relay" },
+      { title: "[WIP] Add the relay" },
+      { title: "Add the relay" },
+    ]);
+
+    // When a server recognizes only `[WIP]`, stripping stops once Forgejo marks it ready.
+    title = "[WIP] WIP: cleanup";
+    draft = true;
+    const onePrefixReady = yield* makeProvider((input) => {
+      if (input.method === "PATCH") {
+        title = (input.body as { title: string }).title;
+        draft = /^\[WIP\]/i.test(title);
+      }
+      return Effect.succeed(pullResponse(title, draft));
+    }).pipe(Effect.flatMap((custom) => custom.runAction({ ...pr, action: "ready" })));
+    assert.strictEqual(onePrefixReady?.title, "WIP: cleanup");
+    assert.strictEqual(onePrefixReady?.isDraft, false);
+
+    title = "Draft: Add the relay";
+    draft = true;
+    assert.strictEqual(
+      (yield* Effect.exit(provider.runAction({ ...pr, action: "ready" })))._tag,
+      "Failure",
     );
-    const refused = yield* older.rerunChecks!({
-      ...actionsRepo,
-      checks: [
-        { name: "ok", url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/0" },
-      ],
-    });
-    assert.strictEqual(refused[0]?.rerun, false);
-    assert.include(refused[0]?.detail ?? "", "Push a new commit");
+    // A custom-prefix draft is already a draft, so drafting it again makes no edit.
+    assert.strictEqual((yield* provider.runAction({ ...pr, action: "draft" }))?.isDraft, true);
+
+    title = "WIP:";
+    draft = true;
+    assert.strictEqual(
+      (yield* Effect.exit(provider.runAction({ ...pr, action: "ready" })))._tag,
+      "Failure",
+    );
+    assert.strictEqual(patches.length, 4);
+
+    title = "WIP: Draft: Add the relay";
+    draft = true;
+    assert.strictEqual(
+      (yield* Effect.exit(provider.runAction({ ...pr, action: "ready" })))._tag,
+      "Failure",
+    );
+    assert.deepStrictEqual(patches.at(-1), { title: "Draft: Add the relay" });
+
+    title = "Add the relay";
+    draft = false;
+    const patchCountBeforeRejectedWip = patches.length;
+    assert.strictEqual(
+      (yield* Effect.exit(provider.runAction({ ...pr, action: "draft" })))._tag,
+      "Failure",
+    );
+    // Does not issue an unconditional second PATCH to roll back.
+    assert.strictEqual(patches.length, patchCountBeforeRejectedWip + 1);
+
+    title = "é".repeat(126);
+    draft = false;
+    const patchCountBeforeLongTitle = patches.length;
+    assert.strictEqual(
+      (yield* Effect.exit(provider.runAction({ ...pr, action: "draft" })))._tag,
+      "Failure",
+    );
+    assert.strictEqual(patches.length, patchCountBeforeLongTitle);
+
+    // An undecodable PATCH response falls back to getPull so stacked prefixes finish stripping.
+    let rereadTitle = "WIP: [WIP] Add the relay";
+    let rereadPatches = 0;
+    const rereadReady = yield* makeProvider((input) => {
+      if (input.method === "PATCH") {
+        rereadPatches++;
+        rereadTitle = (input.body as { title: string }).title;
+        return Effect.succeed(TestSourceControlHost.processOutput(""));
+      }
+      return Effect.succeed(pullResponse(rereadTitle));
+    }).pipe(Effect.flatMap((reread) => reread.runAction({ ...pr, action: "ready" })));
+    assert.strictEqual(rereadPatches, 2);
+    assert.strictEqual(rereadReady?.title, "Add the relay");
+    assert.strictEqual(rereadReady?.isDraft, false);
+
+    // Drafting fails if a server omitting `draft` still returns an unprefixed title.
+    const unchangedDraft = yield* makeProvider(() =>
+      Effect.succeed(pullResponse("Add the relay")),
+    ).pipe(Effect.flatMap((stale) => Effect.exit(stale.runAction({ ...pr, action: "draft" }))));
+    assert.strictEqual(unchangedDraft._tag, "Failure");
+
+    // A concurrent rename to another draft title stops the ready loop instead of stripping it.
+    let concurrentPatches = 0;
+    const concurrentReady = yield* makeProvider((input) => {
+      if (input.method === "PATCH") concurrentPatches++;
+      return Effect.succeed(
+        pullResponse(input.method === "PATCH" ? "WIP: Revised" : "[WIP] Original", true),
+      );
+    }).pipe(
+      Effect.flatMap((concurrent) => Effect.exit(concurrent.runAction({ ...pr, action: "ready" }))),
+    );
+    assert.strictEqual(concurrentReady._tag, "Failure");
+    assert.strictEqual(concurrentPatches, 1);
   }),
 );

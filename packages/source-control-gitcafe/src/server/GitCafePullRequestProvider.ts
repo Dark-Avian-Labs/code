@@ -1,18 +1,15 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import {
+  resolvePullRequestAuthorFilter,
+  type PullRequestCapabilities,
+  type PullRequestListFilters,
+  type PullRequestStackHead,
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
-import {
-  IsoDateTime,
-  NonNegativeInt,
-  resolvePullRequestAuthorFilter,
-  TrimmedNonEmptyString,
-  type PullRequestCapabilities,
-  type PullRequestComment,
-  type PullRequestListFilters,
-  type PullRequestStackHead,
-} from "@t3tools/contracts";
 import {
   gitHubActionsJobId,
   PullRequestProviderError,
@@ -241,7 +238,6 @@ export const make = Effect.gen(function* () {
   // GitCafe filters by actor id and has no lookup from a GitHub login to the actor sync made for
   // it, so the pairs are learned from the pull requests every listing reads.
   const knownAuthors = new Map<string, string>();
-  const observations = new Map<string, [number, ReadonlyArray<PullRequestComment>]>();
   const authorKey = (host: string, login: string) =>
     `${host.toLowerCase()}\n${login.toLowerCase()}`;
   const learnAuthors = (host: string, pulls: ReadonlyArray<Json.GitCafePull>) => {
@@ -1101,25 +1097,20 @@ export const make = Effect.gen(function* () {
           ],
           { concurrency: 4 },
         );
-        const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
-        for (const [key, [at]] of observations)
-          if (now - at >= 60 * 60_000) observations.delete(key);
-        const key = input.host + path;
-        const activity = Json.toActivity({
+        return Json.toActivity({
           comments,
-          previousComments: observations.get(key)?.[1],
           reviews,
           commits: { ...commits, truncated: commits.next !== null, headOid: pull.headOid ?? "" },
           host: input.host,
           ...(pull.headOid === null ? {} : { headOid: pull.headOid }),
           ...(reactions === undefined ? {} : { reactions }),
         });
-        observations.set(key, [now, activity.comments]);
-        return activity;
       },
     ),
     getViewerPermissions: (input) =>
-      readPull("getViewerPermissions", input).pipe(Effect.map(Json.toViewerPermissions)),
+      readPull("getViewerPermissions", input).pipe(
+        Effect.map((pull) => ({ ...Json.toViewerPermissions(pull), headSha: pull.headOid })),
+      ),
     getDiff: Effect.fn("GitCafePullRequestProvider.getDiff")(function* (input) {
       const page = yield* readDiffPage("getDiff", input, DIFF_FILES_BATCH);
       const details = yield* readDiffFiles(input, page.revision, detailablePaths(page.items));

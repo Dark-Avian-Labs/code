@@ -1,5 +1,5 @@
 import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { RuntimeTurnState, TurnTokenUsage } from "@t3tools/contracts";
+import type { RuntimeTurnState, TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 
 function finiteNonNegativeInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -232,19 +232,14 @@ export function normalizeClaudeTurnTokenUsage(
   if (
     terminalStatus === "completed" &&
     result?.subtype === "success" &&
+    finiteNonNegativeInteger(finalUsage?.input_tokens) !== undefined &&
+    finiteNonNegativeInteger(finalUsage?.output_tokens) !== undefined &&
     inputTokens !== undefined &&
     rawOutputTokens !== undefined &&
-    [finalUsage, ...earlierSegmentUsage].every((segment) => {
-      const counts = segment as Record<string, unknown> | undefined;
-      return (
-        finiteNonNegativeInteger(counts?.input_tokens) !== undefined &&
-        finiteNonNegativeInteger(counts?.output_tokens) !== undefined &&
-        BILLED_USAGE_FIELDS.every(
-          (field) =>
-            counts?.[field] == null || finiteNonNegativeInteger(counts[field]) !== undefined,
-        )
-      );
-    })
+    BILLED_USAGE_FIELDS.every(
+      (field) =>
+        finalUsage?.[field] == null || finiteNonNegativeInteger(finalUsage[field]) !== undefined,
+    )
   ) {
     return {
       ...commonUsage,

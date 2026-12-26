@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { refineUnknownRemoteProvider } from "@t3tools/source-control-core/server/discovery";
@@ -9,9 +9,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitLabCli from "./GitLabCli.ts";
 import * as GitLabSourceControlProvider from "./GitLabSourceControlProvider.ts";
@@ -20,12 +19,7 @@ import { definition } from "../shared/definition.ts";
 function makeProvider(gitlab: Partial<GitLabCli.GitLabCli["Service"]>) {
   return GitLabSourceControlProvider.make.pipe(
     Effect.provide(
-      Layer.mergeAll(
-        Layer.mock(GitLabCli.GitLabCli)(gitlab),
-        TestSourceControlHost.layer(),
-        SourceControlRateLimit.layer,
-        NodeServices.layer,
-      ),
+      Layer.mergeAll(Layer.mock(GitLabCli.GitLabCli)(gitlab), TestSourceControlHost.layer()),
     ),
   );
 }
@@ -129,51 +123,6 @@ it.effect.each([
       });
       if (expectedProvider === "github") assert.strictEqual(authCalls, 0);
     }).pipe(Effect.provideService(SpawnExecutableResolution, (command) => `/usr/bin/${command}`)),
-);
-
-it.effect("holds background merge request lookups while the host is rate-limit paused", () =>
-  Effect.gen(function* () {
-    let calls = 0;
-    const provider = yield* makeProvider({
-      listMergeRequests: () =>
-        Effect.suspend(() => {
-          calls += 1;
-          return calls === 1
-            ? Effect.fail(
-                new GitLabCli.GitLabCliRateLimitError({
-                  operation: "execute",
-                  command: "glab",
-                  cwd: "/repo",
-                  cause: new Error("429"),
-                }),
-              )
-            : Effect.succeed([]);
-        }),
-    });
-    const lookup = provider.listChangeRequests({
-      cwd: "/repo",
-      context: {
-        provider: {
-          kind: SourceControlProviderKind.make("gitlab"),
-          name: "GitLab",
-          baseUrl: "https://gitlab.com",
-        },
-        remoteName: "origin",
-        remoteUrl: "https://gitlab.com/group/project.git",
-      },
-      headSelector: "feature",
-      state: "open",
-    });
-
-    yield* Effect.flip(lookup);
-    const paused = yield* Effect.flip(lookup);
-    assert.propertyVal(paused.cause, "_tag", "SourceControlRateLimitPausedError");
-    assert.propertyVal(paused.cause, "host", "gitlab.com");
-    assert.strictEqual(calls, 1);
-
-    yield* lookup.pipe(Effect.provideService(SourceControlRateLimit.Interactive, true));
-    assert.strictEqual(calls, 2);
-  }),
 );
 
 it.effect.each(["merge_requests"])(
@@ -288,30 +237,50 @@ it.effect.each([
             "description=@-",
           ]);
           assert.strictEqual(input.stdin, "Body");
-          return Effect.succeed(processOutput("{}"));
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                iid: 42,
+                web_url: "https://gitlab.com/team/t3code/-/merge_requests/42",
+                target_branch: "main",
+                source_branch: "feature/fix",
+                title: "Fix remote flow",
+                state: "opened",
+                source_project_id: 50,
+                target_project_id: 100,
+              }),
+            ),
+          );
         },
       },
     });
     const provider = yield* GitLabSourceControlProvider.make.pipe(
       Effect.provide(
-        Layer.mergeAll(
+        Layer.merge(
           host,
-          SourceControlRateLimit.layer,
           GitLabCli.layer.pipe(
             Layer.provide(host),
             Layer.provide(FileSystem.layerNoop({ readFileString: () => Effect.succeed("Body") })),
           ),
-          NodeServices.layer,
         ),
       ),
     );
-    yield* provider.createChangeRequest({
+    const created = yield* provider.createChangeRequest({
       cwd: "/repo",
       baseRefName: "main",
       headSelector: testCase.headSelector,
       ...(testCase.source ? { source: testCase.source } : {}),
       title: "Fix remote flow",
       bodyFile: "/tmp/body.md",
+    });
+    assert.deepInclude(created, {
+      number: 42,
+      url: "https://gitlab.com/team/t3code/-/merge_requests/42",
+      baseRefName: "main",
+      headRefName: "feature/fix",
+      title: "Fix remote flow",
+      state: "open",
+      isCrossRepository: true,
     });
     assert.strictEqual(requests.length, 2);
     assert.deepStrictEqual(requests[0], ["api", "projects/:fullpath"]);
@@ -353,11 +322,7 @@ it.effect(
       });
       const provider = yield* GitLabSourceControlProvider.make.pipe(
         Effect.provide(
-          Layer.mergeAll(
-            GitLabCli.layer.pipe(Layer.provideMerge(layer), Layer.provide(NodeServices.layer)),
-            SourceControlRateLimit.layer,
-            NodeServices.layer,
-          ),
+          GitLabCli.layer.pipe(Layer.provideMerge(layer), Layer.provide(NodeServices.layer)),
         ),
       );
       const cwd = "/repo";

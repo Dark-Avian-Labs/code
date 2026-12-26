@@ -1,5 +1,5 @@
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { type MessageId, type RunId } from "@t3tools/contracts";
+import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import { CHAT_LIST_ANCHOR_OFFSET } from "@t3tools/shared/chatList";
 import { Debouncer } from "@tanstack/react-pacer";
 import {
@@ -41,7 +41,7 @@ import {
   shouldReleaseTimelineAnchorForToolActivity,
 } from "../ChatView.logic";
 import type { Dispatch, RefObject } from "react";
-import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import type { ThreadStructureVisibleTurnItem } from "@t3tools/client-runtime/state/shell";
 import type { deriveThreadActivityRun } from "@t3tools/client-runtime/state/thread-execution";
 import type { EnvironmentThreadStatus } from "@t3tools/client-runtime/state/threads";
 import type { TimelineEntry } from "../../session-logic";
@@ -154,7 +154,11 @@ interface TimelineFollowInput {
   readonly routeThreadKey: string;
   readonly activeThreadKey: string | null;
   readonly isServerThread: boolean;
-  readonly serverProjection: ThreadStructure | null;
+  readonly detailLoaded: boolean;
+  /** User messages and question cards; held through tool calls. */
+  readonly conversationRows: ReadonlyArray<ThreadStructureVisibleTurnItem>;
+  /** Every row while a message is anchored, else empty: only the anchor reads work rows. */
+  readonly workRows: ReadonlyArray<ThreadStructureVisibleTurnItem>;
   readonly threadStatus: EnvironmentThreadStatus;
   readonly activeActivityRun: ReturnType<typeof deriveThreadActivityRun>;
   readonly activeRunningTurnId: RunId | null;
@@ -214,7 +218,9 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     routeThreadKey,
     activeThreadKey,
     isServerThread,
-    serverProjection,
+    detailLoaded,
+    conversationRows,
+    workRows,
     threadStatus,
     activeActivityRun,
     activeRunningTurnId,
@@ -275,6 +281,11 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     }
     return visitScrollRef.current;
   };
+  // The anchor whose list position LegendList reported ready; until then a
+  // newly started run must not re-anchor.
+  const [laidOutAnchor, setLaidOutAnchor] = useState<MessageId | null>(null);
+  const anchorPending =
+    timelineAnchorMessageId !== null && laidOutAnchor !== timelineAnchorMessageId;
   const viewportRef = useRef<TimelineViewport | null>(null);
   const releaseFollowForNavigation = () => {
     const { before } = followStore.dispatch(visit, { type: "navigated" });
@@ -289,22 +300,21 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     if (before.mode === "following") legendListRef.current?.cancelScroll();
   };
 
-  // A new run used to pin its user message to the top of the viewport. Thinking
-  // then dropped that pin and scrolled back to the end, so a long thread jumped
-  // up and down as the turn changed state. Stay on the live end instead.
+  // A run that starts while the live end is followed anchors its user message
+  // near the top, unless the previous anchor has not been laid out yet.
   const [observedRun, setObservedRun] = useState<TimelineRunObservation | null>(null);
   const dispatchedUserItem =
     observedRun?.hydrated &&
     observedRun.threadKey === activeThreadKey &&
     activeActivityRun !== null &&
     observedRun.runId !== activeActivityRun.runId
-      ? serverProjection?.visibleTurnItems.find(
+      ? conversationRows.find(
           (row) => row.item.type === "user_message" && row.item.runId === activeActivityRun.runId,
         )
       : undefined;
   const runObservation = observeTimelineRun(observedRun, {
     threadKey: activeThreadKey,
-    hydrated: !isServerThread || (serverProjection !== null && threadStatus === "live"),
+    hydrated: !isServerThread || (detailLoaded && threadStatus === "live"),
     runId: activeActivityRun?.runId ?? null,
     queued: activeActivityRun?.status === "queued",
     messageId:
@@ -312,8 +322,10 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   });
   if (!sameRunObservation(runObservation.observation, observedRun)) {
     setObservedRun(runObservation.observation);
-    if (runObservation.anchorMessageId !== null && timelineLiveFollowEnabled) {
+    const startedRunAnchor = runObservation.anchorMessageId;
+    if (startedRunAnchor !== null && !anchorPending && timelineLiveFollowEnabled) {
       setShowScrollToBottom(false);
+      setTimelineAnchor({ threadKey: activeThreadKey, messageId: startedRunAnchor });
     }
   }
   const timelineRealContentOverflowsViewport = () =>
@@ -342,11 +354,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     // Stops a running position restore; follow itself is re-armed below.
     viewportRef.current?.navigate({ releasesFollow: false });
     followStore.dispatch(visit, { type: "followEnd" });
-    const scroll = visitScroll();
-    scroll.showScrollDebouncer.cancel();
-    // An in-flight pin to the top must not land after this scroll to the end.
-    stopAnchorPositioning(scroll);
-    legendListRef.current?.cancelScroll();
+    visitScroll().showScrollDebouncer.cancel();
     setShowScrollToBottom(false);
     setTimelineAnchor(releaseChatTimelineAnchor);
   };
@@ -471,6 +479,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   };
 
   const onTimelineAnchorReady = (messageId: MessageId, anchorIndex: number) => {
+    setLaidOutAnchor(messageId);
     const scroll = visitScroll();
     if (scroll.positionedAnchor === messageId) {
       return;
@@ -587,9 +596,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   // structure), and reasoning counts as tool activity, like any work row.
   const runningTurnHasReasoning =
     activeRunningTurnId !== null &&
-    serverProjection?.visibleTurnItems.some(
-      (row) => row.item.type === "reasoning" && row.item.runId === activeRunningTurnId,
-    ) === true;
+    workRows.some((row) => row.item.type === "reasoning" && row.item.runId === activeRunningTurnId);
   // Z: the release scrolls, and that scroll must follow the commit that drops
   // the anchored end space; the trigger is streamed thread data. A
   // totalSize listener cannot replace it: the anchored end space can already
@@ -617,10 +624,13 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     timelineLiveFollowEnabled,
   ]);
 
-  /** Keeps a message the user just sent on the live end, before its run exists. */
-  const anchorNewTurn = (_threadKey: string, _messageId: MessageId) => {
+  /** Arms the anchor for a message the user just sent, before its run exists. */
+  const anchorNewTurn = (threadKey: string, messageId: MessageId) => {
     if (boundaryScrollRef.current?.visit === visit) cancelBoundaryScroll();
-    scrollToEnd();
+    followStore.dispatch(visit, { type: "followEnd" });
+    visitScroll().showScrollDebouncer.cancel();
+    setShowScrollToBottom(false);
+    setTimelineAnchor({ threadKey, messageId });
   };
 
   return {

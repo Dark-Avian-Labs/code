@@ -1,19 +1,15 @@
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   pendingWorktreeSetupStage,
   WORKTREE_SETUP_STAGE_ORDER,
-  type EnvironmentId,
-  type RunId,
-  type ScopedThreadRef,
-  type ThreadId,
   type WorktreeSetupSnapshot,
-} from "@t3tools/contracts";
-import {
-  workspacePreparationCanWorkLocally,
-  workspacePreparationRetryRunIds,
-} from "@t3tools/client-runtime/state/turn-item-presentation";
+} from "@t3tools/contracts/worktreeSetup";
 import { useState } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { useThreadStructureValue } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -21,6 +17,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { useTerminalUiStateStore } from "../../terminalUiStateStore";
 import type { Thread } from "../../types";
 import { focusTerminal } from "../../lib/terminalFocus";
+import { selectRetryableWorkspacePreparationRunIds } from "./threadSelections";
 import {
   holdWorktreeSetupSnapshot,
   resolveVisibleWorktreeSetup,
@@ -40,7 +37,8 @@ export function useWorktreeSetup(input: {
     | { readonly id: ThreadId; readonly worktreePath: string | null }
     | undefined;
   readonly threadRef: ScopedThreadRef | null;
-  readonly serverProjection: ThreadStructure | null;
+  readonly threadDetailRef: ScopedThreadRef | null;
+  readonly runs: ThreadStructure["runs"];
   readonly activityRun: Thread["latestRun"] | null;
   readonly localPreparing: boolean;
   readonly sendQueuesBehindSetup: boolean;
@@ -51,7 +49,8 @@ export function useWorktreeSetup(input: {
     ownerKey,
     activeThread,
     threadRef,
-    serverProjection,
+    threadDetailRef,
+    runs,
     activityRun,
     localPreparing,
     sendQueuesBehindSetup,
@@ -74,20 +73,10 @@ export function useWorktreeSetup(input: {
   const started = startedSetup !== null && startedSetup.ownerKey === ownerKey;
   const target = started ? startedSetup : routeThreadRef;
   const runPreparing = activityRun?.status === "preparing";
-  const retryableRunIdsKey = [
-    ...workspacePreparationRetryRunIds(
-      serverProjection?.runs ?? [],
-      serverProjection?.turnItems ?? [],
-    ),
-  ].join("\n");
-  const retryableRunIdList =
-    retryableRunIdsKey === "" ? [] : (retryableRunIdsKey.split("\n") as RunId[]);
-  const localRetryRunId =
-    serverProjection?.runs.findLast(
-      (run) =>
-        retryableRunIdList.includes(run.id) &&
-        workspacePreparationCanWorkLocally(run, activeThread?.worktreePath ?? null),
-    )?.id ?? null;
+  const retryableRunIdsKey = useThreadStructureValue(
+    threadDetailRef,
+    selectRetryableWorkspacePreparationRunIds,
+  );
   // Stop settles the run before checkout cleanup publishes the final setup snapshot.
   const snapshotQuery = useEnvironmentQuery(
     started ||
@@ -131,7 +120,7 @@ export function useWorktreeSetup(input: {
     resolveVisibleWorktreeSetup({
       live: liveSnapshot,
       recorded: null,
-      runs: serverProjection?.runs ?? [],
+      runs,
       userMessages,
     });
   // After agent handoff, sends queue behind setup without awaiting its scripts.
@@ -157,7 +146,11 @@ export function useWorktreeSetup(input: {
       thread: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId } | null,
       checkingProject = false,
     ) => {
-      const startedAt = checkingProject ? new Date().toISOString() : null;
+      // The card times every snapshot on the host's clock, this local one included.
+      const startedAt =
+        thread && checkingProject
+          ? new Date(toServerClock(thread.environmentId, Date.now())).toISOString()
+          : null;
       const projectCheck: WorktreeSetupSnapshot | null =
         thread && startedAt
           ? {
@@ -199,12 +192,12 @@ export function useWorktreeSetup(input: {
     });
     return result._tag === "Success" && result.value.cancelled;
   });
-  const retryPreparation = useStableCallback((runId: RunId, workLocally = false) => {
+  const retryPreparation = useStableCallback((runId: RunId) => {
     if (!threadRef || retryingWorkspacePreparationRunIds.has(runId)) return;
     retryingWorkspacePreparationRunIds.add(runId);
     void retryWorkspacePreparation({
       environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId, runId, ...(workLocally ? { workLocally: true } : {}) },
+      input: { threadId: threadRef.threadId, runId },
     }).finally(() => retryingWorkspacePreparationRunIds.delete(runId));
   });
   // Failed bootstrap deletes threads and terminals; expose terminals only for active threads.
@@ -222,7 +215,6 @@ export function useWorktreeSetup(input: {
     isPreparingWorktree,
     blocksSend,
     retryableRunIds: retryableRunIds.ids,
-    localRetryRunId,
     begin,
     cancel,
     retryPreparation,

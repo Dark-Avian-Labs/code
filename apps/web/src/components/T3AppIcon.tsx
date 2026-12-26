@@ -1,5 +1,6 @@
-import { cn } from "../lib/utils";
+// The production icon, as GitHub shows the DAL Code app, whatever this build's channel.
+import appIconUrl from "../../../../assets/prod/t3-black-web-apple-touch-180.png";
 
 export function T3AppIcon(props: { readonly className?: string }) {
-  return <img src="/logo-transparent.svg" alt="" className={cn("light:invert", props.className)} />;
+  return <img src={appIconUrl} alt="" className={props.className} />;
 }

@@ -2,10 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   htmlRenderFrameHeight,
+  htmlRenderFitHeight,
   injectHtmlRenderBootstrap,
   readHtmlRenderImageRequest,
   readHtmlRenderLinkRequest,
-  readHtmlRenderReference,
 } from "./htmlRender.ts";
 import { htmlRenderFromToolItem } from "./toolOutput.ts";
 
@@ -23,17 +23,32 @@ describe("htmlRenderFrameHeight", () => {
     ],
   } as const;
 
+  it("preserves tall measurements through tool output while keeping scrolling frames capped", () => {
+    const render = htmlRenderFromToolItem({
+      toolName: "html_render",
+      output: {
+        htmlRender: {
+          ...reference,
+          height: 2000,
+          heights: [
+            [430, 7212],
+            [520, 6156],
+            [640, 5100],
+            [728, 4572],
+          ],
+        },
+      },
+    })!;
+    expect(htmlRenderFitHeight(render, 488)).toBe(6156);
+    expect(htmlRenderFitHeight(render, 644)).toBe(5100);
+    expect(htmlRenderFitHeight(render, 644, 5320)).toBe(5320);
+    expect(htmlRenderFrameHeight(render, 488)).toBe(2000);
+  });
+
   it("uses the last measured height at and above the widest sampled width", () => {
     expect(
       [1143, 1144, 1145, 1300].map((width) => htmlRenderFrameHeight(responsive, width)),
     ).toEqual([700, 250, 250, 250]);
-  });
-});
-
-describe("readHtmlRenderReference", () => {
-  it("never ends the title on half of an emoji at the length limit", () => {
-    const fits = "a".repeat(199);
-    expect(readHtmlRenderReference({ ...reference, title: `${fits}🚀 more` })?.title).toBe(fits);
   });
 });
 
@@ -51,21 +66,12 @@ describe("injectHtmlRenderBootstrap", () => {
 
   it("wraps fragments without a head and keeps existing meta tags", () => {
     const fragment =
-      '<meta charset="utf-8"><script data-x=1<2\'3></script><meta data-if="a<b" name="viewport" content="width=device-width"><p>hi</p>';
+      '<meta charset="utf-8"><meta data-if="a<b" name="viewport" content="width=device-width"><p>hi</p>';
     const injected = injectHtmlRenderBootstrap(fragment);
     expect(injected.startsWith("<!doctype html><head>")).toBe(true);
     expect(injected.match(/charset/g)).toHaveLength(1);
     expect(injected.match(/name="viewport"/g)).toHaveLength(1);
     expect(injected.endsWith("<p>hi</p>")).toBe(true);
-  });
-
-  it.each([
-    '<button data-code="<head>">Copy</button><p>Hello</p>',
-    '<div data-code=\'<meta name="viewport">\' data-tpl="<template>">hi</div>',
-  ])("keeps the bootstrap outside attribute values: %s", (fragment) => {
-    const injected = injectHtmlRenderBootstrap(fragment);
-    expect(injected.startsWith("<!doctype html><head>")).toBe(true);
-    expect(injected.endsWith(fragment)).toBe(true);
   });
 
   it.each(["<!-->", "<!--->", "<!-- x --!>"])(

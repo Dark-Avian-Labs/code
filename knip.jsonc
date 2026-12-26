@@ -30,6 +30,7 @@
       "entry": [
         // These fixture scripts are injected into a browser page by path.
         "fixtures/*/*.js",
+        "generate-mobile-wrapped.ts",
         "knip-schemas.ts",
         "linux-after-pack.ts",
         "macos-after-pack.ts",
@@ -43,9 +44,6 @@
         "setup-worktree.ts",
         "sign-macos.ts",
         "prepare-server-compile-cache.cjs",
-        // resolve-nightly-release.ts ran from .github/workflows/release.yml and is resolved dynamically by release-smoke.ts;
-        // smoke-cli-archive.ts runs from .forgejo/workflows/release.yml, which knip does not scan.
-        "resolve-nightly-release.ts",
         "smoke-cli-archive.ts",
         "smoke-desktop-app.ts",
         "verify-windows-desktop-artifact.ts",
@@ -58,9 +56,10 @@
       "entry": [
         "src/bin.ts!",
         "src/claude-history-worker.ts!",
+        // The server reads these scripts as text and embeds them in the CLI bundle.
+        "src/**/*.raw.{js,mjs,cjs}!",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
-        "scripts/probe-claude-fork-local-rollback-replay.ts",
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
@@ -108,13 +107,13 @@
       "ignoreDependencies": ["playwright-core", "electron-builder"],
     },
     "apps/web": {
-      // Worktree setup (scripts/setup-worktree.ts) runs this directly, evidence
-      // fixtures run under node, and verify-* were GitHub Actions entries kept for upstream parity.
+      // Worktree setup (scripts/setup-worktree.ts) runs this directly, and evidence
+      // fixtures run under node.
       "entry": [
         "src/epubPreviewMain.tsx!",
+        "src/components/wrapped/mobileWrappedEntry.tsx!",
+        "src/components/wrapped/mobileWrappedUtilsShim.ts!",
         "scripts/warm-dep-cache.ts",
-        "scripts/verify-built-boot.ts",
-        "scripts/verify-eager-chunks.ts",
         "test/fixtures/**/*.mjs",
       ],
       // UI component modules are copied and adapted as cohesive sets. Keep their
@@ -132,12 +131,8 @@
       "ignoreDependencies": ["@astrojs/check", "@t3tools/docs"],
     },
     "apps/mobile-nitro": {
-      // Previously invoked by .github/workflows/mobile-nitro-cd.yml; kept for upstream parity.
-      // Explicit entry overrides Knip's default src/index.tsx discovery, so list it too.
-      "entry": ["src/index.tsx!", "scripts/ios-release-identity.ts"],
-      // A ui primitive the trial's thread and PR screens adopt next; nothing renders it yet.
       // Nitro UI loads the bundler plugin by its path in app.json.
-      "ignore": ["src/ui/EnvironmentConnectionNotice.tsx", "bundler/stripImportMetaEnv.ts"],
+      "ignore": ["bundler/stripImportMetaEnv.ts"],
     },
     "apps/mobile": {
       // Expo loads plugins and the fingerprint config by string; Metro embeds the browser entry in the native WebView.
@@ -192,7 +187,9 @@
     "packages/shared": {
       "includeEntryExports": true,
       // The HTML render generator bundles these entries by path.
-      "entry": ["src/htmlRender/{bootstrap,escape,filePreviewScroll,nativeOpenImage}.js!"],
+      "entry": [
+        "src/htmlRender/{bootstrap,escape,filePreviewScroll,nativeOpenImage,selection}.js!",
+      ],
     },
     "packages/effect-acp": {
       "includeEntryExports": true,

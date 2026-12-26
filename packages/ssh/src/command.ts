@@ -1,4 +1,4 @@
-import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts";
+import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Digest from "effect/crypto/Digest";
 import * as Duration from "effect/Duration";
@@ -9,9 +9,10 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { buildSshChildEnvironment, SshAuthUrlOpener, type SshAuthOptions } from "./auth.ts";
+import { buildSshChildEnvironment, type SshAuthOptions } from "./auth.ts";
 import { SshCommandError, SshInvalidTargetError } from "./errors.ts";
 
 const DEFAULT_SSH_COMMAND_TIMEOUT_MS = 60_000;
@@ -46,12 +47,15 @@ export interface RunSshCommandOptions extends SshAuthOptions {
 function parseSshConfigOutput(stdout: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const line of stdout.split(/\r?\n/u)) {
-    // `ssh -G` prints `key value`; a control path may keep runs of spaces or a trailing space.
-    const [, key, value] = /^\s*(\S+)\s(.*)$/u.exec(line) ?? [];
-    if (!key || !value?.trim() || values.has(key)) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
       continue;
     }
-    values.set(key, value);
+    const [key, ...rest] = trimmed.split(/\s+/u);
+    if (!key || rest.length === 0 || values.has(key)) {
+      continue;
+    }
+    values.set(key, rest.join(" ").trim());
   }
   return values;
 }
@@ -113,6 +117,8 @@ export function baseSshArgs(
   return [
     "-o",
     `BatchMode=${input?.batchMode ?? "no"}`,
+    "-o",
+    "ConnectTimeout=10",
     // T3 always supplies its own remote command or only forwards ports, so a host
     // alias's RemoteCommand or RequestTTY must not hijack the session.
     "-o",
@@ -124,10 +130,9 @@ export function baseSshArgs(
 }
 
 // `-F none` keeps the user's configured forwards out of T3's requests, and ProxyCommand=false
-// fails closed instead of dialing the host directly once the master is gone. `-S` takes the
-// path verbatim (`-o` would split it on spaces), and `ssh -G` prints it with `%` already expanded.
+// fails closed instead of dialing the host directly once the master is gone.
 export function controlMasterArgs(controlPath: string): string[] {
-  return ["-F", "none", "-S", controlPath.replaceAll("%", "%%"), "-o", "ProxyCommand=false"];
+  return ["-F", "none", "-o", `ControlPath=${controlPath}`, "-o", "ProxyCommand=false"];
 }
 
 export function getLastNonEmptyOutputLine(stdout: string): string | null {
@@ -146,36 +151,6 @@ interface SshCommandOutput {
 }
 
 // Appends as chunks arrive so a timeout can still report what was printed.
-// Tailscale SSH check mode prints this approval link to stderr and holds the
-// session open until the user approves it in a browser. The lookahead skips a
-// link cut short at a chunk boundary.
-const TAILSCALE_CHECK_URL = /https:\/\/login\.tailscale\.com\/a\/[\w-]+(?=\s)/u;
-const MAX_SCANNED_LINE_LENGTH = 1_024;
-
-const collectStderrOpeningAuthUrl = <E>(
-  stream: Stream.Stream<Uint8Array, E>,
-  output: SshCommandOutput,
-  open: (url: string) => Effect.Effect<void>,
-): Effect.Effect<void, E> => {
-  let unscanned = "";
-  let opened = false;
-  return stream.pipe(
-    Stream.decodeText(),
-    Stream.runForEach((chunk) => {
-      output.stderr += chunk;
-      if (opened) return Effect.void;
-      const text = unscanned + chunk;
-      const url = TAILSCALE_CHECK_URL.exec(text)?.[0] ?? null;
-      if (url === null) {
-        unscanned = text.slice(text.lastIndexOf("\n") + 1).slice(-MAX_SCANNED_LINE_LENGTH);
-        return Effect.void;
-      }
-      opened = true;
-      return open(url);
-    }),
-  );
-};
-
 const collectProcessOutput = <E>(
   stream: Stream.Stream<Uint8Array, E>,
   output: SshCommandOutput,
@@ -237,23 +212,12 @@ function hostKeyVerificationMessage(input: {
   return `${guidance}\n\n${stderr.trim()}`;
 }
 
-// OpenSSH prints this to stderr on first connect or whenever UserKnownHostsFile=/dev/null is set.
-const BENIGN_SSH_STDERR_LINE = /^Warning: Permanently added .+ to the list of known hosts\.$/u;
-
-function stripBenignSshStderr(stderr: string): string {
-  return stderr
-    .split(/\r?\n/u)
-    .filter((line) => !BENIGN_SSH_STDERR_LINE.test(line.trim()))
-    .join("\n")
-    .trim();
-}
-
-export function normalizeSshErrorMessage(input: {
+function normalizeSshErrorMessage(input: {
   readonly stdout?: string;
   readonly stderr: string;
   readonly fallbackMessage: string;
 }): string {
-  const cleanedStderr = stripBenignSshStderr(input.stderr);
+  const cleanedStderr = input.stderr.trim();
   if (cleanedStderr.length > 0) {
     return cleanedStderr;
   }
@@ -289,9 +253,6 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
   const environment = yield* buildSshChildEnvironment({
     ...(input.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
     ...(input.authSecret === undefined ? {} : { authSecret: input.authSecret }),
-    ...(input.answeredPromptsPath === undefined
-      ? {}
-      : { answeredPromptsPath: input.answeredPromptsPath }),
   }).pipe(
     Effect.mapError(
       (cause) =>
@@ -355,11 +316,10 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
       ),
     );
 
-  const authUrlOpener = yield* SshAuthUrlOpener;
   const [, , exitCode] = yield* Effect.all(
     [
       collectProcessOutput(child.stdout, output, "stdout"),
-      collectStderrOpeningAuthUrl(child.stderr, output, authUrlOpener.open),
+      collectProcessOutput(child.stderr, output, "stderr"),
       child.exitCode.pipe(Effect.map(Number)),
     ],
     { concurrency: "unbounded" },

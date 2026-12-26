@@ -1,16 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import {
-  CommandId,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  ProjectId,
-  ProviderInstanceId,
-  type ProviderReplayEntry,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2Command,
+  ProviderReplayEntry,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { readProviderReplayTranscript } from "@t3tools/provider-testing/replayTranscript";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -32,7 +29,6 @@ import {
   type ReplayFixtureCase,
 } from "../testkit/ProviderReplayFixtures.ts";
 import { runOrchestratorV2ProviderReplayScenario } from "../testkit/ProviderReplayHarness.ts";
-import { projectionFor } from "../testkit/fixtures/shared.ts";
 
 // OpenCode fixtures are recorded against either the v1 or the v2 HTTP protocol.
 function runOpenCodeReplayFixture(input: ReplayFixtureCase) {
@@ -127,6 +123,59 @@ const layerReplayDeps = IdAllocator.layer.pipe(
 describe("OpenCode replay fixtures", () => {
   itRunsReplayFixtures("opencode", runOpenCodeReplayFixture);
 
+  it.effect(
+    "completes a steered OpenCode turn and starts the queued turn after a missed delivery",
+    () => {
+      const fixture = findReplayFixture("opencode2_inbox");
+      const driver = fixture?.providers[0];
+      assert.isDefined(fixture);
+      assert.isDefined(driver);
+      return runOpenCodeReplayFixture({
+        fixtureName: fixture.name,
+        buildInput: fixture.buildInput,
+        driver,
+        transformTranscript: (transcript) => {
+          const sessionID = transcript.metadata?.["nativeSessionId"];
+          assert.isString(sessionID);
+          return {
+            ...transcript,
+            entries: transcript.entries.flatMap((entry): ReadonlyArray<ProviderReplayEntry> => {
+              if (entry.type !== "emit_inbound") return [entry];
+              if (entry.label === "session.prompt.response.2") {
+                return [reply("session.prompt", "<hang>")];
+              }
+              if (entry.label === "session.inbox.delivered.2") return [];
+              if (entry.label !== "session.execution.succeeded") return [entry];
+              return [
+                undecodableEvent(entry),
+                out("session.inbox.list", { sessionID }),
+                reply("session.inbox.list", { data: [] }),
+                out("message.list", { sessionID, order: "desc", limit: "50" }),
+                reply("message.list", {
+                  data: [
+                    {
+                      id: "msg_0eb7aed80002steeredTurnEnd",
+                      time: { created: 1790657098035 },
+                      type: "idle",
+                      outcome: "succeeded",
+                    },
+                    {
+                      id: "msg_0eb7ab3f0001ECNoIc3JkrrTSL",
+                      time: { created: 1790657082353 },
+                      type: "user",
+                      text: "Also mention the word STEERED in your final reply.",
+                    },
+                  ],
+                  cursor: {},
+                }),
+              ];
+            }),
+          };
+        },
+      });
+    },
+  );
+
   it.effect.each(
     (
       [
@@ -157,68 +206,6 @@ describe("OpenCode replay fixtures", () => {
         }),
       }),
   );
-
-  it.effect("keeps an OpenCode decline when the turn ends without acknowledgement", () => {
-    const fixture = findReplayFixture("opencode_child_approval");
-    const provider = fixture?.providers.find((candidate) => candidate.driver === "opencode");
-    assert.isDefined(fixture);
-    assert.isDefined(provider);
-    return runOpenCodeReplayFixture({
-      fixtureName: fixture.name,
-      buildInput: () => ({
-        ...fixture.buildInput(),
-        steps: fixture
-          .buildInput()
-          .steps.map((step) =>
-            step.type === "approve_next_runtime_request" ? { ...step, decision: "decline" } : step,
-          ),
-      }),
-      driver: {
-        ...provider,
-        assertOutput: (result) => {
-          const projection = projectionFor(result, fixture.name);
-          assert.lengthOf(projection.runtimeRequests, 1);
-          const request = projection.runtimeRequests[0]!;
-          assert.deepInclude(request, { status: "resolved", decision: "decline" });
-          assert.equal(
-            projection.nodes.find((node) => node.id === request.nodeId)?.status,
-            "cancelled",
-          );
-          assert.equal(
-            projection.turnItems.find((item) => item.nodeId === request.nodeId)?.status,
-            "cancelled",
-          );
-          assert.equal(projection.runs.at(-1)?.status, "completed");
-        },
-      },
-      transformTranscript: (transcript) => {
-        assert.isTrue(
-          transcript.entries.some(
-            (entry) => entry.type === "expect_outbound" && entry.label === "permission.reply",
-          ),
-        );
-        assert.isTrue(
-          transcript.entries.some(
-            (entry) => entry.type === "emit_inbound" && entry.label === "child.permission.replied",
-          ),
-        );
-        return {
-          ...transcript,
-          entries: transcript.entries
-            .filter(
-              (entry) =>
-                entry.type !== "emit_inbound" || entry.label !== "child.permission.replied",
-            )
-            .map((entry) => {
-              if (entry.type !== "expect_outbound" || entry.label !== "permission.reply")
-                return entry;
-              const frame = entry.frame as { readonly input: object };
-              return { ...entry, frame: { ...frame, input: { ...frame.input, reply: "reject" } } };
-            }),
-        };
-      },
-    });
-  });
 
   it.effect("forks before the next prompt using OpenCode 2 native fork", () =>
     Effect.gen(function* () {
@@ -345,13 +332,10 @@ describe("OpenCode replay fixtures", () => {
               data: {
                 id: BACKGROUND_PARENT,
                 projectID: "global",
-                model: { id: "big-pickle", providerID: "opencode", variant: "default" },
                 cost: 0,
                 tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-                time: { created: 1790657049201, updated: 1790657049201 },
-                title: "spike background",
+                time: { created: 1, updated: 1 },
                 location: { directory: "<work>" },
-                agent: "build",
               },
             }),
             out("session.prompt", { sessionID: BACKGROUND_PARENT, id: "<any>", text: "<any>" }),

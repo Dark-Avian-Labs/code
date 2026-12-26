@@ -17,12 +17,11 @@ import {
   toReviewerCandidates,
   toReviewThreadCommentsPage,
   toReviewThreadPage,
-  toLabelCandidates,
   toViewerPermissions,
+  toHeadWorkflowRuns,
 } from "./gitHubPullRequestJson.ts";
 import { PullRequestWatchFingerprint } from "./pullRequestBatches.graphql.ts";
 import {
-  LabelCandidates,
   PullRequestActivity,
   PullRequestCore,
   ReviewerCandidates,
@@ -32,6 +31,7 @@ import {
   ConversationThreadComments,
   PullRequestConversation,
   ReviewThreadComments,
+  ReviewThreadPages,
   ReviewThreads,
 } from "./pullRequestReviews.graphql.ts";
 
@@ -64,13 +64,14 @@ const row = (fields: Record<string, unknown>) => ({
   isDraft: false,
   mergeable: "UNKNOWN",
   reviewDecision: null,
+  latestOpinionatedReviews: { nodes: [] },
   latestReviews: { nodes: [] },
   createdAt: "2026-07-01T00:00:00Z",
   updatedAt: "2026-07-02T00:00:00Z",
   mergedAt: null,
   repository: { nameWithOwner: "pingdotgg/t3code" },
   reviewRequests: { nodes: [] },
-  labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+  labels: { nodes: [] },
   commits: { nodes: [] },
   ...fields,
 });
@@ -100,11 +101,8 @@ const reactionGroups = (groups: ReadonlyArray<Json> | undefined) =>
   (groups ?? []).map(({ reactors, ...group }) => ({
     viewerHasReacted: false,
     ...group,
-    reactors: {
-      totalCount: 0,
-      ...reactors,
-      nodes: nodesIn(reactors).map((node) => ({ __typename: "User", ...node })),
-    },
+    reactors: { totalCount: 0, ...reactors },
+    named: { nodes: nodesIn(reactors).map((node) => ({ __typename: "User", ...node })) },
   }));
 const remark = ({ author, reactionGroups: groups, ...raw }: Json) => ({
   body: "",
@@ -128,21 +126,6 @@ const requestedReviewer = (raw: Json | null) =>
     : "login" in raw
       ? { name: null, ...actor(raw) }
       : { __typename: "Team", ...raw };
-const reviewCommit = ({ commit: { authors, ...commit } }: Json) => ({
-  commit: {
-    messageHeadline: "",
-    committedDate: "",
-    ...commit,
-    authors: {
-      nodes: nodesIn(authors).map((author) => ({
-        name: null,
-        avatarUrl: "",
-        user: null,
-        ...author,
-      })),
-    },
-  },
-});
 const withReviewDefaults = (raw: string): string => {
   const { data } = JSON.parse(raw) as { data: Json };
   const pr = data["repository"]?.["pullRequest"];
@@ -155,7 +138,6 @@ const withReviewDefaults = (raw: string): string => {
       reviews,
       reviewRequests,
       latestReviews,
-      commits,
       ...rest
     } = pr;
     data["repository"]["pullRequest"] = {
@@ -180,7 +162,6 @@ const withReviewDefaults = (raw: string): string => {
           author: actor(node["author"]),
         })),
       },
-      commits: { nodes: nodesIn(commits).map(reviewCommit) },
       reviewThreads: {
         totalCount: nodesIn(reviewThreads).length,
         pageInfo: LAST_PAGE,
@@ -291,6 +272,13 @@ describe("pull request list decoding", () => {
               { author: user("drive-by"), state: "CHANGES_REQUESTED", isMinimized: true },
             ],
           },
+          {
+            reviewDecision: null,
+            latestReviews: [{ author: user("macroscopeapp"), state: "COMMENTED" }],
+            latestOpinionatedReviews: {
+              nodes: [{ state: "APPROVED", isMinimized: false }],
+            },
+          },
         ]),
       ),
     );
@@ -299,6 +287,7 @@ describe("pull request list decoding", () => {
       "changes-requested",
       "approved",
       null,
+      "approved",
       "approved",
     ]);
   });
@@ -331,7 +320,7 @@ describe("pull request detail decoding", () => {
           startedAt: null,
           completedAt: null,
           detailsUrl: null,
-          checkSuite: { id: "CS_app", workflowRun: null },
+          checkSuite: { workflowRun: null },
           ...fields,
         };
   const inWorkflow = ({
@@ -344,7 +333,6 @@ describe("pull request detail decoding", () => {
     check({
       ...fields,
       checkSuite: {
-        id: `CS_${String(workflowId)}`,
         workflowRun: { event, runNumber, workflow: { id: workflowId, name: workflowName } },
       },
     });
@@ -397,7 +385,7 @@ describe("pull request detail decoding", () => {
             viewerCanUpdateBranch: false,
             baseRef: null,
             reviewRequests: { nodes: [] },
-            labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+            labels: { nodes: [] },
             commits: {
               nodes: [
                 {
@@ -422,20 +410,6 @@ describe("pull request detail decoding", () => {
     rollup: ReadonlyArray<Record<string, unknown>>,
     pullRequest?: Record<string, unknown>,
   ) => expectSuccess(decodePullRequestCoreJson(coreJson(rollup, pullRequest)));
-
-  const bug = { name: "bug", color: "ff0000", description: null };
-  it.each([
-    ["a complete empty page", { pageInfo: { hasNextPage: false }, nodes: [] }, false, []],
-    ["a complete page", { pageInfo: { hasNextPage: false }, nodes: [bug] }, false, [bug]],
-    ["no connection", null, true, []],
-    ["no nodes", { pageInfo: { hasNextPage: false }, nodes: null }, true, []],
-    ["an unreadable entry", { pageInfo: { hasNextPage: false }, nodes: [bug, null] }, true, [bug]],
-    ["a page with more after it", { pageInfo: { hasNextPage: true }, nodes: [bug] }, true, [bug]],
-  ])("says whether the applied labels are the whole set: %s", (_, labels, incomplete, read) => {
-    const detail = detailOf([], { labels });
-    expect(detail.labelsIncomplete).toBe(incomplete);
-    expect(detail.labels).toEqual(read);
-  });
 
   it.each([
     [{}, true],
@@ -468,10 +442,7 @@ describe("pull request detail decoding", () => {
         oid: "abc1234",
         messageHeadline: "Ship the timeline",
         committedDate: "2026-07-05T00:00:00Z",
-        authors: [
-          { login: "octocat", name: "Octo Cat", email: "octo@example.com" },
-          { name: "Pair Author", email: "pair@example.com" },
-        ],
+        authors: [{ login: "octocat", name: "Octo Cat" }, { name: "Pair Author" }],
       },
     ],
   });
@@ -518,7 +489,7 @@ describe("pull request detail decoding", () => {
                       nodes: ((authors ?? []) as ReadonlyArray<Record<string, unknown>>).map(
                         ({ login, ...author }) => ({
                           name: null,
-                          email: null,
+                          avatarUrl: "https://avatars/a",
                           ...author,
                           user: login === undefined ? null : { login },
                         }),
@@ -839,11 +810,17 @@ describe("viewer permission decoding", () => {
         decodeViewerPermissionsJson(
           viewerJson({
             viewerPermission: "READ",
-            pullRequest: { viewerCanUpdate: false, viewerDidAuthor: false, headRepository: null },
+            pullRequest: {
+              headRefOid: "abc123",
+              viewerCanUpdate: false,
+              viewerDidAuthor: false,
+              headRepository: null,
+            },
           }),
         ),
       ),
     ).toEqual({
+      headSha: "abc123",
       autoMergeAllowed: true,
       canWrite: false,
       canTriage: false,
@@ -954,6 +931,9 @@ describe("ReviewThreads", () => {
     expect(comments).not.toBeNull();
     if (match === null || comments === null) throw new Error("expected review-thread connections");
     expect(Number(match[1]) * Number(comments[1])).toBeLessThanOrEqual(1_000);
+    // A page of names for each remark made this query 14 points. Only the description has one.
+    expect(ReviewThreads.document.match(/\.\.\.Reactors/gu)).toHaveLength(1);
+    expect(ReviewThreadPages.document).not.toContain("...Reactors");
   });
 });
 
@@ -1014,45 +994,6 @@ describe("reviewer candidate decoding", () => {
       },
     ]);
     expect(list.truncated).toBe(false);
-  });
-});
-
-const decodeLabelCandidates = Schema.decodeUnknownSync(LabelCandidates.result);
-
-describe("label candidate decoding", () => {
-  const candidatesOf = (pullRequest: unknown) =>
-    toLabelCandidates(
-      decodeLabelCandidates({
-        repository: {
-          labels: {
-            pageInfo: { hasNextPage: false },
-            nodes: [{ name: "example", color: "ff0000", description: null }],
-          },
-          pullRequest,
-        },
-      }),
-    );
-  const complete = { pageInfo: { hasNextPage: false } };
-
-  it("marks a label unapplied only when the applied set is complete", () => {
-    expect(expectSuccess(candidatesOf({ labels: { ...complete, nodes: [] } }))).toEqual({
-      candidates: [{ name: "example", color: "ff0000", description: null, isApplied: false }],
-      truncated: false,
-    });
-    expect(
-      expectSuccess(candidatesOf({ labels: { ...complete, nodes: [{ name: "example" }] } }))
-        ?.candidates[0]?.isApplied,
-    ).toBe(true);
-    expect(expectSuccess(candidatesOf(null))).toBeNull();
-  });
-
-  it.each([
-    ["no connection", null],
-    ["no nodes", { ...complete, nodes: null }],
-    ["an unreadable entry", { ...complete, nodes: [null] }],
-    ["a page with more after it", { pageInfo: { hasNextPage: true }, nodes: [] }],
-  ])("fails instead of marking labels unapplied: %s", (_, labels) => {
-    expect(Result.isFailure(candidatesOf({ labels }))).toBe(true);
   });
 });
 
@@ -1310,14 +1251,9 @@ describe("pull request watch fingerprints", () => {
       readonly reviews: number;
       readonly removals: number;
       readonly timelineItems: number;
-      readonly mergeStateStatus?: string;
-      readonly totalCommentsCount?: number | null;
     }) => ({
       state: "OPEN",
       mergeable: "MERGEABLE",
-      mergeStateStatus: input.mergeStateStatus ?? "BLOCKED",
-      updatedAt: "2026-10-01T00:00:00Z",
-      totalCommentsCount: input.totalCommentsCount === undefined ? 3 : input.totalCommentsCount,
       headRefOid: "abc123",
       comments: { totalCount: 1, nodes: [{ lastEditedAt: input.commentEditedAt }] },
       reviews: { totalCount: input.reviews, nodes: [] },
@@ -1354,18 +1290,11 @@ describe("pull request watch fingerprints", () => {
     };
     const before = fingerprint(base);
     const checkFinished = fingerprint({ ...base, running: 1, failed: 1 });
-    const mergeStateChanged = fingerprint({ ...base, mergeStateStatus: "CLEAN" });
-    const reviewCommented = fingerprint({ ...base, totalCommentsCount: 4 });
-    const partial = fingerprint({ ...base, totalCommentsCount: null });
     const summaryEdited = fingerprint({ ...base, commentEditedAt: "2026-10-05T23:47:43Z" });
     const replied = fingerprint({ ...base, reviews: 2 });
 
     expect(checkFinished.status).not.toBe(before.status);
     expect(checkFinished.remarks).toBe(before.remarks);
-    expect(mergeStateChanged.status).not.toBe(before.status);
-    expect(reviewCommented.remarks).not.toBe(before.remarks);
-    expect(before.includesRemarkState).toBe(true);
-    expect(partial.includesRemarkState).toBe(false);
     expect(summaryEdited.remarks).not.toBe(before.remarks);
     expect(summaryEdited.status).toBe(before.status);
     expect(replied.remarks).not.toBe(before.remarks);
@@ -1376,5 +1305,39 @@ describe("pull request watch fingerprints", () => {
     // GitHub's totalCount counts every timeline item, whatever itemTypes asks for.
     const queued = fingerprint({ ...base, timelineItems: 4 });
     expect(queued.status).toBe(before.status);
+  });
+});
+
+describe("head workflow runs", () => {
+  const url = "https://github.com/acme/web/actions/runs/51531903326";
+  const run = { __typename: "WorkflowRun", id: "WFR_1", url, workflow: { name: "CI" } };
+  const suite = { status: "COMPLETED", conclusion: "SUCCESS", workflowRun: run };
+  const read = (suites: ReadonlyArray<Record<string, unknown>>, totalCount = suites.length) =>
+    toHeadWorkflowRuns({
+      repository: {
+        pullRequest: {
+          commits: { nodes: [{ commit: { checkSuites: { totalCount, nodes: suites } } }] },
+        },
+      },
+    } as unknown as Parameters<typeof toHeadWorkflowRuns>[0]);
+
+  // Undefined sends the caller to the runs API, which alone can tell these apart.
+  it.each([
+    { name: "a run the credential may not see", runs: read([{ ...suite, workflowRun: null }]) },
+    { name: "more suites than one page", runs: read([suite], 101) },
+  ])("does not vouch for $name", ({ runs }) => {
+    expect(runs).toBeUndefined();
+  });
+
+  it("reports a queued run that has no jobs yet and one held for approval", () => {
+    const queued = { ...suite, status: "QUEUED", conclusion: null };
+    expect(read([suite, queued])).toEqual({
+      awaitingApproval: false,
+      unfinished: [{ pullRequestNumbers: [], id: 51531903326, name: "CI", url, status: "pending" }],
+    });
+    expect(read([{ ...suite, conclusion: "ACTION_REQUIRED" }])).toEqual({
+      awaitingApproval: true,
+      unfinished: [],
+    });
   });
 });

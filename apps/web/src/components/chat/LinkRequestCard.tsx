@@ -1,4 +1,4 @@
-import { pipe } from "effect/Function";
+import * as Function from "effect/Function";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ANOTHER_ADDRESS,
@@ -14,21 +14,18 @@ import {
   staleLinkChoices,
   linkRequestTarget,
   linkRequestTargetName,
-  originOf,
   rankMachinesByHint,
 } from "@t3tools/client-runtime/link-request";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  AuthAccessWriteScope,
-  type AuthMcpClientAccess,
-  type EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
-} from "@t3tools/contracts";
+import { AuthAccessWriteScope, type AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { textDirection } from "~/textDirection";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, LinkIcon, MinusIcon, XIcon } from "lucide-react";
 import { useId, useRef, useState } from "react";
@@ -127,7 +124,7 @@ function PendingLinkRequest(props: {
       setDeclining(false),
     );
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      pipe(
+      Function.pipe(
         squashAtomCommandFailure(result),
         (failure) => linkRequestFailureMessage(failure, messages),
         setError,
@@ -146,7 +143,11 @@ function PendingLinkRequest(props: {
             ? gt`Link a machine to this environment`
             : gt`Link ${{ target }} to this environment`}
         </p>
-        {item.reason.trim() ? <p className="text-sm text-muted-foreground">{item.reason}</p> : null}
+        {item.reason.trim() ? (
+          <p dir={textDirection(item.reason)} className="text-sm text-muted-foreground">
+            {item.reason}
+          </p>
+        ) : null}
       </div>
       {error !== null ? (
         <p role="alert" className="text-xs text-destructive">
@@ -260,18 +261,15 @@ function LinkRequestDialog(props: {
   if (stale.pasteChosen) setManualFor(null);
   const canMint = pairing.kind === "mint";
   const waiting = pairing.kind === "checking" || pairing.kind === "unavailable" ? pairing : null;
-  // An address the agent gave is already filled in; the user is asked only for a missing or unusable one.
-  const asksAddress =
-    needsAddress && (item.url === undefined || originOf(item.url.trim()) === undefined);
+  // An address the agent gave is already filled in; only one the user must type is asked for.
+  const asksAddress = needsAddress && item.url === undefined;
   const useExisting = target.kind === "machine" && target.linked;
   // A named machine with an address it answers at has nothing to choose before access.
   const steps: ReadonlyArray<LinkStep> =
     pickMachine || asksAddress ? ["machine", "access"] : ["access"];
   const current: LinkStep = steps.includes(step) ? step : "access";
-  // The server links only an http or https address; say so here, before the user fetches a code.
-  const addressValid = originOf(address.trim()) !== undefined;
-  const addressInvalid = address.trim().length > 0 && !addressValid;
-  const machineReady = target.kind !== "none" && (useExisting || !needsAddress || addressValid);
+  const machineReady =
+    target.kind !== "none" && (useExisting || !needsAddress || address.trim().length > 0);
   const ready = machineReady && (useExisting || canMint || pairingCode.trim().length > 0);
 
   const reset = () => {
@@ -333,7 +331,7 @@ function LinkRequestDialog(props: {
       // The card switches to its answered row once the item updates.
       close();
     } else if (!isAtomCommandInterrupted(result)) {
-      pipe(
+      Function.pipe(
         squashAtomCommandFailure(result),
         (failure) => linkRequestFailureMessage(failure, messages),
         setError,
@@ -412,13 +410,7 @@ function LinkRequestDialog(props: {
                       disabled={busy}
                       nativeInput
                       spellCheck={false}
-                      aria-invalid={addressInvalid || undefined}
                     />
-                    {addressInvalid ? (
-                      <span className="block text-xs text-destructive">
-                        <T>That address is not an http or https address.</T>
-                      </span>
-                    ) : null}
                     {target.kind === "machine" ? (
                       <span className="block text-xs text-muted-foreground">
                         {unnamed ? (
@@ -582,7 +574,9 @@ function MachinePicker(props: {
               kind={machine.machine}
               className="size-4 shrink-0 text-muted-foreground"
             />
-            <span className="min-w-0 flex-1 truncate font-medium">{machine.label}</span>
+            <span dir="auto" className="min-w-0 flex-1 truncate font-medium">
+              {machine.label}
+            </span>
             <LinkMachineBadge machine={machine} />
           </label>
         ))}

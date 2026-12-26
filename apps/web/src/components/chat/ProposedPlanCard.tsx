@@ -8,11 +8,9 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  AuthFilesystemWriteScope,
-  type EnvironmentId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { AuthFilesystemWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   buildCollapsedProposedPlanPreviewMarkdown,
   buildProposedPlanMarkdownFilename,
@@ -223,10 +221,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
       <div className="mt-4">
         <div
           ref={revealRef}
-          className={cn(
-            "relative",
-            isCollapsed && "max-h-104 overflow-hidden [--timeline-composer-inset:0px]",
-          )}
+          className={cn("relative", isCollapsed && "max-h-104 overflow-hidden")}
           data-thread-find-text="true"
           data-thread-find-fold={isCollapsed ? "" : undefined}
         >
@@ -357,6 +352,7 @@ function SavePlanToWorkspaceForm({
           </span>
           <Input
             id={savePathInputId}
+            dir="ltr"
             value={savePath}
             onChange={(event) => setSavePath(event.target.value)}
             placeholder={placeholder}

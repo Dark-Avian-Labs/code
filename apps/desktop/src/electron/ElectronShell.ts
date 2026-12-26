@@ -3,8 +3,8 @@ import {
   isLocalEditorFileUrl,
   REMOTE_CAPABLE_EDITOR_IDS,
   remoteSchemeForEditor,
-  type SystemSettingsPane,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/editor";
+import type { SystemSettingsPane } from "@t3tools/contracts/ipc";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Electron from "electron";
 
 // Remote editor deep links and local editor file links must reach the OS handler.
-const SAFE_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const SAFE_WEB_PROTOCOLS = new Set(["http:", "https:"]);
 const REMOTE_EDITOR_PROTOCOLS = new Set(
   REMOTE_CAPABLE_EDITOR_IDS.flatMap((id) => {
     const scheme = remoteSchemeForEditor(id);
@@ -56,8 +56,7 @@ export function parseSafeExternalUrl(rawUrl: unknown): Option.Option<string> {
 
   try {
     const url = new URL(rawUrl);
-    return SAFE_EXTERNAL_PROTOCOLS.has(url.protocol) ||
-      url.protocol === "tel:" ||
+    return SAFE_WEB_PROTOCOLS.has(url.protocol) ||
       isAppLaunchUrl(url) ||
       isRemoteEditorUrl(url) ||
       isLocalEditorFileUrl(url)
@@ -70,10 +69,8 @@ export function parseSafeExternalUrl(rawUrl: unknown): Option.Option<string> {
 
 /** Links that open in the browser, for callers such as popups that carry no identity. */
 export const parseWebExternalUrl = (rawUrl: unknown): Option.Option<string> =>
-  Option.filter(
-    parseSafeExternalUrl(rawUrl),
-    (url) =>
-      SAFE_EXTERNAL_PROTOCOLS.has(new URL(url).protocol) && new URL(url).protocol !== "mailto:",
+  Option.filter(parseSafeExternalUrl(rawUrl), (url) =>
+    SAFE_WEB_PROTOCOLS.has(new URL(url).protocol),
   );
 
 export class ElectronShell extends Context.Service<

@@ -198,7 +198,6 @@ import {
   ReviewDiffPreviewError,
   ReviewDiffPreviewInput,
   ReviewDiffPreviewResult,
-  ReviewFetchBaseInput,
 } from "./review.ts";
 import { KeybindingsConfigError } from "./keybindings.ts";
 import { OrchestrationSearchThreadsError } from "./threadSearch.ts";
@@ -430,6 +429,10 @@ import {
   ServerProcessResourceHistoryResult,
   ServerSignalProcessInput,
   ServerSignalProcessResult,
+  ServerSetTelemetryTierInput,
+  ServerReportClientErrorInput,
+  ServerTelemetryStatus,
+  TelemetryLockedError,
   ServerUpsertKeybindingInput,
   ServerUpsertKeybindingResult,
 } from "./server.ts";
@@ -446,6 +449,7 @@ import {
   ProviderConsumeResetCreditResult,
 } from "./providerUsageLimits.ts";
 import { UsagePricing, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
+import { WrappedHistory, WrappedReadError } from "./wrapped.ts";
 import {
   StorageCleanupReport,
   DatabaseReclaimError,
@@ -537,7 +541,6 @@ import {
   SourceControlSignInResult,
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
-import { RepositoryIdentity } from "./environment.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
@@ -615,7 +618,6 @@ export const WS_METHODS = {
   reviewGetBranchCommits: "review.getBranchCommits",
   reviewGetDiffPreview: "review.getDiffPreview",
   reviewGetDiffFileContents: "review.getDiffFileContents",
-  reviewFetchBase: "review.fetchBase",
 
   terminalOpen: "terminal.open",
   terminalAttach: "terminal.attach",
@@ -699,12 +701,15 @@ export const WS_METHODS = {
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
   serverRetryResourceTelemetry: "server.retryResourceTelemetry",
   serverCheckOtlpEndpoint: "server.checkOtlpEndpoint",
+  serverSetTelemetryTier: "server.setTelemetryTier",
+  serverReportClientError: "server.reportClientError",
   serverListTextGeneratorModels: "server.listTextGeneratorModels",
   serverPrepareTriage: "server.prepareTriage",
   serverSignalProcess: "server.signalProcess",
   serverReportClientActivity: "server.reportClientActivity",
   serverGetUsageSummary: "server.getUsageSummary",
   serverRefreshUsageRates: "server.refreshUsageRates",
+  serverGetWrappedHistory: "server.getWrappedHistory",
 
   workflowsSubscribe: "workflows.subscribe",
   workflowsCounts: "workflows.counts",
@@ -793,7 +798,6 @@ export const WS_METHODS = {
   sourceControlLookupRepository: "sourceControl.lookupRepository",
   sourceControlCloneRepository: "sourceControl.cloneRepository",
   sourceControlPublishRepository: "sourceControl.publishRepository",
-  sourceControlTrackedRepositories: "sourceControl.trackedRepositories",
   sourceControlPublishHost: "sourceControl.publishHost",
   sourceControlSignInStart: "sourceControl.signInStart",
   sourceControlSignInWait: "sourceControl.signInWait",
@@ -1335,6 +1339,19 @@ const WsServerCheckOtlpEndpointRpc = Rpc.make(WS_METHODS.serverCheckOtlpEndpoint
   error: EnvironmentAuthorizationError,
 });
 
+const WsServerSetTelemetryTierRpc = Rpc.make(WS_METHODS.serverSetTelemetryTier, {
+  payload: ServerSetTelemetryTierInput,
+  success: ServerTelemetryStatus,
+  error: Schema.Union([TelemetryLockedError, ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+/** Answers whether the report was queued; false below Full or when throttled. */
+const WsServerReportClientErrorRpc = Rpc.make(WS_METHODS.serverReportClientError, {
+  payload: ServerReportClientErrorInput,
+  success: Schema.Boolean,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsServerListTextGeneratorModelsRpc = Rpc.make(WS_METHODS.serverListTextGeneratorModels, {
   payload: ListTextGeneratorModelsInput,
   success: ListTextGeneratorModelsResult,
@@ -1357,6 +1374,12 @@ const WsServerRefreshUsageRatesRpc = Rpc.make(WS_METHODS.serverRefreshUsageRates
   payload: Schema.Struct({}),
   success: UsagePricing,
   error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetWrappedHistoryRpc = Rpc.make(WS_METHODS.serverGetWrappedHistory, {
+  payload: Schema.Struct({}),
+  success: WrappedHistory,
+  error: Schema.Union([EnvironmentAuthorizationError, WrappedReadError]),
 });
 
 const WsServerSignalProcessRpc = Rpc.make(WS_METHODS.serverSignalProcess, {
@@ -1811,15 +1834,6 @@ const WsSourceControlPublishRepositoryRpc = Rpc.make(WS_METHODS.sourceControlPub
   error: Schema.Union([SourceControlRepositoryError, EnvironmentAuthorizationError]),
 });
 
-const WsSourceControlTrackedRepositoriesRpc = Rpc.make(
-  WS_METHODS.sourceControlTrackedRepositories,
-  {
-    payload: Schema.Struct({ paths: Schema.Array(Schema.String) }),
-    success: Schema.Array(RepositoryIdentity),
-    error: EnvironmentAuthorizationError,
-  },
-);
-
 const WsSourceControlPublishHostRpc = Rpc.make(WS_METHODS.sourceControlPublishHost, {
   payload: SourceControlPublishHostInput,
   success: SourceControlPublishHostResult,
@@ -2183,11 +2197,6 @@ const WsReviewGetBranchCommitsRpc = Rpc.make(WS_METHODS.reviewGetBranchCommits, 
 const WsReviewGetDiffPreviewRpc = Rpc.make(WS_METHODS.reviewGetDiffPreview, {
   payload: ReviewDiffPreviewInput,
   success: ReviewDiffPreviewResult,
-  error: Schema.Union([ReviewDiffPreviewError, EnvironmentAuthorizationError]),
-});
-
-const WsReviewFetchBaseRpc = Rpc.make(WS_METHODS.reviewFetchBase, {
-  payload: ReviewFetchBaseInput,
   error: Schema.Union([ReviewDiffPreviewError, EnvironmentAuthorizationError]),
 });
 
@@ -2598,6 +2607,12 @@ export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerCon
     discoveryDeltas: Schema.optional(Schema.Boolean),
     /** Send checkedAt-only provider and usage-limit polls as `checkStampsUpdated`; older clients reject the event type. */
     checkStampDeltas: Schema.optional(Schema.Boolean),
+    /**
+     * Digest from `serverConfigSnapshotDigest` of the `ServerConfig` this client already holds.
+     * When it matches, the server replies with `snapshotUnchanged` instead of resending the
+     * snapshot; older servers ignore it and send the full snapshot.
+     */
+    knownConfigDigest: Schema.optional(TrimmedNonEmptyString),
   }),
   success: ServerConfigStreamEvent,
   error: Schema.Union([KeybindingsConfigError, ServerSettingsError, EnvironmentAuthorizationError]),
@@ -2873,10 +2888,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,
   WsServerCheckOtlpEndpointRpc,
+  WsServerSetTelemetryTierRpc,
+  WsServerReportClientErrorRpc,
   WsServerListTextGeneratorModelsRpc,
   WsServerPrepareTriageRpc,
   WsServerGetUsageSummaryRpc,
   WsServerRefreshUsageRatesRpc,
+  WsServerGetWrappedHistoryRpc,
   WsServerSignalProcessRpc,
   WsWorkflowsSubscribeRpc,
   WsWorkflowsCountsRpc,
@@ -2944,7 +2962,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsSourceControlLookupRepositoryRpc,
   WsSourceControlCloneRepositoryRpc,
   WsSourceControlPublishRepositoryRpc,
-  WsSourceControlTrackedRepositoriesRpc,
   WsSourceControlPublishHostRpc,
   WsSourceControlSignInStartRpc,
   WsSourceControlSignInWaitRpc,
@@ -3013,7 +3030,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsReviewGetBranchCommitsRpc,
   WsReviewGetDiffPreviewRpc,
   WsReviewGetDiffFileContentsRpc,
-  WsReviewFetchBaseRpc,
   WsTerminalOpenRpc,
   WsTerminalAttachRpc,
   WsTerminalObserveRpc,

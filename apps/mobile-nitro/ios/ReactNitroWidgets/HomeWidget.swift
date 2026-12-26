@@ -5,17 +5,10 @@ import WidgetKit
 // MARK: - Payload
 
 /// Decodes an array and drops items that fail, so newer element types never blank the widget.
-/// `indices` keeps each value's position in the source array: taps are synced by that position.
 struct LossyArray<Element: Decodable & Sendable & Hashable>: Decodable, Sendable, Hashable {
   var values: [Element]
-  var indices: [Int]
 
-  init(_ values: [Element]) {
-    self.values = values
-    self.indices = Array(values.indices)
-  }
-
-  var indexed: [(index: Int, value: Element)] { Array(zip(indices, values)) }
+  init(_ values: [Element]) { self.values = values }
 
   // Decodes any value without reading it, which still advances the container.
   private struct Skip: Decodable {
@@ -25,18 +18,14 @@ struct LossyArray<Element: Decodable & Sendable & Hashable>: Decodable, Sendable
   init(from decoder: Decoder) throws {
     var container = try decoder.unkeyedContainer()
     var values: [Element] = []
-    var indices: [Int] = []
     while !container.isAtEnd {
-      let index = container.currentIndex
       if let value = try? container.decode(Element.self) {
         values.append(value)
-        indices.append(index)
       } else {
         _ = try container.decode(Skip.self)
       }
     }
     self.values = values
-    self.indices = indices
   }
 }
 
@@ -83,7 +72,7 @@ enum HomeWidgetRowItem: Decodable, Sendable, Hashable {
 enum HomeWidgetElement: Decodable, Sendable, Hashable {
   case text(HomeWidgetTextElement)
   case gauge(HomeWidgetGaugeElement)
-  case list(LossyArray<HomeWidgetListItem>, toggleable: Bool)
+  case list([HomeWidgetListItem], toggleable: Bool)
   case row([HomeWidgetRowItem])
   case button(HomeWidgetButtonElement)
   case counter(HomeWidgetCounterElement)
@@ -98,7 +87,7 @@ enum HomeWidgetElement: Decodable, Sendable, Hashable {
     case "gauge": self = .gauge(try HomeWidgetGaugeElement(from: decoder))
     case "list":
       self = .list(
-        try container.decode(LossyArray<HomeWidgetListItem>.self, forKey: .items),
+        try container.decode(LossyArray<HomeWidgetListItem>.self, forKey: .items).values,
         toggleable: (try? container.decode(Bool.self, forKey: .toggleable)) ?? false
       )
     case "button": self = .button(try HomeWidgetButtonElement(from: decoder))
@@ -207,7 +196,7 @@ struct HomeWidgetQuery: EntityQuery {
 
 struct HomeWidgetConfigurationIntent: WidgetConfigurationIntent {
   static let title: LocalizedStringResource = "Agent Widget"
-  static let description = IntentDescription("Choose a widget an agent made in DAL Code.")
+  static let description = IntentDescription("Choose a widget an agent made in T3 Code.")
 
   @Parameter(title: "Widget")
   var widget: HomeWidgetEntity?
@@ -272,7 +261,7 @@ struct HomeWidget: Widget {
       HomeWidgetView(entry: entry)
     }
     .configurationDisplayName("Custom Widget")
-    .description("Show a widget an agent made for you in DAL Code.")
+    .description("Show a widget an agent made for you in T3 Code.")
     .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
   }
 }
@@ -348,7 +337,7 @@ private struct HomeWidgetView: View {
       case .deleted:
         message(entry.payload?.text?.deleted ?? "This widget was deleted", colors: colors)
       case .empty:
-        message(entry.payload?.text?.empty ?? "Ask an agent in DAL Code to make a widget", colors: colors)
+        message(entry.payload?.text?.empty ?? "Ask an agent in T3 Code to make a widget", colors: colors)
       }
     }
 
@@ -406,7 +395,7 @@ private struct HomeWidgetBody: View {
             .lineLimit(1)
         }
       }
-      ForEach(item.elements.indexed, id: \.index) { index, element in
+      ForEach(Array(item.elements.values.enumerated()), id: \.offset) { index, element in
         elementView(element, index: index)
       }
     }
@@ -430,7 +419,7 @@ private struct HomeWidgetBody: View {
       gaugeView(gauge)
     case .list(let items, let toggleable):
       VStack(alignment: .leading, spacing: small ? 2 : 4) {
-        ForEach(items.indexed.prefix(listLimit), id: \.index) { position, listItem in
+        ForEach(Array(items.prefix(listLimit).enumerated()), id: \.offset) { position, listItem in
           let done =
             edits?.done(element: index, item: position, text: listItem.text) ?? listItem.done
           if toggleable {

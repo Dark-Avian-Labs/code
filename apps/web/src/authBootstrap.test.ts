@@ -1,14 +1,15 @@
-import {
-  EnvironmentAuthInvalidError,
-  type AuthBrowserSessionResult,
-  type AuthCreatePairingCredentialInput,
-  type AuthSessionState,
-  type DesktopBridge,
-} from "@t3tools/contracts";
+import type {
+  AuthBrowserSessionResult,
+  AuthCreatePairingCredentialInput,
+  AuthSessionState,
+} from "@t3tools/contracts/auth";
+import { EnvironmentAuthInvalidError } from "@t3tools/contracts/environmentHttp";
+import type { DesktopBridge } from "@t3tools/contracts/ipc";
 import { createBrowserHistory } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import { HttpClientError, HttpClientRequest } from "effect/http";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { installEnvironmentHttpTest } from "../test/environmentHttpTest";
@@ -147,6 +148,7 @@ describe("resolveInitialServerAuthGateState", () => {
 
     const testWindow = installTestBrowser("http://localhost/");
     testWindow.desktopBridge = {
+      getLocalEnvironmentBearerToken: async () => null,
       getLocalEnvironmentBootstraps: () => [
         {
           id: "primary",
@@ -193,6 +195,7 @@ describe("resolveInitialServerAuthGateState", () => {
 
     const testWindow = installTestBrowser("http://localhost/");
     testWindow.desktopBridge = {
+      getLocalEnvironmentBearerToken: async () => null,
       getLocalEnvironmentBootstraps: () => [
         {
           id: "primary",
@@ -350,58 +353,6 @@ describe("resolveInitialServerAuthGateState", () => {
       unsubscribe();
       history.destroy();
     }
-  });
-
-  it("drops a cached session once the server says it was revoked", async () => {
-    const nextSession = sequence(
-      authenticatedSession(LOOPBACK_AUTH),
-      unauthenticatedSession(LOOPBACK_AUTH),
-    );
-    await installAuthApi({ session: nextSession });
-    const { resolveInitialServerAuthGateState, revalidateCachedServerAuth } =
-      await import("./environments/primary");
-
-    await expect(resolveInitialServerAuthGateState()).resolves.toEqual({ status: "authenticated" });
-    await expect(revalidateCachedServerAuth()).resolves.toBe(true);
-    await expect(resolveInitialServerAuthGateState()).resolves.toEqual({
-      status: "requires-auth",
-      auth: LOOPBACK_AUTH,
-    });
-  });
-
-  it("keeps a cached session when the server refuses or never answers the check", async () => {
-    let server: "up" | "refusing" | "silent" = "up";
-    const testApi = await installEnvironmentHttpTest({
-      session: () =>
-        server === "silent" ? Effect.never : Effect.succeed(authenticatedSession(LOOPBACK_AUTH)),
-    });
-    disposeHttpTest = testApi.dispose;
-    __setPrimaryHttpRunnerForTests((effect) =>
-      server === "refusing"
-        ? Promise.reject(
-            new HttpClientError.HttpClientError({
-              reason: new HttpClientError.TransportError({
-                request: HttpClientRequest.get("http://localhost:3773/api/auth/session"),
-                cause: new TypeError("Failed to fetch"),
-              }),
-            }),
-          )
-        : testApi.run(effect),
-    );
-    const { resolveInitialServerAuthGateState, revalidateCachedServerAuth } =
-      await import("./environments/primary");
-    await expect(resolveInitialServerAuthGateState()).resolves.toEqual({ status: "authenticated" });
-
-    server = "refusing";
-    await expect(revalidateCachedServerAuth()).resolves.toBe(false);
-
-    server = "silent";
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
-    await Promise.all([
-      expect(revalidateCachedServerAuth()).resolves.toBe(false),
-      vi.advanceTimersByTimeAsync(10_000),
-    ]);
-    await expect(resolveInitialServerAuthGateState()).resolves.toEqual({ status: "authenticated" });
   });
 
   it("reports a rejected URL token without caching false success", async () => {

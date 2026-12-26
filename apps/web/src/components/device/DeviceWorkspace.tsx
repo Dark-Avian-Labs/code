@@ -1,7 +1,8 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import * as Schema from "effect/Schema";
-import type { DeviceHostSummary, DeviceSummary, EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DeviceHostSummary, DeviceSummary } from "@t3tools/contracts/device";
 import { useMessages, useGT } from "gt-react";
 import { useRef, useState } from "react";
 import {
@@ -91,7 +92,6 @@ export function DeviceWorkspace(props: {
             environmentId={props.environmentId}
             platform={props.device.platform}
             deviceName={props.device.name}
-            deviceModel={props.device.model}
             deviceDescription={`${props.hostLabel} · ${props.device.version}`}
             deviceId={props.device.id}
             hostId={props.device.hostId}

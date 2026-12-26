@@ -1,7 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- plain local servers stand in for LAN services.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
@@ -64,12 +65,26 @@ describe("HtmlRender", () => {
       for (const html of [
         `<img src="${png}">`,
         `<p title="<head>">"${png}"</p>`,
-        `<style>.a{content:"/*";background:url(${png})}</style>`,
+        `<math><annotation-xml encoding="application/xml" title='Example encoding="text/html"'><title/></annotation-xml></math><img src="${png}">`,
+        `<svg><mi><title/></mi></svg><img src="${png}">`,
       ]) {
         const error = yield* htmlRender.prepare(html, false).pipe(Effect.flip);
         expect(error._tag, html).toBe("HtmlRenderLocalImagesDeniedError");
       }
       yield* htmlRender.prepare(`<div title="Saved to '/t3-missing/a.png'"></div>`, false);
+      yield* htmlRender.prepare(`<${"a".repeat(1_000_000)}<p>`, false);
+      yield* htmlRender.prepare(
+        `<svg><foreignObject><textarea>Example: <style></textarea><p>Saved "${png}"</p></foreignObject></svg>`,
+        false,
+      );
+      yield* htmlRender.prepare(
+        `<title>Saved "${png}"</title><textarea>Saved "${png}" and '/t3-missing/a.png'</textarea><plaintext>Saved "${png}"`,
+        false,
+      );
+      yield* htmlRender.prepare(
+        `<svg><foreignObject><textarea/>Example: <img src="${png}"></textarea></foreignObject></svg>`,
+        false,
+      );
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -78,7 +93,7 @@ describe("HtmlRender", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const htmlRender = yield* HtmlRender.HtmlRender;
-      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3 html images " });
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-html-images-" });
       const png = path.join(directory, "shot.png");
       const ampersandPng = path.join(directory, "a&b.png");
       const copyPng = path.join(directory, "a&copy.png");
@@ -86,13 +101,12 @@ describe("HtmlRender", () => {
       const svg = path.join(directory, "logo.svg");
       const encodedPng = path.join(directory, "sh%6Ft.png");
       const literalPercent = path.join(directory, "100%25.png");
-      // An unquoted CSS url() cannot hold a space, so CSS gets the path as a URL.
-      const cssUrl = (file: string) => encodeURI(file);
       const ampersandPngBytes = new Uint8Array([...PNG_BYTES, 0x01]);
       const commented = `<!-- 📸\r\n<img src="/t3-missing/shot.png"> -->`;
-      const cssCommented = `/* 📸\r\n background: url(/t3-missing/css.png); background: url("${png}"); */`;
       const quotedInText = `<p>Saved as "${png}"; delete '/t3-missing/old.png' first.</p>`;
       const quotedInAttr = `<div title="Saved as '${png}' or url(/t3-missing/old.png)" alt="/t3-missing/whole.png">Done</div>`;
+      const quotedInTitle = `<title>Shots "${png}" and '/t3-missing/title.png'</title>`;
+      const quotedInTextareaBody = `Saved as "${png}" and '/t3-missing/body.png'`;
       yield* fileSystem.writeFile(png, PNG_BYTES);
       yield* fileSystem.writeFile(ampersandPng, ampersandPngBytes);
       yield* fileSystem.writeFile(copyPng, PNG_BYTES);
@@ -108,14 +122,17 @@ describe("HtmlRender", () => {
 
       const prepared = yield* htmlRender.prepare(
         [
-          "<!doctype html><html><head><title>Shots</title></head><body>",
-          `${commented}<img src="${path.join(directory, "sh&#111;t.png")}"><img src="${encodedPng}"><img src="${svg}#svgView(viewBox(0,0,64,64))"><div style="background:url(${cssUrl(svg)})"></div><div style="background:url(${cssUrl(svg)}#mark)"></div>`,
-          `<img src="${literalEntityPng}"><div style="background:url(${cssUrl(literalEntityPng)})"></div>`,
+          `<!doctype html><html><head>${quotedInTitle}</head><body>`,
+          `${commented}<img src="${path.join(directory, "sh&#111;t.png")}"><img src="${encodedPng}"><img src="${svg}#svgView(viewBox(0,0,64,64))"><div style="background:url(${svg})"></div><div style="background:url(${svg}#mark)"></div>`,
+          `<img src="${literalEntityPng}"><div style="background:url(${literalEntityPng})"></div>`,
           `<img alt="literal ampersand" src="${path.join(directory, "a&amp;copy.png")}">`,
-          `<style data-comment="/*">${cssCommented}.note::after{content:"/*"}.keep{background:url(https://example.com/*)}.shot{background:url(${cssUrl(literalEntityPng)})}</style>`,
-          `${quotedInText}${quotedInAttr}<style data-base=/assets/>.hero{background:url(${cssUrl(png)})}</style>`,
-          `<textarea title="Saved to '/t3-missing/attr.png'" style="background:url(${cssUrl(png)})">Notes</textarea>`,
-          `<svg xmlns="http://www.w3.org/2000/svg"><title/></svg><img alt="after svg" src="${png}">`,
+          `<style>.shot{background:url(${literalEntityPng})}</style>`,
+          `${quotedInText}${quotedInAttr}<style data-base=/assets/>.hero{background:url(${png})}</style>`,
+          `<textarea title="Saved to '/t3-missing/attr.png'" style="background:url(${png})">${quotedInTextareaBody}</textarea>`,
+          `<svg xmlns="http://www.w3.org/2000/svg"><title/></svg><title>Also '/t3-missing/second-title.png'</title><img alt="after svg" src="${png}">`,
+          `<svg><title>Icon</svg><img alt="after unclosed svg title" src="${png}">`,
+          `<svg><script/></svg><svg><style data-base=/assets/>.s{background:url(${png})}</style></svg><img alt="after svg script and style" src="${png}">`,
+          `<svg><script><![CDATA[const icon = "<svg></svg>"; new Image().src = "${png}";]]></script></svg>`,
           `<!--><img src="${png}"><!-- note --!><img src="${png}">`,
           `<script>const marker = '<!--'; const shots = ['${png}', \`${svg}\`, '${literalPercent}', '${literalEntityPng}'];</script>`,
           ...kept.map((src) => `<img src="${src}">`),
@@ -135,19 +152,27 @@ describe("HtmlRender", () => {
       expect(prepared).toContain(`url(${svgUri})`);
       expect(prepared).toContain(`url(${svgUri}#mark)`);
       expect(prepared).toContain(`<div style="background:url(${ampersandPngUri})"></div>`);
-      expect(prepared).toContain(
-        `<style data-comment="/*">${cssCommented}.note::after{content:"/*"}.keep{background:url(https://example.com/*)}.shot{background:url(${pngUri})}</style>`,
-      );
+      expect(prepared).toContain(`<style>.shot{background:url(${pngUri})}</style>`);
       expect(prepared).toContain(
         `${quotedInText}${quotedInAttr}<style data-base=/assets/>.hero{background:url(${pngUri})}</style>`,
       );
       expect(prepared).toContain(`['${pngUri}', \`${svgUri}\`, '${pngUri}', '${pngUri}']`);
       expect(prepared).toContain(
-        `<textarea title="Saved to '/t3-missing/attr.png'" style="background:url(${pngUri})">Notes</textarea>`,
+        `<textarea title="Saved to '/t3-missing/attr.png'" style="background:url(${pngUri})">${quotedInTextareaBody}</textarea>`,
       );
+      expect(prepared).toContain(quotedInTitle);
       expect(prepared).toContain(`<img alt="after svg" src="${pngUri}">`);
+      expect(prepared).toContain(`<img alt="after unclosed svg title" src="${pngUri}">`);
+      expect(prepared).toContain(
+        `<svg><script/></svg><svg><style data-base=/assets/>.s{background:url(${pngUri})}</style></svg><img alt="after svg script and style" src="${pngUri}">`,
+      );
+      expect(prepared).toContain(`new Image().src = "${pngUri}";]]>`);
       expect(
-        prepared.replace(quotedInText, "").replace(quotedInAttr, "").replace(cssCommented, ""),
+        prepared
+          .replace(quotedInText, "")
+          .replace(quotedInAttr, "")
+          .replace(quotedInTitle, "")
+          .replace(quotedInTextareaBody, ""),
       ).not.toContain(directory);
       for (const src of kept) expect(prepared).toContain(`<img src="${src}">`);
       expect(prepared.indexOf("<head>")).toBeLessThan(prepared.indexOf('<style id="t3-theme">'));
@@ -185,19 +210,9 @@ describe("HtmlRender", () => {
         "<style>.x\\'y{height:100vh;--label:'ok'}</style>",
         `<main style="--a:&quot;'&quot;;height:100vh;--b:&quot;'&quot;">x</main>`,
         `<script>document.write("<style>" + 'main{height:100vh}' + "</style>");</script>`,
-        '<textarea title="1 > 0" style="height: 100vh">Example</textarea>',
-        '<TITLE>Example</title ><div style="height: 100vh">Content</div>',
-        '<textarea-demo style="height: 100vh">Content</textarea-demo>',
-        "<svg><title><style>body{min-height:100vh}</style></title></svg>",
-        '<svg><title/></svg><div style="height: 100vh">Content</div>',
-        '<math><mtext></svg><textarea><div style="height:100vh">',
-        '<svg><![CDATA[</svg><textarea>]]></svg><main style="height:100vh">Content</main>',
-        '<svg><p><![CDATA[><div style="height:100vh">x</div>]]>',
-        "<!example <textarea>><style>main{height:100vh}</style>",
-        '<div></div data-example="<textarea>"><main style="height:100vh">Content</main>',
       ]) {
         const error = yield* htmlRender.prepare(page, true).pipe(Effect.flip);
-        expect(error, page).toBeInstanceOf(HtmlRender.HtmlRenderViewportHeightError);
+        expect(error).toBeInstanceOf(HtmlRender.HtmlRenderViewportHeightError);
       }
       yield* htmlRender.prepare(
         '<style>main{width:100vw;height:320px}</style><img src="data:image/png;base64,AB1vh+2vh/3vhC"><div style="background:url(&quot;data:image/png;base64,AB1vh+2vh/3vhC&quot;)"></div>',
@@ -228,19 +243,6 @@ describe("HtmlRender", () => {
         `<style>p::after{content:"\\"100vh\\""}</style><p>Unit: </p>`,
         true,
       );
-      const example = '<div style="height: 100vh">Example</div>';
-      for (const tag of ["textarea", "title", "xmp", "noembed", "noframes", "noscript"]) {
-        const html = `<${tag}></${tag}-example>${example}<style>body{height:100vh}</style></${tag}>`;
-        expect(yield* htmlRender.prepare(html, true)).toContain(html);
-      }
-      for (const html of [
-        `<plaintext>${example}</plaintext>${example}`,
-        `<textarea/>${example}</textarea>`,
-        `<svg/><title>${example}</title>`,
-        `<svg><svg></svg></svg><title>${example}</title>`,
-      ]) {
-        expect(yield* htmlRender.prepare(html, true)).toContain(html);
-      }
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -374,21 +376,6 @@ describe("HtmlRender", () => {
       yield* htmlRender.publish({ localImages: true, threadId, ...page });
       yield* mcpSessions.clear(threadId);
       expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toBe(undefined);
-    }).pipe(Effect.provide(layerTest)),
-  );
-
-  it.effect("never ends a published title on half of an emoji at the length limit", () =>
-    Effect.gen(function* () {
-      const htmlRender = yield* HtmlRender.HtmlRender;
-      const fits = "a".repeat(199);
-      const reference = yield* htmlRender.publish({
-        localImages: true,
-        threadId: ThreadId.make("thread-html-render-emoji"),
-        html: "<p>x</p>",
-        title: `${fits}🚀 more`,
-        height: 200,
-      });
-      expect(reference.title).toBe(fits);
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -558,6 +545,38 @@ describe("HtmlRender", () => {
     }),
   );
 
+  it.live("words console messages as Chrome's console does", (ctx) =>
+    Effect.gen(function* () {
+      const executable = (yield* HostProcess.Environment)[TEST_BROWSER_ENV];
+      if (!executable) return ctx.skip(`Set ${TEST_BROWSER_ENV} to run this test.`);
+      yield* Effect.gen(function* () {
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        const preview = yield* htmlRender.preview({
+          localImages: true,
+          html: `<script>
+            console.log("%c Loaded", "color: green; font-weight: bold");
+            console.error("Invalid DOM property '%s'. Did you mean '%s'?%s", "class", "className", " at ul");
+            console.log("%d of %i rows, %f%%", 3, 7.9, 42.5, "extra");
+            console.log("100% done %s");
+            console.log("%s: %d", "%s", "item", 42);
+            console.dir("literal %c", { depth: null });
+            console.assert(false, "total is %d", 3);
+          </script>`,
+        });
+
+        expect(preview.consoleMessages.map(({ text }) => text)).toEqual([
+          " Loaded",
+          "Invalid DOM property 'class'. Did you mean 'className'? at ul",
+          "3 of 7 rows, 42.5% extra",
+          "100% done %s",
+          "item: 42",
+          "literal %c Object",
+          "Assertion failed: total is 3",
+        ]);
+      }).pipe(Effect.provide(layerHtmlRender(executable)));
+    }),
+  );
+
   it.live("keeps the page off this machine's local network", (ctx) =>
     Effect.gen(function* () {
       const executable = (yield* HostProcess.Environment)[TEST_BROWSER_ENV];
@@ -652,6 +671,25 @@ describe("HtmlRender", () => {
 
       const uncHtml = `<img src="file:///\\server/share/a.png">`;
       expect(yield* htmlRender.prepare(uncHtml, true)).toContain(uncHtml);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("decodes a file:/// image URL before trying its literal path", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const htmlRender = yield* HtmlRender.HtmlRender;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-html-images-" });
+      const spaced = path.join(directory, "a b.png");
+      const GIF_BYTES = new TextEncoder().encode("GIF89a");
+      yield* fileSystem.writeFile(spaced, PNG_BYTES);
+      yield* fileSystem.writeFile(path.join(directory, "a%20b.png"), GIF_BYTES);
+
+      const prepared = yield* htmlRender.prepare(
+        `<img src="${NodeURL.pathToFileURL(spaced).href}">`,
+        true,
+      );
+      expect(prepared).toContain(`<img src="data:image/png;base64,${Base64.encode(PNG_BYTES)}">`);
     }).pipe(Effect.provide(layerTest)),
   );
 });

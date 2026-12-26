@@ -1,5 +1,6 @@
-import { NodeHttpServer } from "@effect/platform-node";
-import { type ExecutionEnvironmentDescriptor, OrchestratorMcpFailure } from "@t3tools/contracts";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -13,14 +14,13 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
-import { Tool, Toolkit } from "effect/ai";
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpServer,
-  HttpServerRequest,
-  HttpServerResponse,
-} from "effect/http";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -487,33 +487,6 @@ it.effect("resolves a link at its answering address without waiting out a sleepi
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("resolves a link on a new connection when its kept one stops answering", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const b = yield* serveB(box);
-      const a = yield* makeA(laptop);
-      const pairing = yield* b.auth.issuePairingCredential();
-      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
-      // Leaves a kept connection behind, as the wait before a remote task's reply is read does.
-      yield* a.links.resolve(box.environmentId);
-
-      yield* Ref.set(b.quietOnKeptConnections, true);
-      const resolving = yield* a.links.resolve(box.environmentId).pipe(Effect.forkScoped);
-      yield* Queue.take(b.unanswered);
-      // Well inside the probe's deadline, which the kept connection alone would use up.
-      yield* TestClock.adjust(Duration.seconds(1));
-      expect((yield* Fiber.join(resolving)).url).toBe(b.url);
-
-      // The quiet connection is gone: a resolve that used it again would be left unanswered.
-      const next = yield* a.links.resolve(box.environmentId).pipe(
-        Effect.map((peer) => peer.url),
-        Effect.raceFirst(Queue.take(b.unanswered).pipe(Effect.as("left unanswered"))),
-      );
-      expect(next).toBe(b.url);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
 it.effect("tells the agent to link again once the peer revokes the link or it expires", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -671,20 +644,4 @@ it.effect(
         ).toMatchObject({ urls: [b.url] });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-it.effect("a link that lost its credential is not listed as reachable", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const b = yield* serveB(box);
-      const a = yield* makeA(laptop);
-      const pairing = yield* b.auth.issuePairingCredential();
-      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
-      yield* a.sql`UPDATE peer_environment_links SET secret_name = 'missing-secret'`;
-
-      const lost = yield* probe(a).pipe(Effect.flip);
-      expect(lost.message).toContain("lost its credential");
-      expect((yield* a.links.list).map((link) => link.status)).not.toEqual(["reachable"]);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -14,7 +14,7 @@
 
 DAL Code runs the coding agents on your machine and gives them one interface. Start a thread at your desk, then approve the next step from another client.
 
-It works with Claude Code, Codex, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, DAL Code can control it.
+It works with Claude Code, Codex, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, GitHub Copilot, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, DAL Code can control it.
 
 This repository is derived from the MIT-licensed T3 Code source. The product name, branding, and distribution here are DAL Code's. Official T3 Code downloads, app store listings, and `t3.codes` belong to the upstream project, not this fork.
 

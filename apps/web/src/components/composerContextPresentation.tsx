@@ -7,14 +7,14 @@ import {
   resolveReviewCommentSectionTitle,
 } from "@t3tools/shared/reviewCommentFormat";
 import { ReadOnlySourcePreview } from "./files/AttachmentFilePreview";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
-  ChatAttachment,
   ComposerContextId,
   EnvironmentContextRecord,
-  EnvironmentId,
-  PreviewAnnotationPayload,
   ThreadContextRecord,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/composerContext";
+import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { videoMimeType } from "@t3tools/shared/video";
@@ -24,7 +24,6 @@ import { MessageCircleIcon, MousePointerClickIcon, QuoteIcon } from "lucide-reac
 import { createContext, type ReactElement, type ReactNode, use } from "react";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
-import { documentChipKindForFileName } from "~/pierre-icons";
 import { ComposerContextActionsContext } from "./composerContextActions";
 
 import type { ComposerFileAttachment, ComposerImageAttachment } from "~/composerDraftStore";
@@ -84,7 +83,7 @@ export type ComposerDraftContextRecord =
   | {
       kind: "preview-annotation";
       record: PreviewAnnotationPayload;
-      screenshot?: Pick<ComposerImageAttachment, "previewUrl"> | undefined;
+      screenshot?: ComposerImageAttachment | undefined;
     }
   | {
       kind: "image";
@@ -132,7 +131,6 @@ export function composerContextRecordsFromDraft(input: {
         readonly attachment: ChatAttachment;
         readonly url: string | null;
         readonly contextIds?: ReadonlyArray<ComposerContextId> | undefined;
-        readonly annotationContextIds?: ReadonlyArray<ComposerContextId> | undefined;
       }>
     | undefined;
   environmentId?: EnvironmentId | undefined;
@@ -187,19 +185,11 @@ export function composerContextRecordsFromDraft(input: {
     records.set(reviewCommentContextId(record.id), { kind: "review-comment", record });
   }
   const imagesById = new Map((input.images ?? []).map((image) => [image.id, image]));
-  const queuedScreenshots = new Map(
-    (input.existingAttachments ?? []).flatMap(({ attachment, url, annotationContextIds }) =>
-      isQueuedImageAttachment(attachment) && url !== null
-        ? (annotationContextIds ?? []).map((contextId) => [contextId, { previewUrl: url }] as const)
-        : [],
-    ),
-  );
   for (const record of input.previewAnnotations ?? []) {
-    const contextId = previewAnnotationContextId(record.id);
-    records.set(contextId, {
+    records.set(previewAnnotationContextId(record.id), {
       kind: "preview-annotation",
       record,
-      screenshot: imagesById.get(record.id) ?? queuedScreenshots.get(contextId),
+      screenshot: imagesById.get(record.id),
     });
   }
   for (const record of input.threadContexts ?? []) {
@@ -277,7 +267,6 @@ function ImageContextChip(props: {
     <SharedTooltipTrigger
       render={
         <ImageChipButton
-          kind="image"
           name={props.record.name}
           size={formatAttachmentSize(props.record.sizeBytes, messages, locale)}
           suffix={suffix}
@@ -337,7 +326,6 @@ function FileContextChip(props: {
     <FileChip
       name={displayName}
       isVideo={isVideo}
-      kind={isVideo ? "video" : (documentChipKindForFileName(props.record.name) ?? "file")}
       error={props.upload?.status === "failed"}
       unresolved={needsReattach}
       suffix={suffix}
@@ -493,7 +481,9 @@ function ComposerReviewCommentDetails({ comment }: { comment: ReviewCommentConte
   return (
     <div className="space-y-2 overflow-hidden rounded-lg border border-border/70 bg-background/70 p-3">
       <div className="space-y-1">
-        <div className="truncate text-xs font-medium text-foreground">{comment.filePath}</div>
+        <div dir="ltr" className="truncate text-xs font-medium text-foreground">
+          {comment.filePath}
+        </div>
         <div className="text-secondary-label text-2xs">
           {reviewCommentSectionText(sectionTitle, messages)} ·{" "}
           {reviewCommentRangeText(comment.rangeLabel, messages)}
@@ -519,7 +509,7 @@ function ComposerReviewCommentDetails({ comment }: { comment: ReviewCommentConte
 
 function PreviewAnnotationContextChip(props: {
   annotation: PreviewAnnotationPayload;
-  screenshot: Pick<ComposerImageAttachment, "previewUrl"> | undefined;
+  screenshot: ComposerImageAttachment | undefined;
   detailsMode: ContextPresentationCapability["details"];
 }) {
   const m = useMessages();
@@ -545,7 +535,7 @@ function ComposerPreviewAnnotationDetails({
   screenshot,
 }: {
   annotation: PreviewAnnotationPayload;
-  screenshot: Pick<ComposerImageAttachment, "previewUrl"> | undefined;
+  screenshot: ComposerImageAttachment | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();

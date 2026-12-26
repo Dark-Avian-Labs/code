@@ -1,3 +1,4 @@
+import type { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
   McpAppRequestError,
   type McpAppCallToolInput,
@@ -7,10 +8,8 @@ import {
   type McpAppToolInfo,
   type McpAppToolInfoInput,
   type McpAppUpdateModelContextInput,
-  type OrchestrationV2AppThread,
-  type ThreadId,
-  type TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/mcpApps";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { mcpAppToolCallableByApp, type McpAppReference } from "@t3tools/shared/mcpApp";
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Context from "effect/Context";
@@ -116,15 +115,10 @@ const make = Effect.gen(function* () {
     resolved: Effect.Success<ReturnType<typeof resolve>>,
     name: string,
   ) {
-    const { resolveToolName } = resolved.mcpApps;
-    const toolName = resolveToolName
-      ? resolveToolName({ server: resolved.app.server, sourceTool: resolved.app.tool, name })
-      : name;
-    if (toolName === undefined) return undefined;
     const tools = yield* resolved.mcpApps
       .listTools({ providerThread: resolved.providerThread, server: resolved.app.server })
       .pipe(Effect.mapError(adapterFailure(threadId)));
-    return tools.find((tool) => tool.name === toolName);
+    return tools.find((tool) => tool.name === name);
   });
 
   const toolInfo = Effect.fn("McpAppRequests.toolInfo")(function* (input: McpAppToolInfoInput) {
@@ -150,7 +144,7 @@ const make = Effect.gen(function* () {
       .callTool({
         providerThread: resolved.providerThread,
         server: resolved.app.server,
-        tool: tool.name,
+        tool: input.name,
         arguments: input.arguments,
       })
       .pipe(Effect.mapError(adapterFailure(input.threadId)));

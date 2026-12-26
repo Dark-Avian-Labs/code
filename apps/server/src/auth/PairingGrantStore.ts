@@ -1,18 +1,18 @@
 import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
+  mcpApprovalCode,
+  PAIRING_CODE_ALPHABET,
+  PAIRING_CODE_LENGTH,
+  parseMcpApprovalCode,
+  connectDeviceVerificationCode,
   type AuthClientMetadata,
   type AuthConnectDevice,
   type AuthEnvironmentScope,
   type AuthMcpClientAccess,
   type AuthPairingLink,
-  mcpApprovalCode,
-  PAIRING_CODE_ALPHABET,
-  PAIRING_CODE_LENGTH,
-  parseMcpApprovalCode,
   type ServerAuthBootstrapMethod,
-  connectDeviceVerificationCode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
 import {
   DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS,
   isValidDesktopBootstrapToken,
@@ -475,13 +475,6 @@ const make = Effect.gen(function* () {
       (isDevStartupToken ? DEV_STARTUP_TTL_HOURS : DEFAULT_ONE_TIME_TOKEN_TTL_MINUTES);
     const now = yield* DateTime.now;
     const expiresAt = DateTime.add(now, { milliseconds: Duration.toMillis(ttl) });
-    if (Number.isNaN(expiresAt.epochMilliseconds)) {
-      return yield* new PairingCredentialIssueError({
-        pairingLinkId: id,
-        subject: input?.subject ?? "one-time-token",
-        cause: new RangeError("The TTL puts the expiry date out of range."),
-      });
-    }
     const issued: IssuedBootstrapCredential = {
       id,
       credential,

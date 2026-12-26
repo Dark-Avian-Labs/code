@@ -1,5 +1,8 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
-import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
+import {
+  SourceControlProviderKind,
+  SourceControlProviderError,
+  type SourceControlProviderDiscoveryItem,
+} from "@t3tools/contracts/sourceControl";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -10,10 +13,6 @@ import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import {
-  SourceControlProviderError,
-  type SourceControlProviderDiscoveryItem,
-} from "@t3tools/contracts";
 
 import * as BuiltInDrivers from "./builtInDrivers.ts";
 import { sourceControlDefinitions } from "./sourceControlDefinitions.ts";
@@ -34,8 +33,6 @@ const PROVIDER_DETECTION_CACHE_CAPACITY = 2_048;
 const PROVIDER_DETECTION_CACHE_TTL = Duration.seconds(5);
 const UNKNOWN_REMOTE_CACHE_CAPACITY = 512;
 const UNKNOWN_REMOTE_CACHE_TTL = Duration.hours(1);
-// An SSH host names no forge, so only a CLI's sign-in can claim it, and that can happen any time.
-const UNCLAIMED_SSH_REMOTE_CACHE_TTL = Duration.minutes(1);
 
 export interface SourceControlProviderRegistration {
   readonly kind: SourceControlProviderKind;
@@ -170,7 +167,6 @@ function claimingKind(remoteUrl: string): SourceControlProviderKind | undefined 
 // Failed probes are not cached, so cwd is irrelevant; equality ignores lookup, unlike Data.Class.
 class UnknownRemoteLookup {
   readonly key: string;
-  readonly ssh: boolean;
   readonly lookup: Effect.Effect<UnknownRemoteVerdict>;
 
   constructor(
@@ -178,7 +174,6 @@ class UnknownRemoteLookup {
     lookup: Effect.Effect<UnknownRemoteVerdict>,
   ) {
     this.lookup = lookup;
-    this.ssh = isSshRemoteUrl(context.remoteUrl);
     this.key = [
       context.provider.name,
       context.provider.baseUrl,
@@ -288,12 +283,8 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
     (request: UnknownRemoteLookup) => request.lookup,
     {
       capacity: UNKNOWN_REMOTE_CACHE_CAPACITY,
-      timeToLive: (exit, request) =>
-        !Exit.isSuccess(exit) || !exit.value.settled
-          ? Duration.zero
-          : exit.value.provider === null && request.ssh
-            ? UNCLAIMED_SSH_REMOTE_CACHE_TTL
-            : UNKNOWN_REMOTE_CACHE_TTL,
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit) && exit.value.settled ? UNKNOWN_REMOTE_CACHE_TTL : Duration.zero,
     },
   );
   const settingsChanges = yield* serverSettings.subscribeChanges;
@@ -349,19 +340,7 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
             }),
         ),
       );
-      const selected = selectProviderContext(remotes.remotes);
-      const context = yield* refineContext(cwd, selected);
-      if (context?.provider.kind !== "unknown") return context;
-      // An origin no integration claims must not hide a remote on a recognized host.
-      const recognized = remotes.remotes
-        .map((remote) => {
-          const provider = sourceControlDefinitions.recognizeRemote(remote.url);
-          return provider && provider.kind !== "unknown"
-            ? { provider, remoteName: remote.name, remoteUrl: remote.url }
-            : null;
-        })
-        .find((candidate) => candidate !== null);
-      return recognized ?? context;
+      return yield* refineContext(cwd, selectProviderContext(remotes.remotes));
     },
   );
 
@@ -425,9 +404,9 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
       Effect.tap((items) => {
         const fingerprint = discoveryFingerprint(items);
         if (fingerprint === lastDiscovery) return Effect.void;
-        // The first discovery counts: a remote may have been asked about before the sign-in.
+        const changed = lastDiscovery !== undefined;
         lastDiscovery = fingerprint;
-        return Cache.invalidateAll(unknownRemoteCache);
+        return changed ? Cache.invalidateAll(unknownRemoteCache) : Effect.void;
       }),
     ),
   });

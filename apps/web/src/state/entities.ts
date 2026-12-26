@@ -1,5 +1,6 @@
-import * as DateTime from "effect/DateTime";
+import type * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
 import { msg } from "gt-react";
 import { delegatedChildIsWorking } from "@t3tools/client-runtime/state/models";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -7,6 +8,7 @@ import type {
   EnvironmentProject,
   EnvironmentThread,
   EnvironmentThreadShell,
+  EnvironmentThreadOutline,
   EnvironmentThreadStructure,
   ThreadStructure,
   ThreadStructureVisibleTurnItem,
@@ -22,20 +24,20 @@ import {
   parseThreadKey,
   threadKey,
 } from "@t3tools/client-runtime/state/entities";
-import type { ScopedProjectRef, ScopedThreadRef, ThreadIssueLink } from "@t3tools/contracts";
+import type { EnvironmentId, NodeId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
-  EnvironmentId,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2ThreadShell,
-  NodeId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
+import { useEnvironmentQuery } from "./query";
 import { environmentPresentations } from "./presentation";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import {
@@ -75,7 +77,6 @@ const EMPTY_THREAD_PROJECTION_ATOM = Atom.make<EnvironmentThread | null>(null).p
 const EMPTY_THREAD_STATUS_ATOM = Atom.make<EnvironmentThreadStatus>("empty").pipe(
   Atom.withLabel("web-thread-status:empty"),
 );
-const NOT_BEHIND_ATOM = Atom.make(false).pipe(Atom.withLabel("web-thread-behind-shell:empty"));
 const EMPTY_VISIBLE_TURN_ITEMS_ATOM = Atom.make(EMPTY_VISIBLE_TURN_ITEMS).pipe(
   Atom.withLabel("web-thread-visible-turn-items:empty"),
 );
@@ -124,6 +125,45 @@ export function useServerConfigs() {
   return useAtomValue(environmentPresentations.serverConfigsAtom);
 }
 
+function sameEnvironmentIdSet(
+  previous: ReadonlySet<EnvironmentId>,
+  next: ReadonlySet<EnvironmentId>,
+): boolean {
+  if (previous.size !== next.size) return false;
+  const previousValues = previous.values();
+  for (const id of next) {
+    if (previousValues.next().value !== id) return false;
+  }
+  return true;
+}
+
+const serverConfigEnvironmentIdsAtom = Atom.make((get) => {
+  const next = new Set<EnvironmentId>(get(environmentPresentations.serverConfigsAtom).keys());
+  const previous = Option.getOrNull(get.self<ReadonlySet<EnvironmentId>>());
+  return previous !== null && sameEnvironmentIdSet(previous, next) ? previous : next;
+}).pipe(Atom.withLabel("web-server-config-environment-ids"));
+
+const projectOrganizationEnvironmentIdsAtom = Atom.make((get) => {
+  const next = new Set<EnvironmentId>();
+  for (const [environmentId, config] of get(environmentPresentations.serverConfigsAtom)) {
+    if (config.environment.capabilities.projectOrganization === true) {
+      next.add(environmentId);
+    }
+  }
+  const previous = Option.getOrNull(get.self<ReadonlySet<EnvironmentId>>());
+  return previous !== null && sameEnvironmentIdSet(previous, next) ? previous : next;
+}).pipe(Atom.withLabel("web-project-organization-environment-ids"));
+
+/** Enabled environments whose server config has loaded; skips unrelated config pushes. */
+export function useServerConfigEnvironmentIds(): ReadonlySet<EnvironmentId> {
+  return useAtomValue(serverConfigEnvironmentIdsAtom);
+}
+
+/** Enabled environments whose server supports pinning and archiving projects. */
+export function useProjectOrganizationEnvironmentIds(): ReadonlySet<EnvironmentId> {
+  return useAtomValue(projectOrganizationEnvironmentIdsAtom);
+}
+
 /** Whether any connected environment is hiding tagged threads right now. */
 export function useAnyEnvironmentHiding(): boolean {
   return useAtomValue(environmentThreadShells.anyEnvironmentHidingAtom);
@@ -160,12 +200,9 @@ const paletteThreadShellsAtom = quietThreadShellList(
   { followOpens: true },
 );
 
-/**
- * Visible thread shells held through streaming ticks while mounted. `enabled: false` reads
- * none, so a palette view that lists no threads does not follow them.
- */
-export function usePaletteThreadShells(enabled = true): ReadonlyArray<EnvironmentThreadShell> {
-  return useAtomValue(enabled ? paletteThreadShellsAtom : EMPTY_THREAD_SHELLS_ATOM);
+/** Visible thread shells held through streaming ticks while mounted. */
+export function usePaletteThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
+  return useAtomValue(paletteThreadShellsAtom);
 }
 
 export function useAllEnvironmentShellsBootstrapped(): boolean {
@@ -181,11 +218,6 @@ export function useDelegatedUnderParent(): ReadonlySet<string> {
   return useAtomValue(environmentThreadShells.delegatedUnderParentAtom);
 }
 
-/** Projects holding tasks that show under a delegating parent, by `projectKey`. */
-export function useDelegatedUnderParentProjectKeys(): ReadonlySet<string> {
-  return useAtomValue(environmentThreadShells.delegatedUnderParentProjectKeysAtom);
-}
-
 export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | null {
   return useAtomValue(ref === null ? EMPTY_PROJECT_ATOM : environmentProjects.projectAtom(ref));
 }
@@ -193,14 +225,6 @@ export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | n
 export function useThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),
-  );
-}
-
-/** Whether the thread had activity after `epochMs`. Re-renders only when that answer changes. */
-export function useThreadShellNewerThan(ref: ScopedThreadRef | null, epochMs: number | null) {
-  return useAtomValue(
-    ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.threadShellAtom(ref),
-    (shell) => epochMs !== null && shell !== null && Date.parse(shell.updatedAt) > epochMs,
   );
 }
 
@@ -220,6 +244,26 @@ export function useQuietThreadShellSelector<A>(
     ref === null ? EMPTY_THREAD_SHELL_ATOM : environmentThreadShells.quietThreadShellAtom(ref),
     select,
   );
+}
+
+const selectShellModelInstanceId = (shell: EnvironmentThreadShell | null) =>
+  shell === null ? null : shell.modelSelection.instanceId;
+const selectShellModel = (shell: EnvironmentThreadShell | null) =>
+  shell === null ? null : shell.modelSelection.model;
+
+/** A thread's model. The shell can leave the thread out; its family read still carries the row. */
+export function useThreadModelSelection(
+  ref: ScopedThreadRef | null,
+): Pick<ModelSelection, "instanceId" | "model"> | null {
+  const instanceId = useQuietThreadShellSelector(ref, selectShellModelInstanceId);
+  const model = useQuietThreadShellSelector(ref, selectShellModel);
+  const family = useEnvironmentQuery(
+    ref !== null && instanceId === null
+      ? threadFamilies.familyAtom(ref.environmentId, ref.threadId)
+      : null,
+  );
+  if (instanceId !== null && model !== null) return { instanceId, model };
+  return family.data?.threads.find((row) => row.id === ref?.threadId)?.modelSelection ?? null;
 }
 
 /** The thread's `{ projectId, worktreePath }`, holding through non-workspace shell changes. */
@@ -275,6 +319,63 @@ export function useQuietThreadProjection(
   );
 }
 
+/** The structure without rows and nodes, held through tool starts and finishes; see ThreadOutline. */
+export function useThreadOutline(ref: ScopedThreadRef | null): EnvironmentThreadOutline | null {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.threadOutlineAtom(ref),
+  );
+}
+
+const nullSelections = new WeakMap<object, Atom.Atom<unknown>>();
+
+function nullSelectionAtom<S, A>(select: (value: S) => A, empty: S): Atom.Atom<A> {
+  let atom = nullSelections.get(select);
+  if (atom === undefined) {
+    atom = Atom.make(() => select(empty));
+    nullSelections.set(select, atom);
+  }
+  return atom as Atom.Atom<A>;
+}
+
+/**
+ * One value read from the thread's structure, held while it stays equal: a tool start or finish
+ * that leaves it alone does not render the caller. `select` must keep its identity between renders.
+ */
+export function useThreadStructureValue<A>(
+  ref: ScopedThreadRef | null,
+  select: (structure: ThreadStructure | null) => A,
+): A {
+  return useAtomValue(
+    ref === null
+      ? nullSelectionAtom(select, null)
+      : environmentThreadDetails.structureValueAtom(ref, select),
+  );
+}
+
+/** As `useThreadStructureValue`, over the rows `useQuietThreadVisibleTurnItems` returns. */
+export function useQuietThreadVisibleTurnItemsValue<A>(
+  ref: ScopedThreadRef | null,
+  select: (rows: ReadonlyArray<ThreadStructureVisibleTurnItem>) => A,
+): A {
+  return useAtomValue(
+    ref === null
+      ? nullSelectionAtom(select, EMPTY_VISIBLE_TURN_ITEMS)
+      : environmentThreadDetails.quietVisibleTurnItemsValueAtom(ref, select),
+  );
+}
+
+const EMPTY_THREAD_NODES: ThreadStructure["nodes"] = Object.freeze([]);
+const selectThreadNodes = (thread: EnvironmentThreadStructure | null) =>
+  thread?.projection.nodes ?? EMPTY_THREAD_NODES;
+
+/** The thread's execution nodes, which the outline leaves out: every tool call replaces them. */
+export function useThreadNodes(ref: ScopedThreadRef | null): ThreadStructure["nodes"] {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_PROJECTION_ATOM : environmentThreadDetails.quietThreadAtom(ref),
+    selectThreadNodes,
+  );
+}
+
 /** The detail's live visit mark, which the thread structure leaves out. */
 export function useThreadLastVisitedAt(ref: ScopedThreadRef | null): DateTime.Utc | null {
   return useAtomValue(
@@ -292,12 +393,6 @@ export function useThreadUpdatedAt(ref: ScopedThreadRef | null): DateTime.Utc | 
 export function useThreadStatus(ref: ScopedThreadRef | null): EnvironmentThreadStatus {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_STATUS_ATOM : environmentThreadDetails.statusAtom(ref),
-  );
-}
-
-export function useThreadBehindShell(ref: ScopedThreadRef | null): boolean {
-  return useAtomValue(
-    ref === null ? NOT_BEHIND_ATOM : environmentThreadDetails.behindShellAtom(ref),
   );
 }
 
@@ -451,12 +546,6 @@ export function readThreadCheckpointSummaries(ref: ScopedThreadRef) {
   return appAtomRegistry.get(environmentThreadDetails.checkpointSummariesAtom(ref));
 }
 
-/** Epoch ms of the loaded detail, read once: subscribing would re-render on every text delta. */
-export function readThreadDetailUpdatedAt(ref: ScopedThreadRef): number | null {
-  const thread = appAtomRegistry.get(environmentThreadDetails.threadAtom(ref));
-  return thread === null ? null : DateTime.toEpochMillis(thread.projection.updatedAt);
-}
-
 export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | null {
   return appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
 }
@@ -516,6 +605,22 @@ export function readEnvironmentSupportsAutoSettleOptOut(environmentId: Environme
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
       .threadAutoSettleOptOut === true
+  );
+}
+
+const environmentSupportsReviewFileGroupsAtomFamily = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make(
+    (get) =>
+      get(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
+        .reviewFileGroups === true,
+  ).pipe(Atom.withLabel(`web-env-supports-review-file-groups:${environmentId}`)),
+);
+
+export function useEnvironmentSupportsReviewFileGroups(environmentId: EnvironmentId | null) {
+  return useAtomValue(
+    environmentId === null
+      ? FALSE_BOOLEAN_ATOM
+      : environmentSupportsReviewFileGroupsAtomFamily(environmentId),
   );
 }
 

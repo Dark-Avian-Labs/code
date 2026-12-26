@@ -8,15 +8,15 @@ import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 
 import {
   ensureTailscaleServe,
   manageTailscaleServe,
-  parseTailscaleRoutedAddresses,
   parseTailscaleServeRootHolders,
   parseTailscaleServeRoutesTo,
   parseTailscaleStatus,
@@ -308,30 +308,6 @@ describe("tailscale", () => {
       assertCarriesNoSecret(error, "tskey-auth-secret-token-value");
     });
   });
-
-  it.effect("lists tailnet addresses only while Tailscale routes traffic to them", () =>
-    Effect.gen(function* () {
-      const status = (BackendState: string, TUN: boolean) =>
-        JSON.stringify({
-          BackendState,
-          TUN,
-          Self: { TailscaleIPs: ["100.101.0.1"] },
-          Peer: { "nodekey:box": { TailscaleIPs: ["100.105.1.20", "fd7a:115c:a1e0::5"] } },
-        });
-      assert.deepEqual(
-        [...(yield* parseTailscaleRoutedAddresses(status("Running", true)))],
-        ["100.101.0.1", "100.105.1.20", "fd7a:115c:a1e0::5"],
-      );
-      assert.equal((yield* parseTailscaleRoutedAddresses(status("Stopped", true))).size, 0);
-      // Userspace networking: the OS sends traffic for peers around Tailscale.
-      assert.equal((yield* parseTailscaleRoutedAddresses(status("Running", false))).size, 0);
-      assert.equal(
-        (yield* parseTailscaleRoutedAddresses(`{"BackendState":"Running","TUN":true,"Peer":null}`))
-          .size,
-        0,
-      );
-    }),
-  );
 
   // regression: #35510 - without the https capability `tailscale serve` prints an
   // enablement notice, writes no Serve config, and still exits 0.

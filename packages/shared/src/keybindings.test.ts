@@ -1,9 +1,9 @@
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
 import {
   MAX_KEYBINDINGS_COUNT,
-  canonicalJsonDigest,
   type KeybindingRule,
   type ResolvedKeybindingsConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/keybindings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -298,7 +298,7 @@ describe("extractKeybindingOverrides", () => {
     const reorderedNavigationBack = mergeWithDefaultKeybindings(
       compileResolvedKeybindingsConfig([
         { key: "mod+ü", command: "script.build.run" },
-        ...DEFAULT_KEYBINDINGS.filter((rule) => rule.command === "navigation.back"),
+        { key: "mod+[", command: "navigation.back", when: "!terminalFocus" },
       ]),
     );
     const extractedNavigationBack = extractKeybindingOverrides(reorderedNavigationBack);
@@ -318,7 +318,7 @@ describe("extractKeybindingOverrides", () => {
       mergedNavigationBack
         .filter((rule) => matchesKeybindingShortcut(germanBracketEvent, rule.shortcut, "MacIntel"))
         .map((rule) => rule.command),
-    ).toEqual(["script.build.run", "navigation.back", "navigation.back"]);
+    ).toEqual(["script.build.run", "navigation.back"]);
 
     const reorderedUsageDay = mergeWithDefaultKeybindings(
       compileResolvedKeybindingsConfig([

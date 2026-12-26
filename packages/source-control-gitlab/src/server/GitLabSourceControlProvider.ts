@@ -1,8 +1,11 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import {
+  SourceControlProviderKind,
+  SourceControlProviderError,
+  type ChangeRequest,
+} from "@t3tools/contracts/sourceControl";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { SourceControlProviderError, type ChangeRequest } from "@t3tools/contracts";
 import {
   parseGitRemoteHost,
   unknownRemoteProvider as unknownHostProvider,
@@ -11,20 +14,15 @@ import {
 import * as GitLabCli from "./GitLabCli.ts";
 import * as GitLabChangeRequestTemplate from "./gitLabChangeRequestTemplate.ts";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
-import { makeKeyringCliProcess } from "@t3tools/source-control-core/server/keyringCliProcess";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
-import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
   combinedAuthOutput,
   firstSafeAuthLine,
   matchFirst,
   parseCliHost,
-  probeSourceControlProvider,
   providerAuth,
-  refineWithSpec,
   type SourceControlAuthProbeInput,
   type SourceControlCliDiscoverySpec,
-  type SourceControlManagedCliDiscoverySpec,
   type SourceControlUnknownRemoteRefinementInput,
 } from "@t3tools/source-control-core/server/discovery";
 import {
@@ -86,10 +84,14 @@ function parseGitLabAuth(input: SourceControlAuthProbeInput) {
   }
 
   if (input.exitCode !== 0) {
+    const detail = firstSafeAuthLine(output);
     return providerAuth({
       status: "unauthenticated",
       host,
-      detail: firstSafeAuthLine(output) ?? "Run `glab auth login` to authenticate GitLab CLI.",
+      detail:
+        detail && !HOST_LINE_PATTERN.test(detail)
+          ? detail
+          : "Run `glab auth login` to authenticate GitLab CLI.",
     });
   }
 
@@ -104,7 +106,7 @@ const GITLAB_HOST_NOT_LOGGED_IN_PATTERN =
   /\bnot (?:been )?authenticated with glab\b|\bno gitlab instances? ha(?:s|ve) been authenticated\b/iu;
 
 function refineUnknownGitLabRemote(input: SourceControlUnknownRemoteRefinementInput) {
-  const host = (input.context.requestedHost ?? input.context.provider.name).toLowerCase();
+  const host = input.context.provider.name.toLowerCase();
   const output = combinedAuthOutput(input.auth);
   const authenticated = parseGitLabAuthStatusHosts(output).some(
     (entry) => entry.account !== null && entry.host === host,
@@ -117,10 +119,7 @@ function refineUnknownGitLabRemote(input: SourceControlUnknownRemoteRefinementIn
   return {
     kind: SourceControlProviderKind.make("gitlab"),
     name: "GitLab Self-Hosted",
-    baseUrl:
-      input.context.requestedHost === undefined
-        ? input.context.provider.baseUrl
-        : `https://${input.context.requestedHost}`,
+    baseUrl: input.context.provider.baseUrl,
   } as const;
 }
 
@@ -180,10 +179,7 @@ export const discovery = {
       : GitLabCli.WITHOUT_ENVIRONMENT_TOKEN;
   },
   // glab host matching requires the remote's exact spelling.
-  remoteRefinementArgs: ({ provider, remoteUrl, requestedHost }) => {
-    if (requestedHost !== undefined) {
-      return ["auth", "status", "--hostname", requestedHost];
-    }
+  remoteRefinementArgs: ({ provider, remoteUrl }) => {
     const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/]+)/iu.exec(remoteUrl.trim())?.[1];
     const remoteHost = authority
       ? authority.slice(authority.lastIndexOf("@") + 1)
@@ -199,48 +195,9 @@ export const discovery = {
     "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).",
 } satisfies SourceControlCliDiscoverySpec;
 
-/** The auth probes read glab's keyring, so they spawn with the same D-Bus guard as `GitLabCli`. */
-export const makeDiscovery = Effect.gen(function* () {
-  const process = yield* makeKeyringCliProcess;
-  return {
-    type: "managed-cli",
-    kind: discovery.kind,
-    label: discovery.label,
-    installHint: discovery.installHint,
-    probe: (cwd) => probeSourceControlProvider({ spec: discovery, process, cwd }),
-    refineUnknownRemote: ({ cwd, context }) =>
-      refineWithSpec({ spec: discovery, process, cwd, context }),
-  } satisfies SourceControlManagedCliDiscoverySpec;
-});
-
 export const make = Effect.gen(function* () {
   const gitlab = yield* GitLabCli.GitLabCli;
-  const { git } = yield* SourceControlHost.SourceControlHost;
-  const process = yield* makeKeyringCliProcess;
-  const limits = yield* SourceControlRateLimit.SourceControlRateLimit;
-
-  /**
-   * Shares the pause PullRequestService keys by the project's host, so background branch lookups
-   * do not keep spending a throttled quota. Interactive reads still go out.
-   */
-  const throttled = Effect.fn("GitLabSourceControlProvider.throttled")(function* <A>(
-    context: SourceControlProvider.SourceControlProviderContext | undefined,
-    effect: Effect.Effect<A, GitLabCli.GitLabCliError>,
-  ) {
-    const host = context === undefined ? undefined : URL.parse(context.provider.baseUrl)?.hostname;
-    if (!host) return yield* effect;
-    const key = { provider: SourceControlProviderKind.make("gitlab"), host };
-    const interactive = yield* SourceControlRateLimit.Interactive;
-    const lease = yield* limits.check(key, interactive ? { allowPaused: true } : undefined);
-    return yield* effect.pipe(
-      Effect.tap(() => limits.recordSuccess({ ...key, lease })),
-      Effect.tapError((error) =>
-        error._tag === "GitLabCliRateLimitError"
-          ? limits.recordRateLimit({ ...key, lease })
-          : Effect.void,
-      ),
-    );
-  });
+  const { git, process } = yield* SourceControlHost.SourceControlHost;
 
   const publishHost = Effect.fn("GitLabSourceControlProvider.publishHost")(
     function* ({ cwd }: { readonly cwd: string }) {
@@ -357,35 +314,32 @@ export const make = Effect.gen(function* () {
     listChangeRequests: Effect.fn("GitLabSourceControlProvider.listChangeRequests")(
       function (input) {
         const source = SourceControlProvider.sourceControlRefFromInput(input);
-        return throttled(
-          input.context,
-          gitlab.listMergeRequests({
+        return gitlab
+          .listMergeRequests({
             cwd: input.cwd,
             headSelector: input.headSelector,
             ...(source ? { source } : {}),
             state: input.state,
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
             ...(input.repository !== undefined ? { repository: input.repository } : {}),
-          }),
-        ).pipe(
-          Effect.map((items) => items.map(toChangeRequest)),
-          Effect.mapError(
-            (error) =>
-              new SourceControlProviderError({
-                provider: SourceControlProviderKind.make("gitlab"),
-                operation: "listChangeRequests",
-                ...(error._tag === "SourceControlRateLimitPausedError"
-                  ? {}
-                  : { command: error.command }),
-                cwd: input.cwd,
-                reference: SourceControlProvider.transportSafeSourceControlErrorValue(
-                  input.headSelector,
-                ),
-                detail: error.detail,
-                cause: error,
-              }),
-          ),
-        );
+          })
+          .pipe(
+            Effect.map((items) => items.map(toChangeRequest)),
+            Effect.mapError(
+              (error) =>
+                new SourceControlProviderError({
+                  provider: SourceControlProviderKind.make("gitlab"),
+                  operation: "listChangeRequests",
+                  command: error.command,
+                  cwd: input.cwd,
+                  reference: SourceControlProvider.transportSafeSourceControlErrorValue(
+                    input.headSelector,
+                  ),
+                  detail: error.detail,
+                  cause: error,
+                }),
+            ),
+          );
       },
     ),
     getChangeRequest: Effect.fn("GitLabSourceControlProvider.getChangeRequest")(function (input) {
@@ -443,6 +397,7 @@ export const make = Effect.gen(function* () {
             ...(input.draft === true ? { draft: true } : {}),
           })
           .pipe(
+            Effect.map((created) => (created === undefined ? undefined : toChangeRequest(created))),
             Effect.mapError(
               (error) =>
                 new SourceControlProviderError({

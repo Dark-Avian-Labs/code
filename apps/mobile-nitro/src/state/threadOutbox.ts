@@ -1,42 +1,46 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { currentThreadGroup } from "@t3tools/client-runtime/state/thread-groups";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { provideAtomRuntime, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   pendingThreadCreationShell,
   resolveThreadOutboxDeliveryAction,
   shouldRetryThreadOutboxDelivery,
   threadOutboxRetryDelayMs,
 } from "@t3tools/client-runtime/state/thread-outbox";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
-  type ChatAttachment,
   CommandId,
   EnvironmentId,
   MessageId,
-  ModelSelection,
-  OrchestrationMessageContext,
   ProjectId,
-  ProviderInteractionMode,
-  RuntimeMode,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { restoreAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
 import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
 
+import { connectionAtomRuntime } from "../connection/runtime.ts";
+import { OutboxPairings } from "../connection/storage.ts";
 import { m as mNow } from "../i18n/messages.ts";
 import { t3Platform } from "../platform/native.ts";
 import { discardAttachmentFiles, SavedDraftAttachment } from "./attachmentCache.ts";
-import { uploadAttachmentsForSend } from "./composerAttachments.ts";
+import { unsentAttachmentsAtom, uploadAttachmentsForSend } from "./composerAttachments.ts";
 import { environmentShell } from "./environments.ts";
 import { alert } from "../ui/uikit.ts";
 import { appAtomRegistry } from "./registry.ts";
-import { environmentSession, sessionHasScope } from "./server.ts";
+import { environmentSession, serverEnvironment, sessionHasScope } from "./server.ts";
 import { workspaceConnections } from "./threadList.ts";
 import {
   environmentThreadShells,
@@ -57,6 +61,7 @@ const OUTBOX_FILE = "thread-outbox.json";
 
 const QueuedNewChat = Schema.Struct({
   environmentId: EnvironmentId,
+  pairingId: Schema.optional(Schema.String),
   threadId: ThreadId,
   messageId: MessageId,
   commandId: CommandId,
@@ -77,6 +82,8 @@ const QueuedNewChat = Schema.Struct({
   repositories: Schema.optional(Schema.Array(Schema.String)),
   /** A pull request whose worktree the thread runs in, checked out at its head first. */
   pullRequestReference: Schema.optional(Schema.String),
+  /** The group the thread starts in, under the group's name when it is sent. */
+  group: Schema.optional(ThreadGroup),
   /** Context chips the first message carries, such as the pull request it is about. */
   context: Schema.optional(OrchestrationMessageContext),
   createdAt: Schema.String,
@@ -133,16 +140,19 @@ export function readEnvironmentReady(environmentId: EnvironmentId): boolean {
   return appAtomRegistry.get(environmentReadyAtom(environmentId));
 }
 
+/** The chats whose message and uploads may go out: neither refused nor held. */
+const sendableChatsAtom = Atom.make((get) => {
+  const held = get(heldAtom);
+  return get(threadOutboxAtom).filter(
+    (chat) => chat.failure === undefined && held[chat.messageId] !== true,
+  );
+});
+
 /** The chats the outbox is sending now; the list shows them as launching threads. */
 export const launchingChatsAtom = Atom.make((get) => {
   const retrying = get(retryingAtom);
-  const held = get(heldAtom);
-  return get(threadOutboxAtom).filter(
-    (chat) =>
-      chat.failure === undefined &&
-      retrying[chat.messageId] !== true &&
-      held[chat.messageId] !== true &&
-      get(environmentReadyAtom(chat.environmentId)),
+  return get(sendableChatsAtom).filter(
+    (chat) => retrying[chat.messageId] !== true && get(environmentReadyAtom(chat.environmentId)),
   );
 }).pipe(Atom.withLabel("nitro:thread-outbox:sending"));
 
@@ -191,16 +201,21 @@ export function withLaunchingThreads(
 }
 
 let mutations: Promise<void> = Promise.resolve();
-const removalEpochs = new Map<EnvironmentId, number>();
-const pendingDiskCleanup = new Set<MessageId>();
+const removalControllers = new Map<EnvironmentId, AbortController>();
+let pendingDiskCleanup: Array<QueuedNewChat["attachments"][number]> | undefined;
 
-const withoutPendingCleanup = (chats: ReadonlyArray<QueuedNewChat>) =>
-  pendingDiskCleanup.size === 0
-    ? chats
-    : chats.filter((chat) => !pendingDiskCleanup.has(chat.messageId));
+// Removal invalidates work immediately, even while cleanup waits for a pending write.
+function removalSignal(environmentId: EnvironmentId) {
+  let controller = removalControllers.get(environmentId);
+  if (!controller) {
+    controller = new AbortController();
+    removalControllers.set(environmentId, controller);
+  }
+  return controller.signal;
+}
 
 function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-  const result = mutations.then(fn, fn);
+  const result = mutations.then(fn);
   mutations = result.then(
     () => undefined,
     () => undefined,
@@ -220,25 +235,29 @@ function publishOutbox(chats: ReadonlyArray<QueuedNewChat>) {
 
 async function writeOutbox(chats: ReadonlyArray<QueuedNewChat>): Promise<void> {
   await t3Platform().writeCacheFile(OUTBOX_FILE, encodeFile({ chats }));
-  for (const id of pendingDiskCleanup) {
-    if (!chats.some((chat) => chat.messageId === id)) pendingDiskCleanup.delete(id);
+  if (pendingDiskCleanup) {
+    discardAttachmentFiles(pendingDiskCleanup);
+    pendingDiskCleanup = undefined;
   }
 }
 
 const readOutbox = () => appAtomRegistry.get(threadOutboxAtom);
 
-function replaceChat(
-  messageId: MessageId,
-  change: (chat: QueuedNewChat) => QueuedNewChat | null,
-): Promise<void> {
+// Delivery and machine removal are final even if saving fails. The next successful
+// write persists the whole list, so only then can we discard the old file's attachments.
+function settleChats(matches: (chat: QueuedNewChat) => boolean, failure?: string) {
   return runSerialized(async () => {
-    const chats = withoutPendingCleanup(readOutbox()).flatMap((chat) => {
-      if (chat.messageId !== messageId) return [chat];
-      const next = change(chat);
-      return next === null ? [] : [next];
+    const current = readOutbox();
+    if (!pendingDiskCleanup && !current.some(matches)) return;
+    const chats = current.flatMap((chat) => {
+      if (!matches(chat)) return [chat];
+      attempts.delete(chat.messageId);
+      if (failure !== undefined) return [{ ...chat, failure }];
+      (pendingDiskCleanup ??= []).push(...chat.attachments);
+      return [];
     });
-    await writeOutbox(chats);
     publishOutbox(chats);
+    await writeOutbox(chats).catch(() => undefined);
   });
 }
 
@@ -297,8 +316,6 @@ function pruneDelivered() {
 }
 
 function finish(chat: QueuedNewChat, attachments: DeliveredChat["attachments"] = chat.attachments) {
-  attempts.delete(chat.messageId);
-  discardAttachmentFiles(chat.attachments);
   releaseSavedModelPick(chat, chat.modelSelection);
   const { environmentId, threadId, messageId, text, createdAt } = chat;
   appAtomRegistry.set(deliveredChatsAtom, [
@@ -310,7 +327,7 @@ function finish(chat: QueuedNewChat, attachments: DeliveredChat["attachments"] =
     pruneDelivered,
   );
   pruneDelivered();
-  return replaceChat(chat.messageId, () => null);
+  return settleChats((current) => current.messageId === chat.messageId);
 }
 
 function scheduleRetry(chat: QueuedNewChat) {
@@ -322,9 +339,8 @@ function scheduleRetry(chat: QueuedNewChat) {
 
 /** A refused chat stays listed as Unsent for Retry or Delete; the alert says why it stopped. */
 function fail(chat: QueuedNewChat, message: string) {
-  attempts.delete(chat.messageId);
   alert(mNow(msg("Could not start thread")), message);
-  return replaceChat(chat.messageId, (current) => ({ ...current, failure: message }));
+  return settleChats((current) => current.messageId === chat.messageId, message);
 }
 
 /**
@@ -332,7 +348,7 @@ function fail(chat: QueuedNewChat, message: string) {
  * as apps/mobile's outbox delivers a new task. A thread the server already has was delivered.
  */
 async function deliver(chat: QueuedNewChat) {
-  if (pendingDiskCleanup.has(chat.messageId)) return;
+  const signal = removalSignal(chat.environmentId);
   inFlight.add(chat.messageId);
   try {
     const delivered = appAtomRegistry
@@ -342,14 +358,15 @@ async function deliver(chat: QueuedNewChat) {
       await finish(chat);
       return;
     }
-    const uploaded = await uploadAttachmentsForSend(chat.environmentId, chat.attachments);
+    const uploaded = await uploadAttachmentsForSend(chat.environmentId, chat.attachments, signal);
+    if (signal.aborted) return;
     if (uploaded._tag === "Failed") {
       if (uploaded.temporary || !readEnvironmentReady(chat.environmentId)) scheduleRetry(chat);
       else await fail(chat, uploaded.message);
       return;
     }
-    const workspace = await pullRequestWorkspace(chat);
-    if (workspace === null) return;
+    const workspace = await pullRequestWorkspace(chat, signal);
+    if (workspace === null || signal.aborted) return;
     const isWorktree = workspace.workspaceMode === "worktree";
     const result = await runAtomCommand(
       appAtomRegistry,
@@ -381,6 +398,15 @@ async function deliver(chat: QueuedNewChat) {
               branch: workspace.branch,
               worktreePath: workspace.worktreePath,
               createdAt: chat.createdAt,
+              ...(chat.group &&
+              appAtomRegistry.get(serverEnvironment.threadGroupsEnabledAtom(chat.environmentId))
+                ? {
+                    group: currentThreadGroup(
+                      chat.group,
+                      appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
+                    ),
+                  }
+                : {}),
             },
             ...(isWorktree
               ? {
@@ -399,13 +425,16 @@ async function deliver(chat: QueuedNewChat) {
           createdAt: chat.createdAt,
         },
       },
-      { reportFailure: false },
+      { reportFailure: false, signal },
     );
+    if (signal.aborted) return;
     if (result._tag === "Success") {
       await finish(chat, uploaded.references);
       return;
     }
     await retryOrFail(chat, result.cause, mNow(msg("The thread could not be started.")));
+  } catch (error) {
+    if (!signal.aborted) throw error;
   } finally {
     inFlight.delete(chat.messageId);
   }
@@ -427,7 +456,7 @@ function retryOrFail(chat: QueuedNewChat, cause: Cause.Cause<unknown>, fallback:
  * Where the thread runs. A thread started from a pull request first gets the PR's worktree at its
  * head, as apps/mobile's outbox prepares it; null when that failed and the chat was settled.
  */
-async function pullRequestWorkspace(chat: QueuedNewChat) {
+async function pullRequestWorkspace(chat: QueuedNewChat, signal: AbortSignal) {
   // Older builds saved the pull request even for a Current checkout chat.
   if (chat.pullRequestReference === undefined || chat.workspaceMode !== "worktree")
     return { workspaceMode: chat.workspaceMode, branch: chat.branch, worktreePath: null };
@@ -438,8 +467,9 @@ async function pullRequestWorkspace(chat: QueuedNewChat) {
       environmentId: chat.environmentId,
       input: { cwd: chat.projectCwd, reference: chat.pullRequestReference, mode: "worktree" },
     },
-    { reportFailure: false },
+    { reportFailure: false, signal },
   );
+  if (signal.aborted) return null;
   if (checkout._tag !== "Success") {
     await retryOrFail(
       chat,
@@ -474,6 +504,14 @@ function drain(sending: ReadonlyArray<QueuedNewChat>) {
 
 let started: Promise<boolean> | undefined;
 
+function readPairings() {
+  return OutboxPairings.pipe(
+    Effect.flatten,
+    provideAtomRuntime(appAtomRegistry, connectionAtomRuntime),
+    Effect.runPromise,
+  ).catch(() => null);
+}
+
 /**
  * Reads the saved outbox and sends whatever can go. Call once at app start. A failed read
  * resolves false and is retried by the next send, so the saved file is never overwritten unread.
@@ -482,16 +520,32 @@ export function startThreadOutbox(): Promise<boolean> {
   started ??= t3Platform()
     .readCacheFile(OUTBOX_FILE)
     .then(
-      (raw) => {
+      async (raw) => {
         const saved = raw === undefined ? Option.none() : decodeFile(raw);
         // One unreadable chat drops only itself.
         const chats = Option.isSome(saved) ? saved.value.chats.filter(isQueuedNewChat) : [];
         if (chats.length > 0) {
+          const pairings = await readPairings();
+          if (pairings === null) {
+            started = undefined;
+            return false;
+          }
           const outbox = readOutbox();
           const ids = new Set(outbox.map((chat) => chat.messageId));
-          const restored = chats.filter((chat) => !ids.has(chat.messageId));
-          if (restored.length > 0) publishOutbox([...outbox, ...restored]);
+          const restored = [...outbox];
+          for (const chat of chats) {
+            if (pairings.get(chat.environmentId) !== (chat.pairingId ?? null)) {
+              (pendingDiskCleanup ??= []).push(...chat.attachments);
+            } else if (!ids.has(chat.messageId)) restored.push(chat);
+          }
+          if (pendingDiskCleanup) await writeOutbox(restored).catch(() => undefined);
+          if (restored.length > outbox.length) publishOutbox(restored);
         }
+        appAtomRegistry.subscribe(
+          sendableChatsAtom,
+          (chats) => appAtomRegistry.set(unsentAttachmentsAtom, chats),
+          { immediate: true },
+        );
         appAtomRegistry.subscribe(launchingChatsAtom, drain, { immediate: true });
         return true;
       },
@@ -506,37 +560,58 @@ export function startThreadOutbox(): Promise<boolean> {
 /**
  * Saves the chat and resolves once it is on disk, as apps/mobile's outbox does: the outbox sends
  * it from there, so the caller never waits on the server. `queued` when its environment is not
- * ready, so it lists as Unsent rather than starting now. Null when the outbox could not be read or
- * saved, or its environment was removed: nothing was queued, so the caller keeps the draft.
+ * ready, so it lists as Unsent rather than starting now. A failed read or write returns null so
+ * the caller keeps the draft. Removing the environment discards the draft too.
  */
 export async function enqueueNewChat(
   chat: QueuedNewChat,
-): Promise<{ readonly queued: boolean } | null> {
-  const startEpoch = removalEpochs.get(chat.environmentId) ?? 0;
-  if (!(await startThreadOutbox())) return null;
-  const queued = !readEnvironmentReady(chat.environmentId);
+): Promise<{ readonly queued: boolean } | "removed" | null> {
+  const signal = removalSignal(chat.environmentId);
+  if (!(await startThreadOutbox())) return signal.aborted ? "removed" : null;
   return runSerialized(async () => {
-    if ((removalEpochs.get(chat.environmentId) ?? 0) !== startEpoch) return null;
-    const next = [...withoutPendingCleanup(readOutbox()), chat];
+    const pairings = await readPairings();
+    if (signal.aborted) return "removed";
+    if (pairings === null) return null;
+    const pairingId = pairings.get(chat.environmentId);
+    if (pairingId === undefined) return "removed";
+    const next = [...readOutbox(), { ...chat, pairingId: pairingId ?? undefined }];
     try {
       await writeOutbox(next);
     } catch {
-      return null;
+      return signal.aborted ? "removed" : null;
     }
-    if ((removalEpochs.get(chat.environmentId) ?? 0) !== startEpoch) {
-      pendingDiskCleanup.add(chat.messageId);
-      await writeOutbox(withoutPendingCleanup(readOutbox())).catch(() => undefined);
-      return null;
+    if (signal.aborted) {
+      // Draft cleanup owns the attachments. The queued removal retries a failed rollback.
+      pendingDiskCleanup = [];
+      await writeOutbox(readOutbox()).catch(() => undefined);
+      return "removed";
     }
+    const queued = !readEnvironmentReady(chat.environmentId);
     publishOutbox(next);
     return { queued };
   });
 }
 
 /** Sends a refused chat again. */
-export function retryQueuedChat(messageId: MessageId): Promise<void> {
-  attempts.delete(messageId);
-  return replaceChat(messageId, ({ failure: _failure, ...chat }) => chat);
+export function retryQueuedChat(messageId: MessageId): Promise<boolean> {
+  return runSerialized(async () => {
+    const chats = readOutbox().map((chat) => {
+      if (chat.messageId !== messageId) return chat;
+      const { failure: _failure, ...retry } = chat;
+      return retry;
+    });
+    try {
+      await writeOutbox(chats);
+    } catch {
+      alert(
+        mNow(msg("Could not start thread")),
+        mNow(msg("The task could not be saved to the outbox.")),
+      );
+      return false;
+    }
+    publishOutbox(chats);
+    return true;
+  });
 }
 
 /** Keeps an unsent chat from sending, e.g. while its delete is confirmed; returns the release. */
@@ -552,7 +627,7 @@ export async function removeQueuedChat(messageId: MessageId): Promise<boolean> {
     const current = readOutbox();
     const chat = current.find((entry) => entry.messageId === messageId);
     if (chat === undefined) return true;
-    const next = withoutPendingCleanup(current).filter((entry) => entry.messageId !== messageId);
+    const next = current.filter((entry) => entry.messageId !== messageId);
     await writeOutbox(next);
     attempts.delete(messageId);
     publishOutbox(next);
@@ -565,18 +640,9 @@ export async function removeQueuedChat(messageId: MessageId): Promise<boolean> {
 
 // A removed environment's chats are never sent, even if that machine is paired again.
 clearWhenEnvironmentRemoved(async (environmentId) => {
-  removalEpochs.set(environmentId, (removalEpochs.get(environmentId) ?? 0) + 1);
+  removalControllers.get(environmentId)?.abort();
+  removalControllers.delete(environmentId);
   // An outbox that could not be read is never written, so its file is not overwritten unread.
   if (!(await startThreadOutbox())) return;
-  await runSerialized(async () => {
-    const current = readOutbox();
-    const removed = current.filter((chat) => chat.environmentId === environmentId);
-    if (removed.length === 0 && pendingDiskCleanup.size === 0) return;
-    for (const chat of removed) pendingDiskCleanup.add(chat.messageId);
-    const remaining = withoutPendingCleanup(current);
-    await writeOutbox(remaining);
-    for (const chat of removed) attempts.delete(chat.messageId);
-    publishOutbox(remaining);
-    discardAttachmentFiles(removed.flatMap((chat) => chat.attachments));
-  });
+  await settleChats((chat) => chat.environmentId === environmentId);
 });

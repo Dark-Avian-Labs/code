@@ -51,10 +51,7 @@ export function captureConfigBinding(format: CaptureConfigFormat, appId: string,
 
 function niriBinds(source: string) {
   const blocks = readKdlNodes(source).filter((node) => node.name === "binds");
-  if (
-    blocks.length > 1 ||
-    blocks.some((node) => node.close === undefined && !node.disabledChildren)
-  )
+  if (blocks.length > 1 || blocks.some((node) => node.close === undefined))
     throw new Error("This Niri config has an unexpected binds section. Check it in Advanced.");
   return blocks[0];
 }
@@ -213,11 +210,8 @@ export function editCaptureConfig(
           binding +
           newline +
           after.slice(block.close);
-    } else {
-      if (block?.disabledChildren)
-        after = `${after.slice(0, block.start)}/- ${after.slice(block.start)}`;
+    } else
       after += `${after && !after.endsWith("\n") ? newline : ""}${newline}binds {${newline}    ${binding}${newline}}${newline}`;
-    }
     readKdlNodes(after);
   } else {
     // Do not append executable Lua inside a block/string, or after an early return.

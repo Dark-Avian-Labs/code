@@ -1,6 +1,6 @@
-import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as Brand from "effect/Brand";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -15,10 +15,10 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as Socket from "effect/socket/Socket";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 import { msg } from "gt-i18n";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
   SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE,
@@ -26,21 +26,19 @@ import {
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
-  PRIMARY_LOCAL_ENVIRONMENT_ID,
+} from "@t3tools/contracts/desktopBootstrap";
+import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
+import {
   DesktopTelemetryControlMessage,
   type DesktopTelemetryControlMessage as DesktopTelemetryControlMessageValue,
-  type DatabaseMigrationProgress,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/resourceTelemetry";
+import type { DatabaseMigrationProgress } from "@t3tools/contracts/server";
 import {
   databaseMigrationProgress,
   isRunningDatabaseMigrations,
 } from "@t3tools/shared/databaseMigrationLog";
 import * as NetService from "@t3tools/shared/Net";
 import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
-import {
-  DESKTOP_CONTROL_PROOF_HEADER,
-  DESKTOP_CONTROL_SOCKET_PATH,
-} from "@t3tools/shared/desktopReadinessProof";
 import { manageTailscaleServe } from "@t3tools/tailscale";
 
 import { m } from "../i18n/messages.ts";
@@ -69,11 +67,6 @@ const BACKEND_READINESS_PATH = "/.well-known/t3/environment";
 // Three restarts without readiness is about 2 s of backoff: past a blip, early enough to help.
 const STARTUP_FAILURE_RESTART_ATTEMPTS = 3;
 const STARTUP_FAILURE_OUTPUT_CHARS = 4_000;
-// Spawned fds 0..$1 are all set by the spawner (gaps become /dev/null); anything above is
-// inherited from Electron. bash, because dash cannot close multi-digit fds; -p skips BASH_ENV.
-export const CLOSE_FDS_ABOVE_THEN_EXEC =
-  'keep=$1; shift; for fd in /proc/self/fd/*; do fd=${fd##*/}; case $fd in *[!0-9]*) ;; *) if [ "$fd" -gt "$keep" ]; then eval "exec $fd>&-"; fi ;; esac; done; exec "$@"';
-
 const { logWarning: logBackendProcessWarning } =
   DesktopObservability.makeComponentLogger("desktop-backend-process");
 
@@ -108,15 +101,11 @@ export interface DesktopBackendStartConfig extends BackendProcessContext {
   readonly extendEnv: boolean;
   readonly bootstrap: DesktopBackendBootstrapValue;
   readonly bootstrapDelivery: DesktopBackendBootstrapDelivery;
-  /** Linux: Electron holds files without O_CLOEXEC; close them in the child before exec. */
-  readonly closeInheritedFds?: boolean;
   readonly httpBaseUrl: URL;
   readonly captureOutput: boolean;
   readonly preflightFailure: Option.Option<PreflightFailure>;
   /** Set for a backend without a control channel; each evaluation yields a fresh probe. */
   readonly readinessProbe?: Effect.Effect<BackendReadinessProbe>;
-  /** Set for a backend without a control fd that may request desktop updates over a socket. */
-  readonly controlSocketProof?: string;
   readonly hostTailscaleServe?: {
     readonly tailscaleServeEnabled: boolean;
     readonly tailscaleServePort: number;
@@ -239,7 +228,6 @@ type TrackBackendProcess = (pid: number) => Effect.Effect<Effect.Effect<void>>;
 
 interface RunBackendProcessOptions extends DesktopBackendStartConfig {
   readonly desktopTelemetryStream: Stream.Stream<Uint8Array>;
-  readonly desktopUpdateReportStream?: Stream.Stream<string>;
   readonly desktopBrowserStream?: Stream.Stream<Uint8Array>;
   readonly onDesktopBrowserCommand?: (line: string) => Effect.Effect<void>;
   readonly onDesktopTelemetryControl?: (
@@ -327,7 +315,7 @@ interface BackendManagerState {
   readonly config: Option.Option<DesktopBackendStartConfig>;
   readonly active: Option.Option<ActiveBackendRun>;
   readonly restartAttempt: number;
-  readonly preflightFailureAttempt: number;
+  readonly preflightFailureAttempt: number | "fallback";
   readonly restartFiber: Option.Option<Fiber.Fiber<void, never>>;
   readonly nextRunId: number;
 }
@@ -399,26 +387,64 @@ const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 // WSL distro IP, so one sequential poller notices readiness up to a second late.
 const STAGGERED_READINESS_POLLERS = 4;
 const READINESS_POLLER_STAGGER = Duration.millis(250);
+// A backend that answers before it is ready answers fast, which would have every poller retry on
+// the short interval. While it answers, the pollers share one probe per this interval instead.
+const ANSWERING_READINESS_INTERVAL = Duration.millis(500);
+// Each poller stops sharing this long before its own deadline, so near the deadline the pollers
+// retry staggered and on the short interval again.
+const UNPACED_READINESS_TAIL = Duration.times(DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT, 2);
+// Sharing shifts when each poller probes, by less than one retry and probe. That much past its
+// deadline keeps a backend that turned ready in time from being reported as failed.
+const SHARED_READINESS_GRACE = Duration.sum(
+  DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT,
+  DEFAULT_BACKEND_READINESS_INTERVAL,
+);
 
 interface HttpReadinessOptions extends BackendProcessContext {
   readonly timeout: Duration.Duration;
   readonly readinessProbe?: Effect.Effect<BackendReadinessProbe>;
 }
 
-const waitForHttpReady = (
+const waitForHttpReady = Effect.fnUntraced(function* (
   options: HttpReadinessOptions,
-): Effect.Effect<void, BackendReadinessTimeoutError, HttpClient.HttpClient> => {
-  const poll = pollHttpReady(options);
-  if (LOOPBACK_HOSTNAMES.has(options.httpBaseUrl.hostname)) return poll;
-  return Effect.raceAll(
+): Effect.fn.Return<void, BackendReadinessTimeoutError, HttpClient.HttpClient> {
+  if (LOOPBACK_HOSTNAMES.has(options.httpBaseUrl.hostname)) return yield* pollHttpReady(options);
+  const client = yield* HttpClient.HttpClient;
+  const interval = Duration.toMillis(ANSWERING_READINESS_INTERVAL);
+  const paced = Duration.toMillis(options.timeout) - Duration.toMillis(UNPACED_READINESS_TAIL);
+  const quietUntil = yield* Ref.make(0);
+  const noteAnswer = Clock.currentTimeMillis.pipe(
+    Effect.flatMap((now) => Ref.update(quietUntil, (until) => Math.max(until, now + interval))),
+  );
+  const awaitTurn = (pacedUntil: number) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) =>
+        Ref.modify(quietUntil, (until) =>
+          until > now && pacedUntil > now
+            ? [Math.min(until, pacedUntil) - now, until + interval]
+            : [0, until],
+        ),
+      ),
+      Effect.flatMap((wait) => (wait > 0 ? Effect.sleep(Duration.millis(wait)) : Effect.void)),
+    );
+  return yield* Effect.raceAll(
     Array.from({ length: STAGGERED_READINESS_POLLERS }, (_, index) =>
-      Effect.sleep(Duration.times(READINESS_POLLER_STAGGER, index)).pipe(Effect.andThen(poll)),
+      Effect.sleep(Duration.times(READINESS_POLLER_STAGGER, index)).pipe(
+        Effect.andThen(Clock.currentTimeMillis),
+        Effect.flatMap((startedAt) => pollHttpReady(options, awaitTurn(startedAt + paced))),
+      ),
+    ),
+  ).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.tap(client, () => noteAnswer),
     ),
   );
-};
+});
 
 const pollHttpReady = Effect.fnUntraced(function* (
   options: HttpReadinessOptions,
+  beforeProbe?: Effect.Effect<void>,
 ): Effect.fn.Return<void, BackendReadinessTimeoutError, HttpClient.HttpClient> {
   const probe = options.readinessProbe === undefined ? undefined : yield* options.readinessProbe;
   const path = probe?.path ?? BACKEND_READINESS_PATH;
@@ -427,7 +453,10 @@ const pollHttpReady = Effect.fnUntraced(function* (
     baseUrl: options.httpBaseUrl.href,
     path,
     ...(probe === undefined ? {} : { accept: probe.accept }),
-    timeoutMs: Duration.toMillis(options.timeout),
+    ...(beforeProbe === undefined ? {} : { beforeProbe }),
+    timeoutMs:
+      Duration.toMillis(options.timeout) +
+      (beforeProbe === undefined ? 0 : Duration.toMillis(SHARED_READINESS_GRACE)),
     intervalMs: Duration.toMillis(DEFAULT_BACKEND_READINESS_INTERVAL),
     probeTimeoutMs: Duration.toMillis(DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT),
     makeError: ({ cause }) =>
@@ -487,61 +516,6 @@ const decodeDesktopTelemetryControlLine = Schema.decodeUnknownEffect(
   Schema.fromJsonString(DesktopTelemetryControlMessage),
 );
 
-const DESKTOP_CONTROL_SOCKET_RETRY = Duration.seconds(2);
-
-const frameText = (frame: string | Uint8Array) =>
-  typeof frame === "string" ? frame : new TextDecoder().decode(frame);
-
-/** One connection to a backend's control socket; ends when the socket closes. */
-const connectDesktopControlSocket = Effect.fn("desktop.backendProcess.controlSocket")(function* (
-  url: URL,
-  proof: string,
-  reports: Stream.Stream<string>,
-  onControl: (message: DesktopTelemetryControlMessageValue) => Effect.Effect<void>,
-) {
-  const webSocket = yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      // Closing before the handshake finishes emits an error after Socket's listeners are gone.
-      new NodeWS.WebSocket(url, { headers: { [DESKTOP_CONTROL_PROOF_HEADER]: proof } }).on(
-        "error",
-        () => undefined,
-      ),
-    ),
-    (webSocket) => Effect.sync(() => webSocket.close()),
-  );
-  const socket = yield* Socket.fromWebSocket(Effect.succeed(webSocket), {
-    openTimeout: Duration.seconds(10),
-    disableReconnects: true,
-  });
-  const reader = yield* socket.reader;
-  const writer = yield* socket.writer;
-  yield* Stream.runForEach(reports, (line) => writer.write(line)).pipe(Effect.forkScoped);
-  return yield* reader.pull.pipe(
-    Effect.flatMap((frames) =>
-      Effect.forEach(
-        frames,
-        (frame) =>
-          decodeDesktopTelemetryControlLine(frameText(frame)).pipe(
-            Effect.flatMap((message) =>
-              message.type === "requestDesktopUpdate" ||
-              message.type === "commitDesktopUpdate" ||
-              message.type === "cancelDesktopUpdate"
-                ? onControl(message)
-                : Effect.void,
-            ),
-            Effect.catchCause((cause) =>
-              logBackendProcessWarning("ignored invalid desktop control socket message", {
-                cause: Cause.pretty(cause),
-              }),
-            ),
-          ),
-        { discard: true },
-      ),
-    ),
-    Effect.forever,
-  );
-});
-
 export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   options: RunBackendProcessOptions,
 ): Effect.fn.Return<BackendProcessExit, BackendProcessError, BackendProcessRunRequirements> {
@@ -590,22 +564,7 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
       additionalFds[`fd${options.bootstrap.desktopBrowserControlFd}`] = { type: "output" };
     }
   }
-  const highestFd = Math.max(2, ...Object.keys(additionalFds).map((name) => Number(name.slice(2))));
-  const [executable, args] = options.closeInheritedFds
-    ? [
-        "bash",
-        [
-          "-p",
-          "-c",
-          CLOSE_FDS_ABOVE_THEN_EXEC,
-          options.executablePath,
-          String(highestFd),
-          options.executablePath,
-          ...options.args,
-        ],
-      ]
-    : [options.executablePath, options.args];
-  const command = ChildProcess.make(executable, args, {
+  const command = ChildProcess.make(options.executablePath, options.args, {
     cwd: options.cwd,
     env: options.env,
     extendEnv: options.extendEnv,
@@ -798,30 +757,6 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
           }).pipe(Scope.provide(hostServeScope));
         });
 
-  if (options.controlSocketProof !== undefined && options.readinessProbe !== undefined) {
-    const url = new URL(DESKTOP_CONTROL_SOCKET_PATH, options.httpBaseUrl);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    // Each attempt sends this launch's credential, so a fresh challenge must first prove the
-    // listener at that address is this launch, before every reconnect too.
-    const verifyLaunch = waitForHttpReady({
-      ...readinessContext,
-      timeout: readinessTimeout,
-      readinessProbe: options.readinessProbe,
-    });
-    const connect = connectDesktopControlSocket(
-      url,
-      options.controlSocketProof,
-      options.desktopUpdateReportStream ?? Stream.empty,
-      options.onDesktopTelemetryControl ?? (() => Effect.void),
-    );
-    yield* verifyLaunch.pipe(
-      Effect.andThen(Effect.scoped(connect)),
-      Effect.ignore,
-      Effect.andThen(Effect.sleep(DESKTOP_CONTROL_SOCKET_RETRY)),
-      Effect.forever,
-      Effect.forkScoped,
-    );
-  }
   const readinessFiber = yield* probeReadiness().pipe(
     Effect.repeat({ while: (ready) => !ready }),
     Effect.andThen(publishHostServe),
@@ -999,17 +934,12 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
             .exists(config.value.entryPath)
             .pipe(Effect.orElseSucceed(() => false));
 
-          const resetFatalPreflightCounter =
-            !current.desiredRunning && current.preflightFailureAttempt > 0;
           yield* cancelRestart;
           yield* SubscriptionRef.update(state, (latest) => ({
             ...latest,
             desiredRunning: true,
             ready: false,
             config: Option.some(config.value),
-            preflightFailureAttempt: resetFatalPreflightCounter
-              ? 0
-              : latest.preflightFailureAttempt,
           }));
 
           const preflightFailure = config.value.preflightFailure;
@@ -1024,15 +954,11 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               yield* scheduleRestart(reason);
               return;
             }
-            const attemptLimit = retryLimit ?? MAX_PREFLIGHT_FAILURE_ATTEMPTS;
-            const attempt = yield* SubscriptionRef.modify(state, (latest) => {
-              const next = latest.preflightFailureAttempt + 1;
-              return [next, { ...latest, preflightFailureAttempt: next }] as const;
-            });
-            if (attempt > attemptLimit) {
+            // The limit can shrink between attempts without a fallback having run.
+            const previous = current.desiredRunning ? current.preflightFailureAttempt : 0;
+            if (previous === "fallback") {
               yield* logInstanceError("backend preflight still failing after fallback; stopping", {
                 reason,
-                attempt,
               });
               yield* SubscriptionRef.update(state, (latest) => ({
                 ...latest,
@@ -1041,7 +967,13 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               }));
               return;
             }
-            if (attempt === attemptLimit) {
+            const attempt = previous + 1;
+            const exhausted = attempt >= (retryLimit ?? MAX_PREFLIGHT_FAILURE_ATTEMPTS);
+            yield* SubscriptionRef.update(state, (latest) => ({
+              ...latest,
+              preflightFailureAttempt: exhausted ? ("fallback" as const) : attempt,
+            }));
+            if (exhausted) {
               yield* logInstanceError(
                 "backend preflight failed repeatedly; surfacing and falling back",
                 { reason, attempt },
@@ -1200,7 +1132,6 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
             ...config.value,
             ...(spec.trackProcess === undefined ? {} : { trackProcess: spec.trackProcess }),
             desktopTelemetryStream: desktopTelemetryPublisher.encoded,
-            desktopUpdateReportStream: desktopTelemetryPublisher.encodedUpdateReports,
             desktopBrowserStream: desktopBrowserHost.events,
             onDesktopBrowserCommand: desktopBrowserHost.handleCommandLine,
             onDesktopTelemetryControl: (message) =>

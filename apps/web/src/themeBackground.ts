@@ -1,6 +1,6 @@
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { appAtomRegistry, subscribeAtomChanges } from "./rpc/atomRegistry";
 import { assetEnvironment } from "./state/assets";
@@ -24,13 +24,6 @@ function show(nextUrl: string | null): void {
   else root.style.setProperty(THEME_BACKGROUND_VARIABLE, `url("${nextUrl}")`);
   if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
   objectUrl = nextUrl;
-}
-
-async function loadDesktopBackground(themeId: string): Promise<string | null> {
-  const file = await window.desktopBridge?.readLocalThemeBackground?.(themeId);
-  if (file === undefined || file === null) return null;
-  const binary = Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0));
-  return URL.createObjectURL(new Blob([binary], { type: file.mime }));
 }
 
 async function loadBackground(
@@ -72,23 +65,17 @@ export function applyThemeBackground(themeId: string | undefined): void {
       ? undefined
       : appAtomRegistry.get(themeServerEnvironmentThemesAtom)?.find((theme) => theme.id === themeId)
           ?.background;
-  const desktopBackground =
-    environmentId === null &&
-    window.desktopBridge?.getClientPlatform() === "win32" &&
-    window.desktopBridge.readLocalThemeBackground !== undefined;
   const key =
-    themeId === undefined ||
-    revision === undefined ||
-    (environmentId === null && !desktopBackground)
+    environmentId === null || themeId === undefined || revision === undefined
       ? null
-      : JSON.stringify([environmentId ?? "desktop", themeId, revision]);
+      : JSON.stringify([environmentId, themeId, revision]);
   if (key === shownKey) return;
   shownKey = key;
   loading?.abort();
   loading = null;
   // The previous image must not show under the next theme while it loads.
   show(null);
-  if (themeId === undefined || key === null) return;
+  if (environmentId === null || themeId === undefined || key === null) return;
   const controller = new AbortController();
   loading = controller;
   let retries = 0;
@@ -106,11 +93,7 @@ export function applyThemeBackground(themeId: string | undefined): void {
     shownKey = null;
   };
   const load = () => {
-    const loadImage =
-      environmentId === null
-        ? loadDesktopBackground(themeId)
-        : loadBackground(environmentId, themeId, controller.signal);
-    loadImage.then((url) => {
+    loadBackground(environmentId, themeId, controller.signal).then((url) => {
       if (controller.signal.aborted) {
         if (url !== null) URL.revokeObjectURL(url);
         return;

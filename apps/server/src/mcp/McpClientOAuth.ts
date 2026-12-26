@@ -1,17 +1,18 @@
 // DAL Code signs agents' MCP servers in itself and keeps the tokens in its secret store.
 // Only the MCP gateway reads them, to add them to the upstream request; they never reach
 // provider config, logs, transcripts or tool output.
-import type { ResolvedMcpServer } from "@t3tools/contracts";
+import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Base64Url from "effect/encoding/Base64Url";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -20,6 +21,7 @@ import * as Stream from "effect/Stream";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { transportErrorCode, UNTRUSTED_CERTIFICATE_CODES } from "../httpClientErrors.ts";
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
 
 /** Safe to show: never carries a URL with a code, a token or a secret. */
@@ -102,28 +104,15 @@ const OAUTH_ERROR_CODES: ReadonlySet<string> = new Set([
   "server_error",
   "temporarily_unavailable",
 ]);
-const REGISTRATION_ERROR_CODES: ReadonlySet<string> = new Set([
-  "invalid_redirect_uri",
-  "invalid_client_metadata",
-  "invalid_software_statement",
-  "unapproved_software_statement",
-]);
 const DISCOVERY_TTL_MS = 10 * 60_000;
 /** Metadata and token responses are small JSON; a larger body is not one T3 will hold. */
 const MAX_RESPONSE_BYTES = 256 * 1024;
-const MAX_SHOWN_URL_LENGTH = 256;
 /**
  * Token errors that mean the grant itself is gone. A refused client (`invalid_client`,
  * `unauthorized_client`) is a settings problem: fixing the client recovers the same grant.
  */
 const TERMINAL_OAUTH_ERRORS: ReadonlySet<string> = new Set(["invalid_grant"]);
 const REQUEST_TIMEOUT = "15 seconds";
-const CHALLENGE_TIMEOUT = "3 seconds";
-/**
- * How long `status()` waits for discovery, and for HEAD alongside it. A GET to a Streamable HTTP
- * MCP endpoint may open an event stream and never send headers; HEAD still answers by then.
- */
-export const STATUS_WAIT = Duration.seconds(10);
 
 const stringOf = (value: unknown) => (typeof value === "string" ? value : undefined);
 
@@ -165,30 +154,6 @@ function parsePasted(text: string): URL | undefined {
 /** Equal as identifiers: RFC 8414 and 9728 compare them exactly, a trailing slash aside. */
 const sameIdentifier = (left: string, right: string) =>
   left.replace(/\/$/, "") === right.replace(/\/$/, "");
-
-/** A discovered URL safe to show as a pin target: never carries a query, fragment or huge path. */
-const urlToPin = (raw: string, options?: { readonly stripRootSlash?: boolean }) => {
-  if (!URL.canParse(raw)) return undefined;
-  const parsed = new URL(raw);
-  if (parsed.href.includes("?") || parsed.href.includes("#")) return undefined;
-  const formatted =
-    options?.stripRootSlash && parsed.href === `${parsed.origin}/` ? parsed.origin : parsed.href;
-  return formatted.length <= MAX_SHOWN_URL_LENGTH ? formatted : undefined;
-};
-
-const resourceCovers = (named: string, url: string) => {
-  if (sameIdentifier(named, url)) return true;
-  if (!URL.canParse(named) || !URL.canParse(url)) return false;
-  const resource = new URL(named);
-  const endpoint = new URL(url);
-  const base = resource.pathname.replace(/\/$/, "");
-  return (
-    resource.origin === endpoint.origin &&
-    resource.search === "" &&
-    resource.hash === "" &&
-    (endpoint.pathname === base || endpoint.pathname.startsWith(`${base}/`))
-  );
-};
 
 const configuredOAuth = (server: ResolvedMcpServer) =>
   server.transport.type === "http" ? server.transport.oauth : undefined;
@@ -240,22 +205,14 @@ const grantMatches = (
 };
 
 function discoveryFrom(
-  resource: URL,
-  fetchedFor: string,
-  pinned: string | undefined,
+  issuer: string,
   protectedResource: Readonly<Record<string, unknown>> | undefined,
   authServer: Readonly<Record<string, unknown>> | undefined,
 ): Discovery | null {
   // The metadata must name the issuer it was fetched for, or another server's endpoints could
-  // stand in for it (RFC 8414 §3.3). Only the MCP server's own origin may name another
-  // (NetSuite's API host names its app host): it is held to the address it was fetched for, or
-  // to the issuer settings pin, so it gains nothing it couldn't by naming that.
+  // stand in for it (RFC 8414 §3.3).
   const named = stringOf(authServer?.issuer);
-  if (named === undefined) return null;
-  if (!sameIdentifier(named, fetchedFor) && new URL(fetchedFor).origin !== resource.origin) {
-    return null;
-  }
-  const issuer = pinned !== undefined && sameIdentifier(named, pinned) ? pinned : fetchedFor;
+  if (named === undefined || !sameIdentifier(named, issuer)) return null;
   // Codes, verifiers, client secrets and refresh tokens go to these, so each must pass the
   // same policy as the server itself; a discovery document can name any address.
   const endpoint = (value: unknown) => {
@@ -303,7 +260,9 @@ export class McpClientOAuth extends Context.Service<
      */
     readonly status: (
       server: ResolvedMcpServer,
-    ) => Effect.Effect<"signedIn" | "signedOut" | "noSignIn" | "unreachable" | undefined>;
+    ) => Effect.Effect<
+      "signedIn" | "signedOut" | "noSignIn" | "unreachable" | "untrustedCertificate" | undefined
+    >;
     /** A fresh access token; undefined when T3 holds no usable sign-in for the server's URL. */
     readonly accessToken: (
       server: ResolvedMcpServer,
@@ -348,35 +307,14 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map((hex) => `mcp-client-oauth-${hex.slice(0, 32)}`));
   const urlOf = (server: ResolvedMcpServer) =>
     server.transport.type === "http" ? server.transport.url : undefined;
-  // What discovery accepts depends on the pinned issuer too.
-  const discoveryKey = (server: ResolvedMcpServer) =>
-    `${urlOf(server) ?? ""}\u0000${configuredOAuth(server)?.issuer ?? ""}`;
   const fail = (server: ResolvedMcpServer, detail: string) =>
     new McpClientOAuthError({ server: server.name, detail });
-  const refuseTrust = (
-    server: ResolvedMcpServer,
-    discovery: Discovery,
-    untrusted: { readonly issuer: boolean; readonly tokenEndpoint: boolean },
-  ) => {
-    const issuer = untrusted.issuer
-      ? urlToPin(discovery.issuer, { stripRootSlash: true })
-      : undefined;
-    const tokenEndpoint = untrusted.tokenEndpoint ? urlToPin(discovery.tokenEndpoint) : undefined;
-    const issuerLabel = issuer === undefined ? "OAuth issuer" : `OAuth issuer (${issuer})`;
-    const tokenLabel =
-      tokenEndpoint === undefined ? "token endpoint" : `token endpoint (${tokenEndpoint})`;
-    const guidance =
-      untrusted.issuer && untrusted.tokenEndpoint
-        ? `Set its ${issuerLabel} and ${tokenLabel} to trust them.`
-        : untrusted.issuer
-          ? `Set its ${issuerLabel} to trust it.`
-          : `Set its OAuth ${tokenLabel} to trust it.`;
-    return new McpClientOAuthError({
+  const refuseTrust = (server: ResolvedMcpServer) =>
+    new McpClientOAuthError({
       server: server.name,
-      detail: `${server.name} sends its sign-in to a server it doesn't trust. ${guidance}`,
+      detail: `${server.name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them.`,
       untrusted: true,
     });
-  };
   const randomText = (bytes: number) =>
     random.randomBytes(bytes).pipe(Effect.map(Base64Url.encode));
 
@@ -407,7 +345,7 @@ const make = Effect.gen(function* () {
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
-      Effect.timeout(CHALLENGE_TIMEOUT),
+      Effect.timeout(REQUEST_TIMEOUT),
       Effect.map((response) => {
         const challenge = response.headers["www-authenticate"] ?? "";
         const named = /resource_metadata="([^"]+)"/i.exec(challenge)?.[1];
@@ -425,25 +363,21 @@ const make = Effect.gen(function* () {
     );
 
   /** RFC 9728 resource metadata, then RFC 8414 server metadata; null when it takes no OAuth. */
-  const discover = Effect.fn("McpClientOAuth.discover")(function* (server: ResolvedMcpServer) {
-    const url = urlOf(server);
-    if (url === undefined) return null;
-    const pinned = configuredOAuth(server)?.issuer;
-    const cacheKey = discoveryKey(server);
+  const discover = Effect.fn("McpClientOAuth.discover")(function* (url: string) {
     const now = yield* Clock.currentTimeMillis;
-    const cached = discovered.get(cacheKey);
+    const cached = discovered.get(url);
     if (cached !== undefined && now - cached.at < DISCOVERY_TTL_MS) return cached.value;
     const resource = parseCredentialDestination(url);
     if (resource === undefined) return null;
-    const resourcePath = `${resource.pathname === "/" ? "" : resource.pathname}${resource.search}`;
+    const resourcePath = resource.pathname === "/" ? "" : resource.pathname;
     const protectedResource =
       (yield* metadata(`${resource.origin}/.well-known/oauth-protected-resource${resourcePath}`)) ??
       (yield* metadata(`${resource.origin}/.well-known/oauth-protected-resource`)) ??
       (yield* challengedMetadata(resource));
     // A resource document naming another resource describes some other server (RFC 9728 §3.3).
     const named = stringOf(protectedResource?.resource);
-    if (named !== undefined && !resourceCovers(named, url)) {
-      discovered.set(cacheKey, { at: now, value: null });
+    if (named !== undefined && !sameIdentifier(named, url)) {
+      discovered.set(url, { at: now, value: null });
       return null;
     }
     const servers = protectedResource?.authorization_servers;
@@ -451,21 +385,16 @@ const make = Effect.gen(function* () {
       Array.isArray(servers) && typeof servers[0] === "string" ? servers[0] : resource.origin;
     const issuer = parseCredentialDestination(issuerText);
     if (issuer === undefined) return null;
-    // RFC 8414 §3.1 drops an issuer path's trailing slash before inserting the well-known part.
-    const issuerPath = issuer.pathname.replace(/\/+$/, "");
+    const issuerPath = issuer.pathname === "/" ? "" : issuer.pathname;
     const authServer =
       (yield* metadata(`${issuer.origin}/.well-known/oauth-authorization-server${issuerPath}`)) ??
       (yield* metadata(`${issuer.origin}/.well-known/openid-configuration${issuerPath}`)) ??
       // OpenID Connect Discovery appends to an issuer's path instead.
       (issuerPath === ""
         ? undefined
-        : ((yield* metadata(`${issuer.origin}${issuerPath}/.well-known/openid-configuration`)) ??
-          // Some gateways serve RFC 8414 metadata only at the same appended location.
-          (yield* metadata(
-            `${issuer.origin}${issuerPath}/.well-known/oauth-authorization-server`,
-          ))));
-    const value = discoveryFrom(resource, issuer.toString(), pinned, protectedResource, authServer);
-    discovered.set(cacheKey, { at: now, value });
+        : yield* metadata(`${issuer.origin}${issuerPath}/.well-known/openid-configuration`));
+    const value = discoveryFrom(issuer.toString(), protectedResource, authServer);
+    discovered.set(url, { at: now, value });
     return value;
   });
 
@@ -568,12 +497,7 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.mapError(() => fail(server, `Couldn't reach ${server.name}'s sign-in server.`)));
     const clientId = stringOf(response.body?.client_id);
     if (clientId === undefined) {
-      const sent = stringOf(response.body?.error);
-      const code = sent !== undefined && REGISTRATION_ERROR_CODES.has(sent) ? ` (${sent})` : "";
-      return yield* fail(
-        server,
-        `${server.name} didn't register DAL Code as a client${code}. Edit the server, set Client registration to Manual, and enter a client ID you registered with it.`,
-      );
+      return yield* fail(server, `${server.name} didn't register DAL Code as a client.`);
     }
     return { clientId, issuedClientSecret: stringOf(response.body?.client_secret) };
   });
@@ -585,32 +509,21 @@ const make = Effect.gen(function* () {
     if (url === undefined) {
       return yield* fail(server, `${server.name} runs locally; it has no sign-in.`);
     }
-    const discovery = yield* discover(server);
+    const discovery = yield* discover(url);
     if (discovery === null) {
       return yield* fail(server, `${server.name} doesn't offer an OAuth sign-in.`);
     }
-    const registered =
-      server.transport.type === "http" ? server.transport.oauth?.clientId : undefined;
-    const untrustedIssuer =
-      registered !== undefined && !configuredIssuerAllowed(server, discovery.issuer);
-    const untrustedTokenEndpoint = !tokenEndpointTrusted(
-      server,
-      discovery.issuer,
-      discovery.tokenEndpoint,
-    );
-    if (untrustedIssuer || untrustedTokenEndpoint) {
-      return yield* refuseTrust(server, discovery, {
-        issuer: untrustedIssuer,
-        tokenEndpoint: untrustedTokenEndpoint,
-      });
+    if (!tokenEndpointTrusted(server, discovery.issuer, discovery.tokenEndpoint)) {
+      return yield* refuseTrust(server);
     }
     // Nothing listens here: the user pastes back the address the browser was sent to.
-    // Clients we register get localhost: some firewalls refuse a literal 127.0.0.1 (Typeform
-    // answers 403). Configured clients keep 127.0.0.1, the loopback address users registered.
     const port = yield* random.intBetween(20_000, 60_000);
-    const redirectUri = `http://${registered === undefined ? "localhost" : "127.0.0.1"}:${port}/callback`;
+    const redirectUri = `http://127.0.0.1:${port}/callback`;
+    const registered =
+      server.transport.type === "http" ? server.transport.oauth?.clientId : undefined;
     let client: { readonly clientId: string; readonly issuedClientSecret: string | undefined };
     if (registered !== undefined) {
+      if (!configuredIssuerAllowed(server, discovery.issuer)) return yield* refuseTrust(server);
       client = { clientId: registered, issuedClientSecret: undefined };
     } else if (discovery.registrationEndpoint !== undefined) {
       client = yield* register(server, discovery.registrationEndpoint, redirectUri);
@@ -689,23 +602,13 @@ const make = Effect.gen(function* () {
         "That isn't an address. Paste the whole address from your browser.",
       );
     }
-    if (`${callback.origin}${callback.pathname}` !== attempt.redirectUri) {
+    if (
+      `${callback.origin}${callback.pathname}` !== attempt.redirectUri ||
+      callback.searchParams.get("state") !== attempt.state
+    ) {
       return yield* fail(
         server,
-        `The redirect address doesn't match. Paste the full address starting with ${attempt.redirectUri} from your browser.`,
-      );
-    }
-    const state = callback.searchParams.get("state");
-    if (!state) {
-      return yield* fail(
-        server,
-        "The address is missing the state parameter. Copy the entire address from your browser, including everything after the question mark.",
-      );
-    }
-    if (state !== attempt.state) {
-      return yield* fail(
-        server,
-        "The state doesn't match this sign-in. Use the address from the most recent sign-in tab.",
+        "That address isn't from this sign-in. Paste the address your browser went to after you approved.",
       );
     }
     const code = callback.searchParams.get("code");
@@ -763,7 +666,7 @@ const make = Effect.gen(function* () {
         // A newer sign-in may have started while this one saved; leave its attempt alone.
         if (pending.get(key) === attempt) pending.delete(key);
         yield* keepFresh(key, server, grant);
-      }),
+      }).pipe(Effect.uninterruptible),
     );
   });
 
@@ -891,45 +794,29 @@ const make = Effect.gen(function* () {
     }
   });
 
-  /**
-   * Whether anything answers at the server's address, whatever the status. HEAD, since a GET to
-   * an MCP endpoint may open an event stream nobody reads; even a 405 is an answer.
-   */
-  const answers = (url: string) =>
-    http.execute(HttpClientRequest.head(url)).pipe(
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
-      Effect.timeout(REQUEST_TIMEOUT),
-      Effect.as(true),
-      Effect.orElseSucceed(() => false),
-    );
-
   const status = Effect.fn("McpClientOAuth.status")(function* (server: ResolvedMcpServer) {
     const url = urlOf(server);
     if (url === undefined) return undefined;
     if ((yield* freshToken(server)) !== undefined) return "signedIn" as const;
-    const now = yield* Clock.currentTimeMillis;
-    const cached = discovered.get(discoveryKey(server));
-    if (cached !== undefined && now - cached.at < DISCOVERY_TTL_MS && cached.value !== null) {
-      return "signedOut" as const;
-    }
-    // Discovery that runs out of time caches nothing, so the next check asks again.
-    const reachable = yield* Effect.forkChild(
-      answers(url).pipe(
-        Effect.timeoutOption(STATUS_WAIT),
-        Effect.map(Option.getOrElse(() => false)),
-      ),
+    if ((yield* discover(url)) !== null) return "signedOut" as const;
+    // GET may open an event stream. Any HEAD response, even a 405, confirms the server answered.
+    return yield* http.execute(HttpClientRequest.head(url)).pipe(
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      Effect.timeout(REQUEST_TIMEOUT),
+      Effect.match({
+        onSuccess: () => "noSignIn" as const,
+        onFailure: (error) => {
+          // Retry discovery on the next check in case the server comes back with OAuth.
+          discovered.delete(url);
+          const code = transportErrorCode(error);
+          return code !== undefined && UNTRUSTED_CERTIFICATE_CODES.has(code)
+            ? ("untrustedCertificate" as const)
+            : ("unreachable" as const);
+        },
+      }),
     );
-    const discovery = yield* discover(server).pipe(Effect.timeoutOption(STATUS_WAIT));
-    if (Option.isSome(discovery) && discovery.value !== null) {
-      yield* Fiber.interrupt(reachable);
-      return "signedOut" as const;
-    }
-    if (yield* Fiber.join(reachable)) return "noSignIn" as const;
-    // Asked again next time, rather than reporting a server that's back as having no sign-in.
-    discovered.delete(discoveryKey(server));
-    return "unreachable" as const;
   });
 
   /** A token a request can carry now; one the upstream just refused is refreshed first. */

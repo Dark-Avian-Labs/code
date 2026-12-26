@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { type ReactNode, useState } from "react";
 
 import { useFaviconForThreadUrl } from "~/browserFaviconStore";
@@ -36,7 +36,6 @@ function FaviconImageAttempt(props: {
       alt=""
       aria-hidden="true"
       draggable={false}
-      referrerPolicy="no-referrer"
       className={props.className}
       onError={() => setFailed((current) => new Set(current).add(source))}
     />

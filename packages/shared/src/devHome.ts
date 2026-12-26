@@ -6,22 +6,21 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 // Match worktrees/<name>; bare repos and GIT_COMMON_DIR need not use a directory named .git.
-const linkedWorktreeGitdir = (gitFileContents: string, path: Path.Path): string | undefined => {
-  if (!gitFileContents.startsWith("gitdir:")) {
-    return undefined;
-  }
+const pointsAtLinkedWorktree = (gitFileContents: string, path: Path.Path): boolean => {
   const gitdir = gitFileContents
-    .slice("gitdir:".length)
-    .replace(/^[ \t]+/, "")
-    .replace(/\r?\n$/, "");
-  if (gitdir.length === 0) {
-    return undefined;
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.startsWith("gitdir:"))
+    ?.slice("gitdir:".length)
+    .trim();
+  if (gitdir === undefined || gitdir.length === 0) {
+    return false;
   }
   const segments = path
     .normalize(gitdir.replaceAll("\\", "/"))
     .split(/[/\\]/)
     .filter((segment) => segment.length > 0);
-  return segments.length >= 3 && segments.at(-2) === "worktrees" ? gitdir : undefined;
+  return segments.length >= 3 && segments.at(-2) === "worktrees";
 };
 
 export const resolveGitWorktreePath = Effect.fn("devHome.resolveGitWorktreePath")(function* (
@@ -41,23 +40,7 @@ export const resolveGitWorktreePath = Effect.fn("devHome.resolveGitWorktreePath"
       const contents = yield* fileSystem
         .readFileString(gitPath)
         .pipe(Effect.orElseSucceed(() => ""));
-      const gitdir = linkedWorktreeGitdir(contents, path);
-      if (gitdir === undefined) {
-        return undefined;
-      }
-      // `git init --separate-git-dir` can also land under worktrees/; only linked worktrees have commondir.
-      // When unsure, keep the worktree answer: it isolates state instead of using the shared home.
-      const resolvedGitdir = path.resolve(directory, gitdir);
-      const gitdirExists = yield* fileSystem
-        .exists(resolvedGitdir)
-        .pipe(Effect.orElseSucceed(() => false));
-      if (!gitdirExists) {
-        return directory;
-      }
-      const hasCommondir = yield* fileSystem
-        .exists(path.join(resolvedGitdir, "commondir"))
-        .pipe(Effect.orElseSucceed(() => true));
-      return hasCommondir ? directory : undefined;
+      return pointsAtLinkedWorktree(contents, path) ? directory : undefined;
     }
     const parent = path.dirname(directory);
     if (parent === directory) {

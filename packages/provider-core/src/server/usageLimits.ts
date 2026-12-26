@@ -1,9 +1,9 @@
 import type {
   ProviderUsageLimitsUpdate,
-  ServerProvider,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { planUsageWindows } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -103,31 +103,18 @@ export function applyUsageLimitsUpdate(input: {
   if (update.windows.length === 0 || previous?.unavailable?.reason === "unsupported") {
     return previous;
   }
-  const merged = new Map(previous?.windows.map((window) => [window.id, window] as const) ?? []);
+  const merged = new Map(previous?.windows.map((window) => [window.id, window] as const));
   // Codex repeats unchanged limits on token ticks; avoid allocating snapshots for no-ops.
   let changed = false;
   for (const window of update.windows) {
     const existing = merged.get(window.id);
-    const usedPercent = clampPercent(window.usedPercent);
-    // Months differ in length, so a new monthly period never inherits the last one's duration.
-    const newMonthlyPeriod =
-      window.kind === "monthly" &&
-      window.resetsAt !== undefined &&
-      window.resetsAt !== existing?.resetsAt;
     const next: ServerProviderUsageWindow = {
       ...window,
-      usedPercent:
-        existing !== undefined && isStaleReading(existing, window.resetsAt, usedPercent)
-          ? existing.usedPercent
-          : usedPercent,
-      ...(window.resetsAt === undefined &&
-      existing?.resetsAt !== undefined &&
-      Date.parse(existing.resetsAt) > Date.parse(input.checkedAt)
+      usedPercent: clampPercent(window.usedPercent),
+      ...(window.resetsAt === undefined && existing?.resetsAt !== undefined
         ? { resetsAt: existing.resetsAt }
         : {}),
-      ...(window.windowDurationMins === undefined &&
-      existing?.windowDurationMins !== undefined &&
-      !newMonthlyPeriod
+      ...(window.windowDurationMins === undefined && existing?.windowDurationMins !== undefined
         ? { windowDurationMins: existing.windowDurationMins }
         : {}),
     };
@@ -137,14 +124,11 @@ export function applyUsageLimitsUpdate(input: {
       changed = true;
     }
   }
-  const unavailable = update.clearsProbeFailure
-    ? undefined
-    : previous === undefined
-      ? { reason: "probeFailed" as const }
-      : previous.unavailable;
-  if (!changed && previous !== undefined && unavailable === previous.unavailable) {
+  if (!changed && previous !== undefined) {
     return previous;
   }
+  const unavailable =
+    previous === undefined ? { reason: "probeFailed" as const } : previous.unavailable;
   const limits = makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() });
   const probe = previous && probes.get(previous.windows);
   probes.set(limits.windows, probe === undefined ? (previous ?? null) : probe);
@@ -156,29 +140,13 @@ export function applyUsageLimitsUpdate(input: {
   };
 }
 
-// Concurrent sessions stream readings out of order, trailing the newest by up to 2 points. Within one
-// reset period a drop that small is stale; a larger one is a refund such as a Fable reset.
-// Claude's usage read adds milliseconds to reset times that its stream drops.
-function isStaleReading(
-  existing: ServerProviderUsageWindow,
-  resetsAt: string | undefined,
-  usedPercent: number,
-): boolean {
-  if (existing.resetsAt === undefined || resetsAt === undefined) return false;
-  const drop = existing.usedPercent - usedPercent;
-  return (
-    drop > 0 &&
-    Math.round(drop) <= 2 &&
-    Math.abs(Date.parse(existing.resetsAt) - Date.parse(resetsAt)) < 60_000
-  );
-}
-
 function usageWindowEquals(a: ServerProviderUsageWindow, b: ServerProviderUsageWindow): boolean {
   return (
     a.id === b.id &&
     a.kind === b.kind &&
     a.label === b.label &&
     a.usedPercent === b.usedPercent &&
+    a.overageAllowed === b.overageAllowed &&
     (a.modelIds === b.modelIds ||
       (a.modelIds !== undefined &&
         b.modelIds !== undefined &&

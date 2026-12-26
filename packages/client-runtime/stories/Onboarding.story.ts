@@ -1,4 +1,4 @@
-import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import { describe, it } from "@effect/vitest";
 
 import * as Story from "../testkit/story/Story.ts";
@@ -295,14 +295,10 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
         Connection.expectEntry(legacyHost, { enabled: true, unsupported: false }),
         Onboarding.expectRoutes(legacyHost, { serverUpdateRequiredCleared: true }),
 
-        // Pairing an ID owned by a platform-managed primary fails before spending the code.
+        // Pairing an ID owned by a platform-managed primary leaves it untouched.
         Story.Client.setPlatformPrimary(primaryHost),
         Story.Client.awaitConnected(primaryHost),
-        Onboarding.expectPairBlocked(primaryHost, {
-          pairingCode: "primary-code",
-          reason: "configuration",
-          expectZeroTokenExchanges: true,
-        }),
+        Story.Client.pair(primaryHost, { pairingCode: "primary-code" }),
         Connection.expectEntry(primaryHost, {
           targetTag: "PrimaryConnectionTarget",
           alternateRouteCount: 0,

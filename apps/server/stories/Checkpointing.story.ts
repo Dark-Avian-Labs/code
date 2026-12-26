@@ -1,4 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
+import { ProviderSessionId } from "@t3tools/contracts/baseSchemas";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
@@ -6,7 +8,7 @@ describe("Spec: Checkpoint Rollback & Conversation Rewind", () => {
   const story = Story.make({ name: "checkpoint-rollback" });
 
   it.effect(
-    "retires plans, task lists and pending questions only for the runs being rolled back",
+    "rolls back later completed runs, retires their plans and task lists, and keeps earlier plans active",
     () => {
       const t1 = Thread.ref("rollback-plans");
       return story(
@@ -19,7 +21,6 @@ describe("Spec: Checkpoint Rollback & Conversation Rewind", () => {
           }),
         ),
         Story.emit(Provider.assistantMessage(t1, "Turn 1 done")),
-        Story.emit(Provider.userInputRequest(t1, { id: "kept", responseMode: "message" })),
         Story.emit(Provider.turnCompleted(t1)),
 
         Story.when(Thread.send(t1, "turn 2")),
@@ -38,7 +39,6 @@ describe("Spec: Checkpoint Rollback & Conversation Rewind", () => {
             markdown: "# Discarded plan",
           }),
         ),
-        Story.emit(Provider.userInputRequest(t1, { id: "discarded", responseMode: "message" })),
         Story.emit(Provider.turnCompleted(t1)),
 
         // Roll back to after turn 1 (ordinal 1) without touching workspace files.
@@ -52,22 +52,51 @@ describe("Spec: Checkpoint Rollback & Conversation Rewind", () => {
           assert.equal(byId.get("plan-kept-tasks"), "active");
           assert.equal(byId.get("plan-discarded-tasks"), "superseded");
           assert.equal(byId.get("plan-discarded-proposed"), "superseded");
-          assert.deepEqual(
-            Object.fromEntries(p.runtimeRequests.map((request) => [request.id, request.status])),
-            { kept: "pending", discarded: "cancelled" },
-          );
-          assert.deepEqual(
-            Object.fromEntries(
-              p.turnItems
-                .filter((item) => item.type === "user_input_request")
-                .map((item) => [item.requestId, item.status]),
-            ),
-            { kept: "waiting", discarded: "cancelled" },
-          );
         }),
       );
     },
   );
+
+  it.effect("shows, protects and stops background work that a rewind kept running", () => {
+    const keeps = Story.make({
+      name: "rollback-kept-work",
+      providers: { codex: { driver: "codex", rollbackKeepsBackgroundWork: true } },
+    });
+    const t1 = Thread.ref("rollback-kept-work");
+    return keeps(
+      Story.runningTurn(t1, "start a review in the background"),
+      Story.emit(Provider.backgroundTasks(t1, [{ taskId: "review", kind: "subagent" }])),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.when(Thread.send(t1, "discarded")),
+      Story.turnStarts(t1, "discarded"),
+      Story.emit(Provider.turnCompleted(t1)),
+
+      Story.when(Thread.rollback(t1, 1, { restoreFiles: false })),
+      Story.call(Provider.rollbackThread, { threadId: t1 }),
+      Story.succeed(Provider.rollbackThread),
+      Story.runs(t1, ["completed", "rolled_back"]),
+      Story.shell(t1, (shell) => {
+        assert.deepEqual(
+          shell.pendingBackgroundTasks?.map((task) => task.taskId),
+          ["review"],
+        );
+      }),
+
+      Story.when(Thread.settle(t1)),
+      Story.rejected("OrchestratorDispatchError", /is still running background agents/),
+      Story.when(Thread.stop(t1)),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+      Story.succeed(Provider.interruptTurn),
+      Story.runs(t1, ["completed", "rolled_back"]),
+
+      Story.when(Thread.send(t1, "next")),
+      Story.turnStarts(t1, "next"),
+      Story.projection(t1, (p) => {
+        assert.isUndefined(p.providerThreads[0]?.rollbackKeptBackgroundWork);
+      }),
+      Story.emit(Provider.turnCompleted(t1)),
+    );
+  });
 
   it.effect("forgets context usage measured before a rewind to the thread start", () => {
     const t1 = Thread.ref("rollback-context-usage");
@@ -93,6 +122,39 @@ describe("Spec: Checkpoint Rollback & Conversation Rewind", () => {
       Story.shell(t1, (shell) => {
         assert.isNull(shell.latestVisibleMessage);
         assert.deepEqual(shell.pendingBackgroundTasks ?? [], []);
+      }),
+    );
+  });
+
+  it.effect("resends an edited only message in a fresh session without an empty handoff", () => {
+    const t1 = Thread.ref("rollback-edit-only-message");
+    return Story.make({
+      name: "rollback-edit-only-message",
+      providers: { codex: { scriptResumeThread: true } },
+    })(
+      Story.runningTurn(t1, "one"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.emit(Provider.streamEnded(t1)),
+
+      Story.when(Thread.rollback(t1, 0, { restoreFiles: false })),
+      Story.call(Provider.rollbackThread, { threadId: t1 }),
+      Story.succeed(Provider.rollbackThread),
+
+      Story.when(Thread.send(t1, "two")),
+      Story.call(Provider.resumeThread, { threadId: t1 }),
+      Story.fail(
+        Provider.resumeThread,
+        ({ driver, providerThreadId }) =>
+          new ProviderAdapter.ProviderAdapterResumeThreadError({
+            driver,
+            providerSessionId: ProviderSessionId.make("story-session"),
+            providerThreadId,
+          }),
+      ),
+      Story.turnStarts(t1, "two"),
+      Story.projection(t1, ({ contextHandoffs, turnItems }) => {
+        assert.isEmpty(contextHandoffs);
+        assert.isFalse(turnItems.some((item) => item.type === "handoff"));
       }),
     );
   });

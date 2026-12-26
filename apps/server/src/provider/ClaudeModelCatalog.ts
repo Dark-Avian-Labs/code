@@ -1,11 +1,10 @@
-import {
-  type CustomModelSetting,
-  type ModelCapabilities,
-  type ModelSelection,
-  ProviderDriverKind,
-  type ServerProviderModel,
-  type ServerProviderUpdateRequiredModel,
-} from "@t3tools/contracts";
+import type { CustomModelSetting, ModelCapabilities } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProviderModel,
+  ServerProviderUpdateRequiredModel,
+} from "@t3tools/contracts/server";
 import type { ModelInfo as ClaudeModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import * as Option from "effect/Option";
 import {
@@ -315,30 +314,16 @@ export function resolveClaudeModelSlug(catalog: ClaudeModelCatalog, slugOrAlias:
   return resolveClaudeCatalogModel(catalog, slugOrAlias)?.model.slug ?? slugOrAlias;
 }
 
-/**
- * Claude reports dated IDs, such as `claude-opus-4-5-20251101`, that the catalog may not list,
- * and cloud backend IDs such as `us.anthropic.claude-opus-4-6-v1`.
- */
+/** Claude reports dated IDs, such as `claude-opus-4-5-20251101`, that the catalog may not list. */
 export function resolveClaudeReportedModelSlug(
   catalog: ClaudeModelCatalog,
   reported: string,
 ): string {
-  const firstParty = stripClaudeBackendDecoration(reported);
   return (
     (
       resolveClaudeCatalogModel(catalog, reported) ??
-      resolveClaudeCatalogModel(catalog, firstParty) ??
-      resolveClaudeCatalogModel(catalog, firstParty.replace(/-\d{8}$/, ""))
+      resolveClaudeCatalogModel(catalog, reported.replace(/-\d{8}$/, ""))
     )?.model.slug ?? reported
-  );
-}
-
-/** A routed catalog sends a family alias such as `opus` for whichever model the backend maps it to. */
-export function resolveClaudeApiModelSlug(catalog: ClaudeModelCatalog, apiModelId: string): string {
-  const wireModel = stripClaudeContextWindowSuffix(apiModelId.trim());
-  return (
-    catalog.models.find((entry) => entry.apiModel === wireModel)?.model.slug ??
-    resolveClaudeReportedModelSlug(catalog, wireModel)
   );
 }
 

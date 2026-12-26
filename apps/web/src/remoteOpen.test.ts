@@ -4,7 +4,8 @@ import {
   SshConnectionProfile,
   SshConnectionTarget,
 } from "@t3tools/client-runtime/connection";
-import { buildRemoteOpenUrl, EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { buildRemoteOpenUrl } from "@t3tools/contracts/editor";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -38,31 +39,16 @@ const TAILSCALE_TARGETS = [
 ] as const;
 
 describe("resolveRemoteOpenState", () => {
-  it.each(["http://127.0.0.1:8000", "http://127.1.2.3:8000"])(
-    "keeps exec behavior for a loopback primary target at %s",
-    (httpBaseUrl) => {
-      expect(
-        resolveRemoteOpenState({
-          target: primaryTarget(httpBaseUrl),
-          routes: [],
-          isDesktopRenderer: false,
-          remoteOpenTargets: TAILSCALE_TARGETS,
-          hostEnvironmentId: null,
-        }),
-      ).toEqual({ mode: "local-exec" });
-    },
-  );
-
-  it("does not treat a 127.x-prefixed hostname as loopback", () => {
+  it("keeps exec behavior for a loopback primary target", () => {
     expect(
       resolveRemoteOpenState({
-        target: primaryTarget("http://127.0.0.1.example.com:8000"),
+        target: primaryTarget("http://127.0.0.1:8000"),
         routes: [],
         isDesktopRenderer: false,
         remoteOpenTargets: TAILSCALE_TARGETS,
         hostEnvironmentId: null,
-      }).mode,
-    ).toBe("remote-links");
+      }),
+    ).toEqual({ mode: "local-exec" });
   });
 
   it("uses deep links for a primary target reached over the network", () => {
@@ -147,7 +133,7 @@ describe("resolveRemoteOpenState", () => {
 });
 
 describe("remoteFallbackEditors", () => {
-  it("offers Cursor, VS Code, and Zed for remote links on a Mac", () => {
+  it("keeps the VS Code fallback for remote links on a Mac", () => {
     expect(
       remoteFallbackEditors({
         userAgent:
@@ -155,7 +141,7 @@ describe("remoteFallbackEditors", () => {
         platform: "MacIntel",
         maxTouchPoints: 0,
       }),
-    ).toEqual(["cursor", "vscode", "zed"]);
+    ).toEqual(["vscode"]);
   });
 });
 

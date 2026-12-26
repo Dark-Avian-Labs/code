@@ -3,7 +3,8 @@ import {
   getProjectFaviconResourceKey,
   isProjectFaviconFallbackUrl,
 } from "@t3tools/shared/projectFavicon";
-import type { ProjectIconOverride, ThreadGroup } from "@t3tools/contracts";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import type { ProjectIconOverride } from "@t3tools/contracts/project";
 import { FolderCodeIcon, ListTreeIcon } from "lucide-react";
 import type { ComponentType, ReactNode } from "react";
 import { createElement, lazy, Suspense, useState } from "react";
@@ -18,16 +19,13 @@ import { cn } from "~/lib/utils";
 
 // All lucide icons load as one chunk, only once a project uses a lucide override.
 const LucideProjectIcon = lazy(() =>
-  import("../lib/lucideIconByName")
-    .then(({ lucideIconByName }) => lucideIconByName)
-    .catch(() => (_name: string) => undefined)
-    .then((iconByName) => ({
-      default: function LucideProjectIcon(props: { name: string; className: string }) {
-        return createElement(iconByName(props.name) ?? FolderCodeIcon, {
-          className: props.className,
-        });
-      },
-    })),
+  import("../lib/lucideIconByName").then(({ lucideIconByName }) => ({
+    default: function LucideProjectIcon(props: { name: string; className: string }) {
+      return createElement(lucideIconByName(props.name) ?? FolderCodeIcon, {
+        className: props.className,
+      });
+    },
+  })),
 );
 
 function DynamicProjectIconFallback() {
@@ -244,7 +242,7 @@ function ProjectFaviconFallback({
       <span
         aria-hidden="true"
         className={cn(
-          "inline-flex size-3.5 shrink-0 items-center justify-center leading-none [container-type:size]",
+          "inline-flex size-3.5 shrink-0 items-center justify-center leading-none [container-type:size] container-unskipped",
           className,
         )}
       >

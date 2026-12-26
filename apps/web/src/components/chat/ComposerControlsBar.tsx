@@ -11,14 +11,11 @@ import {
   ComposerModelPicker,
   type RuntimeModeOption,
 } from "./ComposerFooterControls";
-import {
-  type EnvironmentId,
-  type ModelSelection,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type RuntimeMode,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { cn } from "~/lib/utils";
 import { resolveComposerTraitsInput } from "./composerProviderState";
@@ -26,7 +23,6 @@ import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   ComposerEffortColumn,
-  ComposerEffortControl,
   ComposerPickerFooter,
   describeComposerEffort,
 } from "./ComposerModelEffort";
@@ -39,7 +35,7 @@ import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
  * expanded footer or the resting controls host.
  */
 // Model and effort share one trigger; it stays filled while its popup is open.
-const MODEL_TRIGGER_STATES = "data-popup-open:bg-accent data-popup-open:text-accent-foreground";
+const MODEL_TRIGGER_STATES = "data-popup-open:bg-accent data-popup-open:text-foreground";
 
 export function ComposerControlsBar(props: {
   environmentId: EnvironmentId;
@@ -146,10 +142,9 @@ export function ComposerControlsBar(props: {
   } = resolveComposerControlsOwnership({
     matchesDefault: accessMatchesDefault || props.permissionsShownInStrip,
     collapsed: composerControlsCollapsed,
-    alwaysShowPermissions: !composerControlsCollapsed && !props.permissionsShownInStrip,
     measuredHiddenBlockCount,
   });
-  const controlSize = "xs";
+  const controlSize = composerControlsCollapsed ? "xs" : "sm";
   const gt = useGT();
   const m = useMessages();
   const applyThreadModelPick = useApplyThreadModelPick();
@@ -169,7 +164,6 @@ export function ComposerControlsBar(props: {
     onPromptEdit,
   });
   const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m);
-  const showStandaloneEffort = !composerControlsCollapsed && effort.suffix !== null;
   const restingBlockDefs = showModeBlock
     ? [
         {
@@ -222,21 +216,13 @@ export function ComposerControlsBar(props: {
       triggerClassName={cn(
         "group/model-trigger",
         MODEL_TRIGGER_STATES,
-        composerControlsCollapsed
-          ? "min-w-13 shrink text-xs!"
-          : "min-w-13 text-xs! text-muted-foreground hover:text-foreground",
+        composerControlsCollapsed ? "min-w-13 shrink text-xs!" : "min-w-13",
       )}
-      triggerSuffix={composerControlsCollapsed ? effort.suffix : undefined}
-      triggerDetail={composerControlsCollapsed ? effort.detail : null}
-      {...(showStandaloneEffort
-        ? pickerOwnsModeShortcut
-          ? { triggerShortcuts: "composer.mode" }
-          : {}
-        : {
-            triggerShortcuts: pickerOwnsModeShortcut
-              ? "composer.effort composer.mode"
-              : "composer.effort",
-          })}
+      triggerSuffix={effort.suffix}
+      triggerDetail={effort.detail}
+      triggerShortcuts={
+        pickerOwnsModeShortcut ? "composer.effort composer.mode" : "composer.effort"
+      }
       effortColumn={<ComposerEffortColumn traits={traitsInput} />}
       footer={
         <ComposerPickerFooter
@@ -280,14 +266,6 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
-      {showStandaloneEffort ? (
-        <ComposerEffortControl
-          traits={traitsInput}
-          effortDisplay={props.effortDisplay}
-          size={controlSize}
-          hidden={composerControlsHidden}
-        />
-      ) : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

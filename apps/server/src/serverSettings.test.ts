@@ -1,21 +1,21 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { SimlockDeviceHostConfig } from "@t3tools/contracts/device";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProjectScript } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import {
   DEFAULT_SERVER_SETTINGS,
-  type ManagedPolicyDocument,
-  ModelSelection,
-  ProjectId,
-  ProjectScript,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  SecretProviderId,
   ServerSettings,
   ServerSettingsPatch,
   UsageLimitSourceConfig,
-  UsageLimitSourceId,
-  type SettingsSecretValue,
-  type SimlockDeviceHostConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import type { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { mcpServerStartsEagerly } from "@t3tools/shared/agentTools";
 import { createModelSelection } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -193,6 +193,75 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
     ).pipe(Effect.provide(layerServerSettings())),
   );
+  it.effect("removing a custom provider instance drops the preferences that name it", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const removed = ProviderInstanceId.make("pi_work");
+      const kept = ProviderInstanceId.make("codex");
+      const projectId = ProjectId.make("project-a");
+      yield* service.updateProviderInstance({
+        operation: "create",
+        instanceId: removed,
+        instance: { driver: ProviderDriverKind.make("pi"), enabled: true },
+      });
+      yield* service.updateSettings({
+        favorites: [
+          { provider: removed, model: "anthropic/claude-fable-5-2" },
+          { provider: kept, model: "sol" },
+        ],
+        providerModelPreferences: {
+          [removed]: { hiddenModels: ["openai/o3"], modelOrder: ["anthropic/claude-fable-5-2"] },
+          [kept]: { hiddenModels: ["astra"], modelOrder: [] },
+        },
+        projectSettingsOverrides: {
+          [projectId]: {
+            defaultModelSelection: createModelSelection(removed, "anthropic/claude-fable-5-2"),
+          },
+        },
+      });
+
+      const settings = yield* service.updateProviderInstance({
+        operation: "remove",
+        instanceId: removed,
+      });
+
+      assert.isUndefined(settings.providerInstances[removed]);
+      assert.deepEqual(settings.favorites, [{ provider: kept, model: "sol" }]);
+      assert.deepEqual(settings.providerModelPreferences, {
+        [kept]: { hiddenModels: ["astra"], modelOrder: [] },
+      });
+      assert.isUndefined(settings.projectSettingsOverrides[projectId]?.defaultModelSelection);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("reads telemetry as off from a settings file that exists but cannot be read", () =>
+    Effect.gen(function* () {
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const savedTier = Effect.map(
+        ServerSettingsModule.readServerSettingsFromDisk,
+        (settings) => settings.telemetryTier,
+      );
+      // No file is a first run.
+      assert.equal(yield* savedTier, "minimal");
+      yield* fs.writeFileString(settingsPath, `{ "telemetryTier": "full" }`);
+      assert.equal(yield* savedTier, "full");
+      yield* fs.writeFileString(settingsPath, `{ "telemetryTier": "off"`);
+      assert.equal(yield* savedTier, "off");
+      // A read error is not a missing file: a directory stands in for a file that cannot be read.
+      yield* fs.remove(settingsPath);
+      yield* fs.makeDirectory(settingsPath);
+      assert.equal(yield* savedTier, "off");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "t3-settings-disk-" }),
+          ManagedPolicy.layerTest(),
+        ),
+      ),
+    ),
+  );
+
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
@@ -226,64 +295,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       );
       assert.equal(persisted.responseStreamingMode, "turn");
       assert.deepEqual(persisted.projectSettingsOverrides, settings.projectSettingsOverrides);
-    }).pipe(Effect.provide(layerServerSettings())),
-  );
-
-  it.effect("drops per-project overrides for removed custom and default-off instances", () =>
-    Effect.gen(function* () {
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      const gone = ProviderInstanceId.make("codex_work");
-      const kept = ProviderInstanceId.make("codex_home");
-      const defaultOff = ProviderInstanceId.make("antigravity");
-      const builtIn = ProviderInstanceId.make("codex");
-      const project = ProjectId.make("project-a");
-
-      yield* service.updateSettings({
-        providerInstances: {
-          [gone]: { driver: ProviderDriverKind.make("codex") },
-          [kept]: { driver: ProviderDriverKind.make("codex") },
-          [defaultOff]: { driver: ProviderDriverKind.make("antigravity"), enabled: true },
-          [builtIn]: { driver: ProviderDriverKind.make("codex") },
-        },
-        projectSettingsOverrides: {
-          [project]: {
-            providerInstances: {
-              [gone]: { enabled: false },
-              [kept]: { enabled: false },
-              [defaultOff]: { enabled: true },
-              [builtIn]: { enabled: false },
-            },
-          },
-        },
-      });
-
-      const afterCustom = yield* service.updateProviderInstance({
-        operation: "remove",
-        instanceId: gone,
-      });
-      assert.deepEqual(afterCustom.projectSettingsOverrides[project]?.providerInstances, {
-        [kept]: { enabled: false },
-        [defaultOff]: { enabled: true },
-        [builtIn]: { enabled: false },
-      });
-
-      const afterDefaultOff = yield* service.updateProviderInstance({
-        operation: "remove",
-        instanceId: defaultOff,
-      });
-      assert.deepEqual(afterDefaultOff.projectSettingsOverrides[project]?.providerInstances, {
-        [kept]: { enabled: false },
-        [builtIn]: { enabled: false },
-      });
-
-      const afterReset = yield* service.updateProviderInstance({
-        operation: "remove",
-        instanceId: builtIn,
-      });
-      assert.deepEqual(afterReset.projectSettingsOverrides[project]?.providerInstances, {
-        [kept]: { enabled: false },
-        [builtIn]: { enabled: false },
-      });
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -468,69 +479,65 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
-  it.effect.each(["codex"])(
-    "falls back to enabled instance %s after disabling the selection",
-    (fallbackId) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
-          const serverConfig = yield* ServerConfig.ServerConfig;
-          const fileSystem = yield* FileSystem.FileSystem;
-          const writerId = ProviderInstanceId.make("writer");
-          const fallbackInstanceId = ProviderInstanceId.make(fallbackId);
-          const selection = { instanceId: writerId, model: "claude-sonnet-4-6" };
-          const providerInstances = {
-            [ProviderInstanceId.make("claudeAgent")]: {
-              driver: ProviderDriverKind.make("claudeAgent"),
-              enabled: false,
-            },
-            [fallbackInstanceId]: {
-              driver: ProviderDriverKind.make("codex"),
-              enabled: true,
-              config: {},
-            },
-            [writerId]: {
-              driver: ProviderDriverKind.make("claudeAgent"),
-              enabled: true,
-              config: {},
-            },
-          };
+  it.effect("falls back to enabled instance codex after disabling the selection", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const writerId = ProviderInstanceId.make("writer");
+        const fallbackInstanceId = ProviderInstanceId.make("codex");
+        const selection = { instanceId: writerId, model: "claude-sonnet-4-6" };
+        const providerInstances = {
+          [ProviderInstanceId.make("claudeAgent")]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: false,
+          },
+          [fallbackInstanceId]: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            config: {},
+          },
+          [writerId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            config: {},
+          },
+        };
 
-          yield* serverSettings.updateSettings({
-            providerInstances,
-            textGenerationModelSelection: selection,
-          });
-          const changes = yield* serverSettings.subscribeChanges;
+        yield* serverSettings.updateSettings({
+          providerInstances,
+          textGenerationModelSelection: selection,
+        });
+        const changes = yield* serverSettings.subscribeChanges;
 
-          const next = yield* serverSettings.updateSettings({
-            providerInstances: {
-              ...providerInstances,
-              [writerId]: { ...providerInstances[writerId]!, enabled: false },
-            },
-          });
-          const fallbackSelection = {
-            instanceId: fallbackInstanceId,
-            model: DEFAULT_SERVER_SETTINGS.textGenerationModelSelection.model,
-          };
-          assert.deepEqual(next.textGenerationModelSelection, fallbackSelection);
-          assert.deepEqual(
-            (yield* serverSettings.getSettings).textGenerationModelSelection,
-            fallbackSelection,
-          );
-          const change = Option.getOrUndefined(yield* Stream.runHead(changes));
-          assert.deepEqual(change?.textGenerationModelSelection, fallbackSelection);
+        const next = yield* serverSettings.updateSettings({
+          providerInstances: {
+            ...providerInstances,
+            [writerId]: { ...providerInstances[writerId]!, enabled: false },
+          },
+        });
+        const fallbackSelection = {
+          instanceId: fallbackInstanceId,
+          model: DEFAULT_SERVER_SETTINGS.textGenerationModelSelection.model,
+        };
+        assert.deepEqual(next.textGenerationModelSelection, fallbackSelection);
+        assert.deepEqual(
+          (yield* serverSettings.getSettings).textGenerationModelSelection,
+          fallbackSelection,
+        );
+        const change = Option.getOrUndefined(yield* Stream.runHead(changes));
+        assert.deepEqual(change?.textGenerationModelSelection, fallbackSelection);
 
-          const persisted = yield* fileSystem
-            .readFileString(serverConfig.settingsPath)
-            .pipe(
-              Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))),
-            );
-          assert.deepEqual(persisted.textGenerationModelSelection, selection);
+        const persisted = yield* fileSystem
+          .readFileString(serverConfig.settingsPath)
+          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings))));
+        assert.deepEqual(persisted.textGenerationModelSelection, selection);
 
-          const restored = yield* serverSettings.updateSettings({ providerInstances });
-          assert.deepEqual(restored.textGenerationModelSelection, selection);
-        }),
-      ).pipe(Effect.provide(layerServerSettings())),
+        const restored = yield* serverSettings.updateSettings({ providerInstances });
+        assert.deepEqual(restored.textGenerationModelSelection, selection);
+      }),
+    ).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("skips explicitly disabled default instances when choosing a fallback", () =>
@@ -548,73 +555,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
 
       assert.equal(next.textGenerationModelSelection.instanceId, "claudeAgent");
       assert.equal(next.textGenerationModelSelection.model, "claude-haiku-5-5");
-    }).pipe(Effect.provide(layerServerSettings())),
-  );
-
-  it.effect("persists the instance switch without the driver's legacy enabled flag", () =>
-    Effect.gen(function* () {
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      const { settingsPath } = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      const instanceId = ProviderInstanceId.make("opencode");
-      const driver = ProviderDriverKind.make("opencode");
-      const config = { binaryPath: "/opt/opencode" };
-
-      for (const enabled of [true, false]) {
-        const updated = yield* service.updateProviderInstance({
-          operation: "upsert",
-          instanceId,
-          instance: { driver, enabled, config: { ...config, enabled: !enabled } },
-        });
-        const saved = yield* decodeServerSettingsJson(yield* fs.readFileString(settingsPath));
-        assert.deepEqual(saved.providerInstances[instanceId], { driver, enabled, config });
-        assert.deepEqual(
-          updated.providerInstances[instanceId],
-          saved.providerInstances[instanceId],
-        );
-      }
-    }).pipe(Effect.provide(layerServerSettings())),
-  );
-
-  it.effect("restores provider history only when neither saved flag is present", () =>
-    Effect.gen(function* () {
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      const { settingsPath } = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`
-        INSERT INTO projection_thread_sessions
-          (thread_id, provider_name, provider_instance_id, status, updated_at)
-        VALUES
-          ('a', 'cursor', NULL, 'idle', '2026-01-01T00:00:00Z'),
-          ('b', 'opencode', NULL, 'idle', '2026-01-01T00:00:00Z'),
-          ('c', 'cursor', 'cursor_work', 'idle', '2026-01-01T00:00:00Z'),
-          ('d', 'opencode', 'opencode_work', 'idle', '2026-01-01T00:00:00Z')
-      `;
-      yield* fs.writeFileString(
-        settingsPath,
-        JSON.stringify({
-          providers: { cursor: { binaryPath: "/opt/cursor" } },
-          providerInstances: {
-            cursor: { driver: "cursor" },
-            opencode: { driver: "opencode", config: { enabled: false } },
-            cursor_work: { driver: "cursor", enabled: false, config: { enabled: true } },
-            opencode_work: { driver: "opencode", enabled: true, config: { enabled: false } },
-          },
-        }),
-      );
-
-      const { providerInstances } = yield* service.getSettings;
-      const cursor = providerInstances[ProviderInstanceId.make("cursor")];
-      assert.isTrue(cursor?.enabled);
-      assert.deepEqual(cursor?.config, {
-        binaryPath: "/opt/cursor",
-      });
-      assert.isFalse(providerInstances[ProviderInstanceId.make("opencode")]?.enabled);
-      assert.isFalse(providerInstances[ProviderInstanceId.make("cursor_work")]?.enabled);
-      assert.isTrue(providerInstances[ProviderInstanceId.make("opencode_work")]?.enabled);
-      const saved = yield* decodeServerSettingsJson(yield* fs.readFileString(settingsPath));
-      assert.deepEqual(saved.providerInstances, providerInstances);
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -1695,6 +1635,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         },
       });
 
+      // A client edits one server with its secret redacted; the secret and the other servers stay.
+      const edited = {
+        enabled: true,
+        transport: {
+          ...linear.transport,
+          url: "https://mcp.linear.app/v2",
+          headers: [
+            { name: "Authorization", value: "", sensitive: true, valueRedacted: true as const },
+          ],
+        },
+      };
+      const { projectSettingsOverrides } = yield* serverSettings.updateSettings({
+        setProjectMcpServer: { projectId: project, name: "linear", server: edited },
+      });
+      const after = projectSettingsOverrides[project]?.mcpServers;
+      assert.deepStrictEqual(after?.docs, { enabled: false });
+      const transport = after?.linear?.transport;
+      assert.isTrue(transport?.type === "http" && transport.url === edited.transport.url);
+      assert.strictEqual(
+        transport?.type === "http" ? transport.headers[0]?.value : undefined,
+        "Bearer lin-secret",
+      );
+
       const removal = { removeProjectMcpServer: { projectId: project, name: "linear" } };
       yield* serverSettings.updateProjectMcpServer(project, "docs", null);
       const removed = yield* serverSettings.updateSettings(removal);
@@ -2124,6 +2087,55 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
     );
 
     it.effect(
+      "a locked startup list overrides a project's stored choice, which stays on disk",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          const config = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          const projectId = ProjectId.make("project-startup");
+          const files = {
+            enabled: true,
+            transport: { type: "stdio" as const, command: "files-mcp", args: [], env: [] },
+          };
+          yield* fs.writeFileString(
+            config.settingsPath,
+            JSON.stringify({
+              projectSettingsOverrides: {
+                [projectId]: { mcpServers: { files: { ...files, eager: false } } },
+              },
+            }),
+          );
+          const settings = yield* service.getSettings;
+          assert.isTrue(mcpServerStartsEagerly(settings, projectId, "files"));
+
+          // A client changing another project setting sends back the whole entry as it reads it.
+          yield* service.updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: {
+                ...settings.projectSettingsOverrides[projectId],
+                defaultAutoPull: true,
+              },
+            },
+          });
+          yield* service.updateProjectMcpServer(projectId, "files", { ...files, enabled: false });
+          const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
+          assert.deepInclude(stored.projectSettingsOverrides[projectId].mcpServers.files, {
+            enabled: false,
+            eager: false,
+          });
+        }).pipe(
+          Effect.provide(
+            layerServerSettings({
+              schemaVersion: 1,
+              organization: "Example Corp",
+              settings: { eagerMcpServers: { value: ["files"], locked: true } },
+            }),
+          ),
+        ),
+    );
+
+    it.effect(
       "compares a project's partial override with a locked entry by the keys it holds",
       () =>
         Effect.gen(function* () {
@@ -2207,11 +2219,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
     const codex = ProviderDriverKind.make("codex");
     const cursor = ProviderDriverKind.make("cursor");
     const bedrock = { name: "CLAUDE_CODE_USE_BEDROCK", value: "1", sensitive: false };
-    const codexGateway = {
-      name: "OPENAI_BASE_URL",
-      value: "https://gateway.example",
-      sensitive: false,
-    };
     const policy: ManagedPolicyDocument = {
       schemaVersion: 1,
       organization: "Example Corp",
@@ -2224,11 +2231,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
               environment: [{ name: bedrock.name, value: bedrock.value }],
               binaryPath: "/opt/claude/bin/claude",
             },
-            [codex]: {
-              locked: false,
-              launchArgs: "-c model_provider=gateway",
-              environment: [{ name: codexGateway.name, value: codexGateway.value }],
-            },
+            [codex]: { locked: false, launchArgs: "-c model_provider=gateway" },
           },
         },
       },
@@ -2249,65 +2252,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
               codex: { driver: cursor, enabled: true },
             },
             textGenerationModelSelection: { instanceId: cursorId, model: "auto" },
-            projectSettingsOverrides: {
-              "project-cursor": {
-                textGenerationModelSelection: { instanceId: cursorId, model: "auto" },
-                sourceControlWriterModelSelection: { instanceId: cursorId, model: "auto" },
-                reviewGuideModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
-                defaultAutoPull: true,
-              },
-              "project-cleared": { reviewGuideModelSelection: null },
-              "project-review": {
-                reviewGuideModelSelection: { instanceId: cursorId, model: "auto" },
-              },
-            },
           }),
         );
 
         const settings = yield* service.getSettings;
-        // Project overrides fall back to the filtered global selections instead of a disallowed one.
-        assert.deepEqual(settings.projectSettingsOverrides[ProjectId.make("project-cursor")], {
-          reviewGuideModelSelection: {
-            instanceId: ProviderInstanceId.make("claudeAgent"),
-            model: "claude-haiku-5-5",
-          },
-          defaultAutoPull: true,
-        });
-        assert.deepEqual(settings.projectSettingsOverrides[ProjectId.make("project-cleared")], {
-          reviewGuideModelSelection: null,
-        });
-        const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
-        assert.deepEqual(
-          stored.projectSettingsOverrides["project-cursor"].sourceControlWriterModelSelection,
-          {
-            instanceId: cursorId,
-            model: "auto",
-          },
-        );
-        // Editing another project setting echoes the filtered entry; the hidden selections stay.
-        yield* service.updateSettings({
-          projectSettingsOverrides: {
-            [ProjectId.make("project-cursor")]: {
-              ...settings.projectSettingsOverrides[ProjectId.make("project-cursor")],
-              sourceControlWriterModelSelection: null,
-              defaultAutoPull: false,
-            },
-            [ProjectId.make("project-cleared")]: {},
-            [ProjectId.make("project-review")]: { defaultAutoPull: true },
-          },
-        });
-        const edited = JSON.parse(yield* fs.readFileString(config.settingsPath));
-        assert.deepEqual(edited.projectSettingsOverrides["project-cursor"], {
-          textGenerationModelSelection: { instanceId: cursorId, model: "auto" },
-          sourceControlWriterModelSelection: null,
-          reviewGuideModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
-          defaultAutoPull: false,
-        });
-        assert.isUndefined(edited.projectSettingsOverrides["project-cleared"]);
-        assert.deepEqual(edited.projectSettingsOverrides["project-review"], {
-          reviewGuideModelSelection: { instanceId: cursorId, model: "auto" },
-          defaultAutoPull: true,
-        });
         // Never deleted: the instance stays for its threads, and the registry shows it unavailable.
         assert.equal(settings.providerInstances[cursorId]?.driver, cursor);
         // Built-in text generation does not fall back onto a disallowed driver either.
@@ -2475,40 +2423,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         });
         assert.isUndefined(stored.providerInstances[codexId]);
 
-        // Unlocked fields are the user's to override, including setting them back to policy defaults.
-        const customCodexEnv = { ...codexGateway, value: "https://personal.example" };
+        // Unlocked fields are the user's to override.
         yield* service.updateProviderInstance({
           operation: "upsert",
           instanceId: codexId,
-          instance: {
-            driver: codex,
-            config: { launchArgs: "--mine" },
-            environment: [customCodexEnv],
-          },
+          instance: { driver: codex, config: { launchArgs: "--mine" } },
         });
         assert.deepEqual((yield* service.getSettings).providerInstances[codexId]?.config, {
           launchArgs: "--mine",
         });
-        assert.deepEqual((yield* service.getSettings).providerInstances[codexId]?.environment, [
-          customCodexEnv,
-        ]);
-        yield* service.updateProviderInstance({
-          operation: "upsert",
-          instanceId: codexId,
-          instance: {
-            driver: codex,
-            config: { launchArgs: "-c model_provider=gateway" },
-            environment: [codexGateway],
-          },
-        });
-        const updatedCodex = (yield* service.getSettings).providerInstances[codexId];
-        assert.deepEqual(updatedCodex?.config, { launchArgs: "-c model_provider=gateway" });
-        assert.deepEqual(updatedCodex?.environment, [codexGateway]);
-        const updatedStored = JSON.parse(yield* fs.readFileString(config.settingsPath));
-        assert.deepEqual(updatedStored.providerInstances[codexId]?.config, {
-          launchArgs: "-c model_provider=gateway",
-        });
-        assert.deepEqual(updatedStored.providerInstances[codexId]?.environment, [codexGateway]);
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
   },
@@ -2795,4 +2718,141 @@ it.effect("publishes edits made before the restored settings watch is registered
       assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
     }).pipe(Effect.provide(settingsLayer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "skips invalid provider instance keys on load and preserves their raw entries across migrations and saves",
+  () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const longId = "claude_exadev_previous_45791_9344bace_e469_46fe_83aa_c88ed88d4a8d";
+      const badPrefId = "bad.pref.key";
+      const badGenId = "bad.generator.key";
+      const projectId = ProjectId.make("project-skipped-provider");
+      const rawLongInstance = {
+        driver: "claudeAgent",
+        displayName: "Long Claude",
+        config: { customFlag: 1 },
+      };
+      const rawLongProjectOverride = { enabled: false };
+      const rawBadPref = { hiddenModels: ["m2"], modelOrder: [] };
+      const rawBadGen = {
+        kind: "openaiCompatible",
+        displayName: "Bad",
+        baseUrl: "https://example.com/v1",
+        apiKey: "",
+        models: [],
+      };
+      type RawSettingsJson = {
+        defaultAutoPull?: boolean;
+        providerInstances?: Record<string, unknown>;
+        providerModelPreferences?: Record<string, unknown>;
+        textGenerators?: Record<string, unknown>;
+        projectSettingsOverrides?: Record<string, { providerInstances?: Record<string, unknown> }>;
+      };
+
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify(
+          {
+            compactIdleThreads: "beforeCacheExpires",
+            projectAutoPullOverrides: { [projectId]: true },
+            cloudSpeechCredentials: { openai: "sk-inline-secret-test" },
+            providers: {},
+            providerInstances: {
+              claude_work: { driver: "claudeAgent", displayName: "Work Claude" },
+              [longId]: rawLongInstance,
+            },
+            providerModelPreferences: {
+              claude_work: { hiddenModels: ["m1"], modelOrder: [] },
+              [badPrefId]: rawBadPref,
+            },
+            textGenerators: {
+              [badGenId]: rawBadGen,
+            },
+            projectSettingsOverrides: {
+              [projectId]: {
+                providerInstances: {
+                  claude_work: { enabled: true },
+                  [longId]: rawLongProjectOverride,
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+
+      const loaded = yield* service.getSettings;
+      assert.equal(loaded.idleCompaction, "beforeCacheExpires");
+      assert.equal(
+        loaded.providerInstances[ProviderInstanceId.make("claude_work")]?.displayName,
+        "Work Claude",
+      );
+      assert.deepEqual(loaded.providerModelPreferences?.[ProviderInstanceId.make("claude_work")], {
+        hiddenModels: ["m1"],
+        modelOrder: [],
+      });
+      assert.isTrue(loaded.projectSettingsFolded);
+      assert.isTrue(loaded.projectSettingsOverrides[projectId]?.defaultAutoPull);
+
+      const afterMigration = JSON.parse(
+        yield* fs.readFileString(config.settingsPath),
+      ) as RawSettingsJson;
+      assert.deepEqual(afterMigration.providerInstances?.[longId], rawLongInstance);
+      assert.deepEqual(afterMigration.providerModelPreferences?.[badPrefId], rawBadPref);
+      assert.deepEqual(afterMigration.textGenerators?.[badGenId], rawBadGen);
+      assert.deepEqual(
+        afterMigration.projectSettingsOverrides?.[projectId]?.providerInstances?.[longId],
+        rawLongProjectOverride,
+      );
+
+      yield* service.updateSettings({ defaultAutoPull: true });
+      const afterSave = JSON.parse(
+        yield* fs.readFileString(config.settingsPath),
+      ) as RawSettingsJson;
+      assert.isTrue(afterSave.defaultAutoPull);
+      assert.deepEqual(afterSave.providerInstances?.[longId], rawLongInstance);
+      assert.deepEqual(afterSave.providerModelPreferences?.[badPrefId], rawBadPref);
+      assert.deepEqual(afterSave.textGenerators?.[badGenId], rawBadGen);
+      assert.deepEqual(
+        afterSave.projectSettingsOverrides?.[projectId]?.providerInstances?.[longId],
+        rawLongProjectOverride,
+      );
+
+      const report = yield* ServerSettingsModule.readServerSettingsFileReport;
+      assert.isTrue(Option.isSome(report));
+      if (Option.isSome(report)) {
+        assert.equal(report.value._tag, "SkippedProviderInstances");
+        if (report.value._tag === "SkippedProviderInstances") {
+          assert.deepEqual(report.value.skippedProviderInstanceIds, [longId, badPrefId, badGenId]);
+        }
+      }
+
+      delete afterSave.providerInstances?.[longId];
+      delete afterSave.providerModelPreferences?.[badPrefId];
+      delete afterSave.textGenerators?.[badGenId];
+      delete afterSave.projectSettingsOverrides?.[projectId]?.providerInstances?.[longId];
+      yield* fs.writeFileString(config.settingsPath, JSON.stringify(afterSave, null, 2));
+
+      yield* service.updateSettings({ defaultAutoPull: false });
+      const afterManualRepair = JSON.parse(
+        yield* fs.readFileString(config.settingsPath),
+      ) as RawSettingsJson;
+      assert.isUndefined(afterManualRepair.providerInstances?.[longId]);
+      assert.isUndefined(afterManualRepair.providerModelPreferences?.[badPrefId]);
+      assert.isUndefined(afterManualRepair.textGenerators?.[badGenId]);
+      assert.isUndefined(
+        afterManualRepair.projectSettingsOverrides?.[projectId]?.providerInstances?.[longId],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerServerSettings(), ManagedPolicy.layerTest()).pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
 );

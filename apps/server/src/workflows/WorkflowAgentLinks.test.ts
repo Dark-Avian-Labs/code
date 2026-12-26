@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId, OrchestratorMcpFailure, TrimmedNonEmptyString } from "@t3tools/contracts";
+import { EnvironmentId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { assert, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -165,15 +166,7 @@ const threadRun = (runId: string, status: string, ordinal = 1) => ({
   completedAt: null,
 });
 const readPage = (overrides: {
-  readonly recentRuns?: ReadonlyArray<
-    ReturnType<typeof threadRun> & {
-      readonly failure?: {
-        readonly class: "usage_limit";
-        readonly message: string;
-        readonly resetAt?: string;
-      };
-    }
-  >;
+  readonly recentRuns?: ReadonlyArray<ReturnType<typeof threadRun>>;
   readonly items?: ReadonlyArray<ReturnType<typeof assistant>>;
   readonly nextPosition?: number | null;
 }) => ({
@@ -414,7 +407,11 @@ it.effect("a turn someone stopped there is stopped, and a refused link fails at 
       ),
       stopped.layer,
     );
-    assert.deepInclude(stopped.calls.at(-1)?.arguments, { threadId: "thread-1", runId: "turn-1" });
+    assert.deepInclude(stopped.calls.at(-1)?.arguments, {
+      threadId: "thread-1",
+      runId: "turn-1",
+      reason: "Its workflow run was cancelled",
+    });
 
     const revoked = peer({
       t3_thread_wait: [
@@ -429,39 +426,25 @@ it.effect("a turn someone stopped there is stopped, and a refused link fails at 
     ).pipe(Effect.flip);
     assert.match(error.reason, /link revoked/);
     assert.equal(revoked.calls.length, 1);
-  }),
-);
+    assert.equal(error.final, true);
 
-it.effect("a turn that failed there says which provider failure ended it", () =>
-  Effect.gen(function* () {
-    const failure = {
-      class: "usage_limit" as const,
-      message: "You have reached your quota for this period.",
-      resetAt: "2026-12-05T00:00:00.000Z",
-    };
-    const limited = peer({
-      t3_thread_wait: [{ ...waited, timedOut: false }],
-      t3_thread_read: [
-        {
-          ...readPage({
-            recentRuns: [{ ...threadRun("turn-1", "failed"), failure }],
-          }),
-        },
-      ],
-    });
-    const result = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
-      ),
-      limited.layer,
+    // A link lost after the turn was seen at work is a new drop; one never reached is not.
+    const down = Array.from(
+      { length: 6 },
+      () => new OrchestratorMcpFailure({ code: "orchestration_error", message: "unreachable" }),
     );
-    assert.deepStrictEqual(result, {
-      ending: "failed",
-      detail:
-        "failed (usage_limit, resets at 2026-12-05T00:00:00.000Z): You have reached your quota for this period.",
-      reply: "",
-      usageLimited: true,
-    });
+    for (const seen of [true, false]) {
+      const dropped = peer({
+        t3_thread_wait: [...(seen ? [{ ...waited, timedOut: true }] : []), ...down],
+      });
+      const lost = yield* Effect.provide(
+        Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+          links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
+        ),
+        dropped.layer,
+      ).pipe(Effect.flip, Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
+      assert.deepStrictEqual([lost.reached === true, lost.final === true], [seen, false]);
+    }
   }),
 );
 

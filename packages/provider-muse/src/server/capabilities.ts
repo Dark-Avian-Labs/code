@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
 
 export function makeMuseEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
@@ -56,7 +56,6 @@ export const MuseProviderCapabilities = {
     emitsToolOutput: true,
     supportsMcpTools: true,
     supportsDynamicToolCallbacks: false,
-    supportsBackgroundWait: true,
   },
   approvals: {
     supportsCommandApproval: true,

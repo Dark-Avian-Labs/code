@@ -44,6 +44,7 @@ describe("reloadOnceForChunkLoadError", () => {
 describe("isChunkLoadError", () => {
   it.each([
     ["Failed to fetch dynamically imported module: t3code://app/assets/a.js", true],
+    ["Unable to preload CSS for /assets/route.css", true],
     ["Cannot read properties of undefined", false],
   ])("%s", (message, expected) => {
     expect(isChunkLoadError(new TypeError(message))).toBe(expected);
@@ -110,7 +111,7 @@ describe("preloadChunk and trackRequiredChunkLoad", () => {
         new TypeError("Failed to fetch dynamically imported module: real.js"),
       );
       expect(reload).toHaveBeenCalledTimes(1);
-      expect(realEvent.defaultPrevented).toBe(false);
+      expect(realEvent.defaultPrevented).toBe(true);
     } finally {
       vi.useRealTimers();
       chunkLoadState.reloadScheduled = false;

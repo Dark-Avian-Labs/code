@@ -23,7 +23,12 @@ type Match = {
 };
 
 function routerAt(matches: Match[]) {
-  const state = { matches };
+  const state = {
+    matches,
+    get location() {
+      return { pathname: this.matches.at(-1)?.pathname ?? "/" };
+    },
+  };
   return {
     router: { state } as unknown as AnyRouter,
     navigate: (next: Match[]) => {
@@ -37,14 +42,8 @@ const CHAT: Match[] = [
   { routeId: "/_chat", pathname: "/" },
 ];
 
-function pressEscape(shiftKey = false): KeyboardEvent {
-  const event = new KeyboardEvent("keydown", {
-    key: "Escape",
-    code: "Escape",
-    shiftKey,
-    cancelable: true,
-    bubbles: true,
-  });
+function pressEscape(): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true });
   window.dispatchEvent(event);
   return event;
 }
@@ -83,32 +82,6 @@ describe("chat route commands", () => {
 
     navigate(CHAT);
     expect(pressEscape().defaultPrevented).toBe(true);
-  });
-
-  it("runs a modified Escape binding and clears selection only on plain Escape", () => {
-    const { router } = routerAt(CHAT);
-    const keybindings = compileResolvedKeybindingsConfig([
-      { key: "shift+escape", command: "chat.newLocal" },
-    ]);
-    const get = appAtomRegistry.get.bind(appAtomRegistry);
-    using _keybindings = vi
-      .spyOn(appAtomRegistry, "get")
-      .mockImplementation(((atom: Parameters<typeof get>[0]) =>
-        atom === primaryServerKeybindingsAtom ? keybindings : get(atom)) as typeof get);
-    using startLocal = vi
-      .spyOn(chatThreadActions, "startNewThreadFromContext")
-      .mockResolvedValue(true);
-    using stack = new DisposableStack();
-    stack.defer(installChatRouteCommands(router));
-    stack.defer(() => useThreadSelectionStore.getState().clearSelection());
-    selectThread("env:thread-1");
-
-    expect(pressEscape(true).defaultPrevented).toBe(true);
-    expect(startLocal).toHaveBeenCalledOnce();
-    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(1);
-
-    expect(pressEscape().defaultPrevented).toBe(true);
-    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
   });
 
   it("leaves browser shortcuts to the app unless the focused right panel shows a browser", () => {

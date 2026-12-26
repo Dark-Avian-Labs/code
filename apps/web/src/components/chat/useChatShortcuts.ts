@@ -1,4 +1,4 @@
-import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/contracts";
+import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { normalizeThreadSearchQuery } from "@t3tools/shared/String";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
@@ -24,7 +24,6 @@ import { setThreadFindSelection } from "./threadFindStore";
 import { isInsideComposerFloatingLayer } from "./composerEventScope";
 import {
   ESCAPE_LAYER_SELECTOR,
-  shouldTypeFromComposerHint,
   shouldTypeToFocusComposer,
   threadFindTakesEscape,
   TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR,
@@ -57,6 +56,7 @@ const SIDE_CHAT_OWN_COMMANDS: ReadonlySet<KeybindingCommand> = new Set([
 ]);
 // The narrow right panel renders as a sheet-popup, so it must not block closing itself.
 const OPEN_LAYER = `:is(${TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR}):not([data-slot="sheet-popup"])`;
+const OPEN_LAYER_EXCEPT_THREAD_DETAILS = `${OPEN_LAYER}:not([data-slot="popover-popup"][data-workspace-area="details"])`;
 
 // The mobile sidebar is a layer of the app, not a popup a chat opened.
 const PORTALLED_POPUP = `${OPEN_LAYER}:not([data-slot="sidebar"])`;
@@ -198,6 +198,14 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
       findStepRef.current?.(step);
     } else {
       if (!input.threadFindKey) return false;
+      // Unfiltered, so commands handled by other listeners also keep the key.
+      const boundCommand = resolveChatShortcutCommand(
+        event,
+        input.keybindings,
+        input.scriptKeybindings,
+        { context },
+      );
+      if (boundCommand !== null) return false;
       const query = selectedThreadFindQuery(doc, input.threadFindKey);
       if (!query) return false;
       setThreadFindSelection(input.threadFindKey, query);
@@ -270,8 +278,14 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
       command === "rightPanel.close" ||
       command === "rightPanel.toggle" ||
       command === "rightPanel.toggleMaximized" ||
-      command === "terminal.toggle";
-    if (isBlockedByOpenLayer && doc.querySelector(OPEN_LAYER) !== null) return;
+      command === "terminal.toggle" ||
+      command === "diff.toggle" ||
+      command === "threadPanel.toggle";
+    if (isBlockedByOpenLayer) {
+      const selector =
+        command === "threadPanel.toggle" ? OPEN_LAYER_EXCEPT_THREAD_DETAILS : OPEN_LAYER;
+      if (doc.querySelector(selector)) return;
+    }
     if (command === "thread.stop" && deferEscapeStop(event, doc)) return;
     const run =
       input.commands[command] ??
@@ -335,23 +349,9 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
     ) {
       run = composerShortcutCommands(input.composerRef, input.branchToolbarRef)[command];
     }
-    if (run && run({ event, terminalFocusOwner: null }) !== false) {
-      event.preventDefault();
-      event.stopPropagation();
-      return;
-    }
-    if (
-      isElementOfAnyWindow(event.target) &&
-      event.target.closest("[data-type-to-composer]") !== null &&
-      (embedded
-        ? composerElement?.contains(event.target) === true
-        : event.target.closest("[data-side-chat-pane]") === null) &&
-      shouldTypeFromComposerHint(event) &&
-      input.composerRef.current?.insertTextAtEnd(event.key) === true
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
-    }
+    if (!run || run({ event, terminalFocusOwner: null }) === false) return;
+    event.preventDefault();
+    event.stopPropagation();
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches window capture shortcut/popup-owner listeners and pane/window bubble find-dismissal listeners
   useEffect(() => {

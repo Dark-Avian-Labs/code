@@ -1,5 +1,4 @@
 import {
-  approvalDetail,
   FULL_ACCESS_OVERRIDE_QUESTION,
   fullAccessOverrideExplanation,
   PUSH_HOOKS_APPROVAL_LABEL,
@@ -16,7 +15,7 @@ import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 import { TimelineRowCtx } from "./timelineRowContext";
 
-export const APPROVAL_PRESENTATION = {
+const APPROVAL_PRESENTATION = {
   command: {
     label: msg("Command approval"),
     detailLabel: msg({ context: "noun, shell command awaiting approval" })`Command`,
@@ -88,7 +87,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           </>
         ) : (
           <ApprovalText
-            text={approvalDetail(approval, m) || m(presentation.label)}
+            text={approval.detail || m(presentation.label)}
             label={m(presentation.detailLabel)}
             {...(approval.requestKind === "command"
               ? {}

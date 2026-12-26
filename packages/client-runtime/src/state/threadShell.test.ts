@@ -4,13 +4,17 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2ThreadFamily,
-  type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadFamily,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vite-plus/test";
 
 import { PrimaryConnectionTarget } from "../connection/model.ts";
@@ -20,7 +24,6 @@ import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixt
 import { presentThreadShell } from "./models.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
 import { canSnooze, effectiveSnoozed } from "./threadSettled.ts";
-import { projectKey } from "./entities.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import { filterVisibleThreadListThreads } from "./threadList.ts";
 import { resolveThreadListStatus } from "./threadStatus.ts";
@@ -716,6 +719,24 @@ describe("v2 thread shell lists", () => {
     expect(asking.map((thread) => thread.id)).toEqual([grandchild.id]);
     expect(childThreadInputsTitle(asking)).toBe("Subagent needs approval");
 
+    // Its own background agent can ask after the helper's run ended.
+    const ended = {
+      ...grandchild,
+      status: "completed" as const,
+      activityRunStatus: null,
+      pendingRuntimeRequest: approval,
+    };
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [root, child, { ...ended, runningSubagentCount: 1 }],
+    });
+    expect(registry.get(inputs).map((thread) => thread.id)).toEqual([grandchild.id]);
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [root, child, ended],
+    });
+    expect(registry.get(inputs)).toEqual([]);
+
     // A question stops at the running reviewer and reaches the root once the reviewer stops.
     const question = {
       ...grandchild,
@@ -788,10 +809,6 @@ describe("v2 thread shell lists", () => {
         .get(threads.navigationThreadShellsAtom)
         .map((thread) => `${thread.environmentId}/${thread.id}`);
     expect(listed()).toEqual([`${environmentId}/${parent.id}`]);
-    // Its project there, though empty in the list, holds threads.
-    expect(registry.get(threads.delegatedUnderParentProjectKeysAtom)).toEqual(
-      new Set([projectKey({ environmentId: remoteEnvironmentId, projectId: task.projectId })]),
-    );
 
     // The helper the task started there asks for approval: the parent here hears of it.
     registry.set(snapshotAtom(remoteEnvironmentId), {
@@ -853,45 +870,16 @@ describe("v2 thread shell lists", () => {
       "user_input",
     );
 
-    registry.set(snapshotAtom(remoteEnvironmentId), {
-      ...v2ShellSnapshot,
-      threads: [task, helper],
-    });
-    // A live task whose parent is gone there is listed on its own, as is one whose
+    // A task whose parent is gone there is listed on its own, as is one whose
     // parent's environment is switched off.
     registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [] });
     expect(listed()).toEqual([`${remoteEnvironmentId}/${task.id}`]);
-    expect(registry.get(threads.delegatedUnderParentProjectKeysAtom)).toEqual(new Set());
-    // An archived delegated task stays out of the empty-project notice set.
-    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [parent] });
-    registry.set(snapshotAtom(remoteEnvironmentId), {
-      ...v2ShellSnapshot,
-      threads: [{ ...task, archivedAt: v2Now }, helper],
-    });
-    expect(registry.get(threads.delegatedUnderParentProjectKeysAtom)).toEqual(new Set());
-    registry.set(snapshotAtom(remoteEnvironmentId), {
-      ...v2ShellSnapshot,
-      threads: [task, helper],
-    });
-    // Archiving the parent here leaves the live task there unarchived, so it is listed on its own.
+    // Archiving the parent here leaves the task there unarchived, so it is listed on its own.
     registry.set(snapshotAtom(environmentId), {
       ...v2ShellSnapshot,
       threads: [{ ...parent, archivedAt: v2Now }],
     });
     expect(listed()).toEqual([`${remoteEnvironmentId}/${task.id}`]);
-    // Once settled, the task stays under its archived parent instead of flooding the list.
-    const settled = { ...task, status: "idle" as const, activityRunStatus: null };
-    registry.set(snapshotAtom(remoteEnvironmentId), {
-      ...v2ShellSnapshot,
-      threads: [settled, helper],
-    });
-    expect(listed()).toEqual([]);
-    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [] });
-    expect(listed()).toEqual([]);
-    registry.set(snapshotAtom(remoteEnvironmentId), {
-      ...v2ShellSnapshot,
-      threads: [task, helper],
-    });
     registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [parent] });
     expect(listed()).toEqual([`${environmentId}/${parent.id}`]);
     const catalog = registry.get(catalogValueAtom);
@@ -1319,21 +1307,8 @@ describe("filterVisibleThreadListThreads", () => {
         },
       },
       thread(there, "thread-continues"),
-      thread(here, "thread-stale-source"),
-      {
-        ...thread(there, "thread-continued"),
-        movedFrom: { environmentId: here, threadId: ThreadId.make("thread-stale-source") },
-      },
-      {
-        ...thread(there, "thread-self"),
-        movedFrom: { environmentId: there, threadId: ThreadId.make("thread-self") },
-      },
     ]);
-    expect(visible.map((entry) => entry.id)).toEqual([
-      "thread-continues",
-      "thread-continued",
-      "thread-self",
-    ]);
+    expect(visible.map((entry) => entry.id)).toEqual(["thread-continues"]);
 
     // Without the destination's live list, an archived continuation is indistinguishable from an
     // offline one, so the copy left behind stays; display shell lists drop it when the destination
@@ -1348,11 +1323,7 @@ describe("filterVisibleThreadListThreads", () => {
         threadId: ThreadId.make("thread-archived-there"),
       },
     };
-    const archived = {
-      ...thread(there, "thread-archived-there"),
-      archivedAt: "2026-01-01",
-      movedFrom: { environmentId: here, threadId: ThreadId.make("thread-left") },
-    };
+    const archived = { ...thread(there, "thread-archived-there"), archivedAt: "2026-01-01" };
     expect(filterVisibleThreadListThreads([left, archived]).map((entry) => entry.id)).toEqual([
       "thread-left",
     ]);

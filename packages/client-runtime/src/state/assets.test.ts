@@ -3,10 +3,9 @@ import {
   type AssetCreateUrlResult,
   type AssetResource,
   AssetWorkspaceAssetNotFoundError,
-  EnvironmentId,
-  ThreadId,
-  WS_METHODS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/assets";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,7 +13,9 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -283,9 +284,7 @@ describe("desktop-local media fallback", () => {
   const threadId = ThreadId.make("remote-thread");
 
   // The remote is missing every file; the desktop has one at every absolute path.
-  const makeFallback = Effect.fn("TestAssetUrl.makeFallback")(function* (
-    workspacePages: ReadonlyArray<string> = [],
-  ) {
+  const makeFallback = Effect.fn("TestAssetUrl.makeFallback")(function* () {
     const calls: Array<EnvironmentId> = [];
     const supervisor = (environmentId: EnvironmentId) =>
       Effect.gen(function* () {
@@ -293,11 +292,6 @@ describe("desktop-local media fallback", () => {
           client: {
             [WS_METHODS.assetsCreateUrl]: ({ resource }: { resource: AssetResource }) =>
               Effect.suspend(() => {
-                if (resource._tag === "workspace-file") {
-                  return workspacePages.includes(resource.path)
-                    ? Effect.succeed({ relativeUrl: "/api/assets/w/index.html", expiresAt: 4e12 })
-                    : Effect.fail(new AssetWorkspaceAssetNotFoundError({ resource }));
-                }
                 calls.push(environmentId);
                 return environmentId === remote
                   ? Effect.fail(new AssetWorkspaceAssetNotFoundError({ resource }))
@@ -372,36 +366,8 @@ describe("desktop-local media fallback", () => {
         Effect.map((result) => ({ loaded: result._tag === "Success", calls: [...calls] })),
       );
     };
-    const openPage = (path: string) => {
-      calls.length = 0;
-      return AtomRegistry.getResult(
-        registry,
-        atoms.createUrl({
-          environmentId: remote,
-          input: { resource: { _tag: "media-file", threadId, path } },
-        }),
-      ).pipe(
-        Effect.result,
-        Effect.map((result) => ({
-          url: result._tag === "Success" ? result.success.relativeUrl : null,
-          hostFileCalls: [...calls],
-        })),
-      );
-    };
-    return { load, openPage };
+    return { load };
   });
-
-  // The client cannot tell that a real path is inside a project registered through a symlink.
-  it.effect("opens a page through the thread's workspace before treating it as a host file", () =>
-    Effect.gen(function* () {
-      const { openPage } = yield* makeFallback(["/real/repo/site/index.html"]);
-      expect(yield* openPage("/real/repo/site/index.html")).toEqual({
-        url: "/api/assets/w/index.html",
-        hostFileCalls: [],
-      });
-      expect(yield* openPage("/tmp/report.html")).toEqual({ url: null, hostFileCalls: [remote] });
-    }),
-  );
 
   it.effect("keeps a relative Markdown image on the thread's environment", () =>
     Effect.gen(function* () {
@@ -500,41 +466,26 @@ describe("makeRevisionedAssetUrlFamily", () => {
   it("keeps the URL while the file is unchanged and swaps it once the file changes", () => {
     const { mount, settle, url } = setup(minted(0, "file-a"));
 
-    // An open viewer switches revision by reading the new node before it lets go of the old one.
     const first = mount("mutation-1");
     settle("file-a");
+    first();
 
     const unchanged = mount("mutation-2");
-    first();
     settle("file-a");
     expect(url("mutation-2")).toBe("/a/0");
+    unchanged();
 
     // The query now holds /a/3; a later revision must still keep the URL on screen.
     const stillUnchanged = mount("mutation-3");
-    unchanged();
     expect(url("mutation-3")).toBe("/a/0");
     settle("file-a");
     expect(url("mutation-3")).toBe("/a/0");
+    stillUnchanged();
 
     const edited = mount("mutation-4");
-    stillUnchanged();
     settle("file-b");
     expect(url("mutation-4")).toBe("/a/5");
     edited();
-  });
-
-  it("releases the shown URL once the last reader closes", () => {
-    const { mount, settle, url } = setup(minted(0, "file-a"));
-
-    const viewer = mount("mutation-1");
-    settle("file-a");
-    expect(url("mutation-1")).toBe("/a/0");
-    viewer();
-
-    // The query now holds /a/2. With every reader gone, nothing may still pin /a/0.
-    const reopened = mount("mutation-1");
-    expect(url("mutation-1")).toBe("/a/2");
-    reopened();
   });
 
   it("hands a path the contract would reject to the server instead of throwing", () => {

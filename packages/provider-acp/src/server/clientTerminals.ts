@@ -120,8 +120,6 @@ export interface AcpClientTerminals {
   readonly kill: (
     request: EffectAcpSchema.KillTerminalRequest,
   ) => Effect.Effect<EffectAcpSchema.KillTerminalResponse, EffectAcpErrors.AcpRequestError>;
-  /** Stop ends the stopped turn's commands; agents may answer session/cancel without killing them. */
-  readonly killAndAwait: (terminalIds: Iterable<string>) => Effect.Effect<void>;
   readonly release: (
     request: EffectAcpSchema.ReleaseTerminalRequest,
   ) => Effect.Effect<EffectAcpSchema.ReleaseTerminalResponse, EffectAcpErrors.AcpRequestError>;
@@ -148,9 +146,8 @@ export interface AcpClientTerminalsOptions {
 function acpTerminalCommand(input: {
   readonly request: EffectAcpSchema.CreateTerminalRequest;
   readonly shellCommands?: boolean | undefined;
-  /** Bash for shell source, instead of Node's cmd.exe or /bin/sh. */
+  /** Windows only: the shell source runs here instead of Node's cmd.exe. */
   readonly posixShell: string | undefined;
-  readonly isWindows: boolean;
   readonly defaultCwd: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly forceKillAfter: Duration.Input;
@@ -164,9 +161,7 @@ function acpTerminalCommand(input: {
   if (isShellSource && input.posixShell !== undefined) {
     // Native tools write in the console code page and output is decoded as UTF-8. The spawner
     // hides the window, so each terminal has its own console and the change stays inside it.
-    const source = input.isWindows
-      ? `chcp.com 65001 >/dev/null 2>&1\n${input.request.command}`
-      : input.request.command;
+    const source = `chcp.com 65001 >/dev/null 2>&1\n${input.request.command}`;
     return ChildProcess.make(input.posixShell, ["-c", source], options);
   }
   return ChildProcess.make(input.request.command, input.request.args ?? [], {
@@ -195,8 +190,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
 ): Effect.fn.Return<AcpClientTerminals, never, ChildProcessSpawner.ChildProcessSpawner> {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const forceKillAfter = options.forceKillAfter ?? "5 seconds";
-  const platform = yield* HostProcess.Platform;
-  const isWindows = platform === "win32";
+  const isWindows = yield* HostProcess.isWindows;
   const resolveExecutable = yield* SpawnExecutableResolution;
   const creationPermit = yield* Semaphore.make(1);
   const terminals = new Map<string, ManagedAcpTerminal>();
@@ -274,15 +268,13 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             Object.entries(sessionEnvironment ?? {}),
             (request.env ?? []).map((variable) => [variable.name, variable.value] as const),
           ]);
-          // Agents that send shell source write bash; Node's shell is cmd.exe or /bin/sh.
-          const posixShell =
-            options.shellCommands === true
-              ? yield* Effect.promise(async () => {
-                  if (!isWindows) return resolveExecutable("bash", platform, environment);
-                  const git = await resolveExecutable("git", "win32", environment);
-                  return git === undefined ? undefined : gitForWindowsBash(git);
-                })
+          // Agents that send shell source write bash; Node's shell on Windows is cmd.exe.
+          const gitExecutable =
+            isWindows && options.shellCommands === true
+              ? yield* Effect.promise(async () => resolveExecutable("git", "win32", environment))
               : undefined;
+          const posixShell =
+            gitExecutable === undefined ? undefined : gitForWindowsBash(gitExecutable);
           const terminalScope = yield* Scope.make();
           const child = yield* restore(
             spawner
@@ -291,7 +283,6 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
                   request,
                   shellCommands: options.shellCommands,
                   posixShell,
-                  isWindows,
                   defaultCwd: options.defaultCwd,
                   environment,
                   forceKillAfter,
@@ -396,17 +387,6 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
       Effect.as({}),
     );
 
-  const killAndAwait: AcpClientTerminals["killAndAwait"] = (terminalIds) =>
-    Effect.forEach(
-      Array.from(terminalIds),
-      (terminalId) => {
-        const terminal = terminals.get(terminalId);
-        if (terminal === undefined || terminal.released) return Effect.void;
-        return terminal.kill.pipe(Effect.andThen(Deferred.await(terminal.exit)));
-      },
-      { concurrency: "unbounded", discard: true },
-    );
-
   const release: AcpClientTerminals["release"] = (request) =>
     Effect.uninterruptible(
       requireTerminal(request.sessionId, request.terminalId, "terminal/release").pipe(
@@ -469,7 +449,6 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
     output: logged("terminal/output", output),
     waitForExit: logged("terminal/wait_for_exit", waitForExit),
     kill: logged("terminal/kill", kill),
-    killAndAwait,
     release: logged("terminal/release", release),
     readOutputSnapshot,
     readCommandLine,

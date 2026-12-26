@@ -1,5 +1,6 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { AssistantCitation, ScopedThreadRef } from "@t3tools/contracts";
+import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { create } from "zustand";
 
@@ -142,7 +143,7 @@ function windowControlsOverlayOf(view: Window | null): WindowControlsOverlay | u
  * Copies this page's styles and root attributes into `child`, and keeps them current. The `wco`
  * class is the child's own: each window reports whether its native buttons cover its page.
  */
-export function mirrorDocumentStyles(child: Document): () => void {
+function mirrorDocumentStyles(child: Document): () => void {
   const copies = new Map<Node, Node>();
   const overlay = windowControlsOverlayOf(child.defaultView);
   const syncHead = () => {
@@ -217,7 +218,7 @@ function trackWindowButtons(child: Document, name: string): () => void {
  * into a node of their own, make nodes with the document they draw in. The pop-out's document
  * makes them with this page's document instead, and adopts them when they are inserted.
  */
-export function makeNodesWithThisDocument(child: Document): void {
+function makeNodesWithThisDocument(child: Document): void {
   Object.defineProperties(child, {
     createElement: { value: document.createElement.bind(document) },
     createElementNS: { value: document.createElementNS.bind(document) },

@@ -3,16 +3,15 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { SourceControlProviderKind, type GitCommandError } from "@t3tools/contracts";
+import type { GitCommandError } from "@t3tools/contracts/git";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
-import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 import * as GitLabCli from "./GitLabCli.ts";
@@ -48,29 +47,24 @@ it.effect("names a fork merge request's source project from real glab list outpu
     const apiCalls: ReadonlyArray<string>[] = [];
     const provider = yield* GitLabSourceControlProvider.make.pipe(
       Effect.provide(
-        Layer.mergeAll(
-          GitLabCli.layer.pipe(
-            Layer.provideMerge(
-              TestSourceControlHost.layer({
-                process: {
-                  run: (input) =>
-                    Effect.sync(() => {
-                      if (input.args[0] !== "api")
-                        return TestSourceControlHost.processOutput(output);
-                      apiCalls.push(input.args);
-                      return TestSourceControlHost.processOutput(
-                        input.args[1] === "projects/101"
-                          ? JSON.stringify({ id: 101, path_with_namespace: "alice/upstream" })
-                          : "not json",
-                      );
-                    }),
-                },
-              }),
-            ),
-            Layer.provide(FileSystem.layerNoop({})),
+        GitLabCli.layer.pipe(
+          Layer.provideMerge(
+            TestSourceControlHost.layer({
+              process: {
+                run: (input) =>
+                  Effect.sync(() => {
+                    if (input.args[0] !== "api") return TestSourceControlHost.processOutput(output);
+                    apiCalls.push(input.args);
+                    return TestSourceControlHost.processOutput(
+                      input.args[1] === "projects/101"
+                        ? JSON.stringify({ id: 101, path_with_namespace: "alice/upstream" })
+                        : "not json",
+                    );
+                  }),
+              },
+            }),
           ),
-          SourceControlRateLimit.layer,
-          NodeServices.layer,
+          Layer.provide(FileSystem.layerNoop({})),
         ),
       ),
     );
@@ -120,31 +114,27 @@ it.effect("reports that a fork as origin does not receive the merge requests gla
   Effect.gen(function* () {
     const provider = yield* GitLabSourceControlProvider.make.pipe(
       Effect.provide(
-        Layer.mergeAll(
-          GitLabCli.layer.pipe(
-            Layer.provideMerge(
-              TestSourceControlHost.layer({
-                process: {
-                  run: (input) =>
-                    Effect.sync(() =>
-                      TestSourceControlHost.processOutput(
-                        input.args[0] === "api" && input.args[1] === "projects/:fullpath"
-                          ? JSON.stringify({
-                              id: 100,
-                              path: "repo",
-                              path_with_namespace: "group/repo",
-                              default_branch: "master",
-                            })
-                          : "",
-                      ),
+        GitLabCli.layer.pipe(
+          Layer.provideMerge(
+            TestSourceControlHost.layer({
+              process: {
+                run: (input) =>
+                  Effect.sync(() =>
+                    TestSourceControlHost.processOutput(
+                      input.args[0] === "api" && input.args[1] === "projects/:fullpath"
+                        ? JSON.stringify({
+                            id: 100,
+                            path: "repo",
+                            path_with_namespace: "group/repo",
+                            default_branch: "master",
+                          })
+                        : "",
                     ),
-                },
-              }),
-            ),
-            Layer.provide(FileSystem.layerNoop({})),
+                  ),
+              },
+            }),
           ),
-          SourceControlRateLimit.layer,
-          NodeServices.layer,
+          Layer.provide(FileSystem.layerNoop({})),
         ),
       ),
     );
@@ -199,13 +189,7 @@ const withRepository = <A, E>(
     yield* git("add", "README.md");
     yield* git("commit", "-m", "Initial commit");
     const provider = yield* GitLabSourceControlProvider.make.pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.mock(GitLabCli.GitLabCli)({}),
-          SourceControlRateLimit.layer,
-          NodeServices.layer,
-        ),
-      ),
+      Effect.provide(Layer.mock(GitLabCli.GitLabCli)({})),
     );
     return yield* test({
       git,

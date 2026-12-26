@@ -9,6 +9,7 @@
 #import "ENRMFeatureFlags.h"
 #import "ENRMImageAttachment.h"
 #import "ENRMLinkContextMenus.h"
+#import "ENRMLinkPillText.h"
 #import "ENRMLinkRegexConfig.h"
 #import "ENRMMarkdownParser.h"
 #import "ENRMMarkdownTextView.h"
@@ -591,31 +592,6 @@ static void T3BindTextTapRecognizer(EnrichedMarkdownInternalText *view, id targe
   }
 }
 
-// TextKit 1 can keep a narrow width's usedRect height after a text with inline attachments widens,
-// even though every line fragment is laid out again at the new width. Drop that stale excess.
-static CGFloat T3MeasureTextSegmentHeight(EnrichedMarkdownInternalText *text, CGFloat width)
-{
-  CGFloat height = [text measureSize:width].height;
-  NSLayoutManager *layoutManager = text.textView.layoutManager;
-  NSTextContainer *container = text.textView.textContainer;
-  NSRange glyphs = [layoutManager glyphRangeForTextContainer:container];
-  if (glyphs.length == 0) {
-    return height;
-  }
-  CGFloat laidBottom =
-      CGRectGetMaxY([layoutManager lineFragmentRectForGlyphAtIndex:NSMaxRange(glyphs) - 1 effectiveRange:NULL]);
-  CGRect extraLine = layoutManager.extraLineFragmentRect;
-  if (!CGRectIsEmpty(extraLine)) {
-    laidBottom = MAX(laidBottom, CGRectGetMaxY(extraLine));
-  }
-  CGFloat stale = CGRectGetMaxY([layoutManager usedRectForTextContainer:container]) - laidBottom;
-  if (stale <= 0) {
-    return height;
-  }
-  CGFloat scale = UIScreen.mainScreen.scale;
-  return ceil((height - stale) * scale) / scale;
-}
-
 static void T3SyncTextSegmentViewport(EnrichedMarkdownInternalText *text, ENRMVisibleArea *area, BOOL forceLayout,
                                       BOOL refresh)
 {
@@ -818,6 +794,17 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
   }
 }
 
+static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> delegate)
+{
+  for (UIView *view in views) {
+    if ([view isKindOfClass:[EnrichedMarkdownInternalText class]]) {
+      ((EnrichedMarkdownInternalText *)view).textView.delegate = delegate;
+    } else if ([view isKindOfClass:[ENRMBlockquoteContainerView class]]) {
+      T3VisitQuoteText(((ENRMBlockquoteContainerView *)view).segmentViews, delegate);
+    }
+  }
+}
+
 - (void)attachSegmentView:(UIView *)view
 {
   __weak T3NitroMarkdownView *weakSelf = self;
@@ -855,6 +842,7 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
       quote.config = _config;
     }
     quote.accessibilityLabels = T3MarkdownAccessibilityLabels();
+    T3VisitQuoteText(quote.segmentViews, self);
     quote.dynamicProps = _dynamicBlockProps;
     quote.onLinkPress = ^(NSString *url) { [weakSelf emitLinkPress:url]; };
     quote.onImagePress = ^(NSString *url, NSString *altText) { [weakSelf emitImagePress:url]; };
@@ -902,6 +890,7 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
     codeBlock.onCopyPress = nil;
   } else if ([view isKindOfClass:[ENRMBlockquoteContainerView class]]) {
     ENRMBlockquoteContainerView *quote = (ENRMBlockquoteContainerView *)view;
+    T3VisitQuoteText(quote.segmentViews, nil);
     quote.onLinkPress = nil;
     quote.onImagePress = nil;
     quote.onCopyPress = nil;
@@ -1112,6 +1101,7 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
                             }
                             [view applyBlockquoteNode:segment.blockquoteSegment.blockquoteNode
                                       taskIndexOffset:segment.blockquoteSegment.taskIndexOffset];
+                            T3VisitQuoteText(view.segmentViews, strongSelf);
                             [strongSelf animateBlockViewIfNeeded:view];
                             return view;
                           }
@@ -1123,6 +1113,7 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
                             }
                             [quote applyBlockquoteNode:segment.blockquoteSegment.blockquoteNode
                                        taskIndexOffset:segment.blockquoteSegment.taskIndexOffset];
+                            T3VisitQuoteText(quote.segmentViews, strongSelf);
                           }]];
 
   [handlers addObject:[ENRMSegmentViewHandler handlerWithKind:ENRMSegmentKindBlockSlot
@@ -1387,6 +1378,36 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
   return _linkMenus;
 }
 
+static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text, UITextView *selected, NSRange *selection)
+{
+  for (UIView *view in views) {
+    if ([view isKindOfClass:[ENRMBlockquoteContainerView class]]) {
+      T3AppendCitationText(((ENRMBlockquoteContainerView *)view).segmentViews, text, selected, selection);
+      continue;
+    }
+    UITextView *leaf = [view isKindOfClass:[EnrichedMarkdownInternalText class]]
+                           ? ((EnrichedMarkdownInternalText *)view).textView : nil;
+    NSString *part = nil;
+    if (leaf) {
+      if (leaf == selected) *selection = leaf.selectedRange;
+      part = ENRMAttributedStringByExpandingLinkPills(leaf.attributedText, leaf == selected ? selection : NULL).string;
+    } else if ([view conformsToProtocol:@protocol(ENRMRenderedTextProviding)]) {
+      part = ((id<ENRMRenderedTextProviding>)view).renderedText;
+    }
+    if (!part.length) continue;
+    if (text.length) [text appendString:@"\n"];
+    if (selected && leaf == selected) selection->location += text.length;
+    [text appendString:part];
+  }
+}
+
+- (NSString *)citationText
+{
+  NSMutableString *text = [NSMutableString string];
+  T3AppendCitationText(_segmentViews, text, nil, NULL);
+  return text;
+}
+
 - (UIMenu *)textView:(UITextView *)textView
     editMenuForTextInRange:(NSRange)range
           suggestedActions:(NSArray<UIMenuElement *> *)suggestedActions API_AVAILABLE(ios(16.0))
@@ -1408,8 +1429,40 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
       .copyImageUrlPluralTemplates = nil,
   };
   NSString *markdown = extractMarkdownFromAttributedString(textView.attributedText, range);
-  return buildEditMenuForSelection(textView.attributedText, range, markdown, _config, suggestedActions, nil,
-                                   menuConfig, nil);
+  UIMenu *menu = buildEditMenuForSelection(textView.attributedText, range, markdown, _config, suggestedActions, nil,
+                                            menuConfig, nil);
+  if (_onCite && range.length > 0) {
+    __weak UITextView *selected = textView;
+    __weak T3NitroMarkdownView *weakSelf = self;
+    UIAction *cite = [UIAction actionWithTitle:_citeLabel image:[UIImage systemImageNamed:@"quote.bubble"]
+                                    identifier:nil handler:^(__unused UIAction *action) {
+      T3NitroMarkdownView *owner = weakSelf;
+      UITextView *leaf = selected;
+      if (!owner.onCite || !leaf || !NSEqualRanges(leaf.selectedRange, range)) return;
+      NSMutableString *text = [NSMutableString string];
+      NSRange selection = NSMakeRange(NSNotFound, 0);
+      T3AppendCitationText(owner->_segmentViews, text, leaf, &selection);
+      if (selection.length > 0) owner.onCite(text, selection.location, NSMaxRange(selection));
+    }];
+    // Enriched Markdown puts Copy in the standard edit group, or first at the root without that group.
+    NSMutableArray<UIMenuElement *> *items = [menu.children mutableCopy];
+    for (NSUInteger i = 0; i < items.count; i++) {
+      if (![items[i] isKindOfClass:UIMenu.class]) continue;
+      UIMenu *group = (UIMenu *)items[i];
+      if (![group.identifier isEqualToString:UIMenuStandardEdit]) continue;
+      NSMutableArray<UIMenuElement *> *children = [group.children mutableCopy];
+      NSUInteger copyIndex = [children indexOfObjectPassingTest:
+          ^BOOL(UIMenuElement *item, __unused NSUInteger idx, __unused BOOL *stop) {
+            return [item isKindOfClass:UIAction.class] && [item.title isEqualToString:copyLabel];
+          }];
+      [children insertObject:cite atIndex:copyIndex == NSNotFound ? children.count : copyIndex + 1];
+      items[i] = [group menuByReplacingChildren:children];
+      return [menu menuByReplacingChildren:items];
+    }
+    [items insertObject:cite atIndex:1];
+    return [menu menuByReplacingChildren:items];
+  }
+  return menu;
 }
 
 #pragma mark - Props
@@ -1822,7 +1875,8 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
     if ([segment isKindOfClass:[EnrichedMarkdownInternalText class]]) {
       EnrichedMarkdownInternalText *text = (EnrichedMarkdownInternalText *)segment;
       text.allowTrailingMargin = addBottomMargin;
-      height = T3MeasureTextSegmentHeight(text, width);
+      CGSize size = [text measureSize:width];
+      height = size.height;
     } else if ([segment isKindOfClass:[TableContainerView class]]) {
       y += _config.tableMarginTop;
       height = [(TableContainerView *)segment measureHeight:width];

@@ -1,17 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  allowsPreviewTunnel,
-  type EnvironmentId,
-  type PreviewRuntime,
-  type PreviewSessionSnapshot,
-} from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { allowsPreviewTunnel } from "@t3tools/contracts/managedPolicy";
+import type { PreviewRuntime, PreviewSessionSnapshot } from "@t3tools/contracts/preview";
+import * as Atom from "effect/reactivity/Atom";
 
 import { environmentCatalog } from "~/connection/catalog";
 import { isElectron } from "~/env";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import { localEnvironmentIdAtom, primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
+import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import {
   readEnvironmentSupportsServerBrowser,
   useEnvironmentSupportsServerBrowser,
@@ -35,7 +32,7 @@ export function previewRuntimeFor(environmentId: EnvironmentId): PreviewRuntime 
   // Without its tunnel, another environment's tabs stream from it, as on the web.
   if (
     isPreviewSupportedInRuntime() &&
-    environmentId !== appAtomRegistry.get(localEnvironmentIdAtom) &&
+    environmentId !== appAtomRegistry.get(primaryEnvironmentIdAtom) &&
     appAtomRegistry.get(desktopLoadsLoopbackAtom(environmentId))
   ) {
     return undefined;

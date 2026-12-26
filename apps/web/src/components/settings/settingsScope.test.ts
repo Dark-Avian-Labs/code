@@ -1,13 +1,11 @@
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  buildSidebarProjectSnapshots,
-  getSidebarProjectSettingsKey,
-  type SidebarProjectGroupMember,
-  type SidebarProjectSnapshot,
+import type {
+  SidebarProjectGroupMember,
+  SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
-import { resolveSettingsProjectSearch, resolveSettingsScope } from "./settingsScope";
+import { resolveSettingsScope } from "./settingsScope";
 
 const laptopId = EnvironmentId.make("laptop");
 const serverId = EnvironmentId.make("server");
@@ -88,48 +86,6 @@ describe("settings scope resolution", () => {
       members: [second],
       environmentIds: [laptopId],
     });
-  });
-
-  it("opens the shared No project from either machine's link and keeps that machine", () => {
-    const settings = {
-      sidebarProjectGroupingMode: "repository",
-      sidebarProjectGroupingOverrides: {},
-    } as const;
-    const scratch = [member("scratch", laptopId), member("scratch", serverId)].map((project) => ({
-      ...project,
-      title: "No project",
-      isScratch: true as const,
-    }));
-    const scratchGroups = buildSidebarProjectSnapshots({
-      projects: scratch,
-      groupScratchProjects: true,
-      settings,
-      primaryEnvironmentId: laptopId,
-      resolveEnvironmentLabel: () => null,
-    });
-    for (const project of scratch) {
-      const link = {
-        project: getSidebarProjectSettingsKey(scratchGroups[0]!, settings, scratch, {
-          environmentId: project.environmentId,
-          projectId: project.id,
-        }),
-      };
-      const resolve = (keepLinkedMachine: boolean) =>
-        resolveSettingsScope(
-          resolveSettingsProjectSearch(link, scratchGroups, settings, keepLinkedMachine),
-          scratchGroups,
-          environments,
-        );
-
-      expect(resolve(false)).toMatchObject({
-        kind: "project",
-        environmentIds: [laptopId, serverId],
-      });
-      expect(resolve(true)).toMatchObject({
-        environmentId: project.environmentId,
-        environmentIds: [project.environmentId],
-      });
-    }
   });
 
   it.each([

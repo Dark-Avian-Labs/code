@@ -3,25 +3,52 @@
  * server T3 is signed in to is asked for the icon it advertises (`serverInfo.icons`, over
  * `effect/ai`'s McpClient); otherwise, or failing that, the configured address's favicon.
  */
+import { readImageDimensions } from "@t3tools/shared/imageDimensions";
+import { extractPng } from "@t3tools/shared/png";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import { McpClient, McpProtocol } from "effect/ai";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import * as McpClient from "effect/ai/McpClient";
+import * as McpProtocol from "effect/ai/McpProtocol";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { parse } from "tldts";
 
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
 
 /** Kept small: every icon travels with each listing. */
 const MAX_ICON_BYTES = 24 * 1024;
+const MAX_ICO_DOWNLOAD_BYTES = 1024 * 1024;
 const MAX_REDIRECTS = 2;
 const LOOKUP_TIMEOUT = "4 seconds";
-const ORIGIN_BUDGET = "2 seconds";
 const FOUND_TTL_MS = 6 * 60 * 60_000;
 const MISSING_TTL_MS = 10 * 60_000;
+
+// An ICO can bundle large raw bitmaps alongside a small, independently usable PNG.
+function embeddedIconPng(bytes: Uint8Array) {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 6 || data.getUint16(0, true) !== 0 || data.getUint16(2, true) !== 1) {
+    return undefined;
+  }
+  const count = data.getUint16(4, true);
+  const directoryEnd = 6 + count * 16;
+  if (count > 256 || directoryEnd > bytes.length) return undefined;
+  for (let entry = 6; entry < directoryEnd; entry += 16) {
+    const size = data.getUint32(entry + 8, true);
+    const offset = data.getUint32(entry + 12, true);
+    if (size > MAX_ICON_BYTES || offset < directoryEnd || offset + size > bytes.length) continue;
+    if (bytes[offset] !== 0x89) continue;
+    const png = extractPng(bytes.subarray(offset, offset + size));
+    if (png?.length !== size) continue;
+    const dimensions = readImageDimensions(png);
+    if (dimensions && dimensions.width <= 256 && dimensions.height <= 256) return png;
+  }
+  return undefined;
+}
 
 /** Reads at most `limit` bytes; undefined past it. */
 const readCapped = <E>(body: Stream.Stream<Uint8Array, E>, limit: number) =>
@@ -53,41 +80,15 @@ const readCapped = <E>(body: Stream.Stream<Uint8Array, E>, limit: number) =>
  * (for `example.com:8443` too): `mcp.axiom.co` falls back to `axiom.co`, never a suffix such as
  * `co.uk` or `vercel.app`, and a name under no listed suffix, like `app.localhost`, has none.
  */
-export function faviconOrigins(url: URL): ReadonlyArray<string> {
-  const own = url.origin;
+export function faviconCandidates(url: URL): ReadonlyArray<string> {
+  const own = `${url.protocol}//${url.host}/favicon.ico`;
   const { domain, isIcann, isPrivate } = parse(url.hostname, { allowPrivateDomains: true });
   const fallback =
-    domain === null || !(isIcann || isPrivate) ? undefined : `${url.protocol}//${domain}`;
+    domain === null || !(isIcann || isPrivate)
+      ? undefined
+      : `${url.protocol}//${domain}/favicon.ico`;
   return fallback === undefined || fallback === own ? [own] : [own, fallback];
 }
-
-/**
- * The first favicon `probe` finds, each origin's paths before the next origin. An origin with
- * another after it gets half the lookup, so a slow probe still leaves the next one time.
- */
-export const firstFavicon = Effect.fn("McpServerIcons.firstFavicon")(function* (
-  origins: ReadonlyArray<string>,
-  probe: (url: string) => Effect.Effect<string | undefined>,
-) {
-  for (const [index, origin] of origins.entries()) {
-    const paths = Effect.gen(function* () {
-      for (const path of ["/favicon.ico", "/favicon.png", "/apple-touch-icon.png"]) {
-        const icon = yield* probe(origin + path);
-        if (icon !== undefined) return icon;
-      }
-      return undefined;
-    });
-    const icon =
-      index < origins.length - 1
-        ? yield* paths.pipe(
-            Effect.timeout(ORIGIN_BUDGET),
-            Effect.orElseSucceed(() => undefined),
-          )
-        : yield* paths;
-    if (icon !== undefined) return icon;
-  }
-  return undefined;
-});
 
 /**
  * Where a redirect may go: only within the origin it came from. Another site's name can resolve to
@@ -152,9 +153,18 @@ const make = Effect.gen(function* () {
         yield* discard;
         return undefined;
       }
-      const bytes = yield* readCapped(response.stream, MAX_ICON_BYTES);
+      const mime = untypedIco ? "image/x-icon" : type;
+      const ico =
+        mime === "image/x-icon" || mime === "image/vnd.microsoft.icon" || mime === "image/ico";
+      const bytes = yield* readCapped(
+        response.stream,
+        ico ? MAX_ICO_DOWNLOAD_BYTES : MAX_ICON_BYTES,
+      );
       if (bytes === undefined || bytes.byteLength === 0) return undefined;
-      const mime = type.startsWith("image/") ? type : "image/x-icon";
+      if (bytes.byteLength > MAX_ICON_BYTES) {
+        const png = embeddedIconPng(bytes);
+        return png === undefined ? undefined : `data:image/png;base64,${Base64.encode(png)}`;
+      }
       return `data:${mime};base64,${Base64.encode(bytes)}`;
     }
     return undefined;
@@ -205,9 +215,11 @@ const make = Effect.gen(function* () {
           source === undefined ? undefined : yield* advertisedImage(destination, source, headers);
         if (icon !== undefined) return icon;
       }
-      return yield* firstFavicon(faviconOrigins(destination), (candidate) =>
-        image(candidate).pipe(Effect.orElseSucceed(() => undefined)),
-      );
+      for (const candidate of faviconCandidates(destination)) {
+        const icon = yield* image(candidate).pipe(Effect.orElseSucceed(() => undefined));
+        if (icon !== undefined) return icon;
+      }
+      return undefined;
     },
     // The whole lookup, body reads included: a server that stalls gets no icon, not a hung list.
     Effect.timeout(LOOKUP_TIMEOUT),

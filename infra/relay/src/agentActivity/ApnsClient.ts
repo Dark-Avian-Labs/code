@@ -91,8 +91,6 @@ interface LiveActivityRequestBase {
   readonly token: string;
   readonly nowEpochSeconds: number;
   readonly nowIso: string;
-  // iOS applies the per-app Sounds switch to notifications but not to Live Activity alerts.
-  readonly soundsEnabled?: boolean | undefined;
 }
 
 type MakeLiveActivityRequestInput =
@@ -108,12 +106,12 @@ type MakeLiveActivityRequestInput =
     });
 
 // Alert dictionaries wake the iOS screen and trigger haptics instead of silently refreshing.
-function liveActivityAlertPayload(alert: ApnsLiveActivityAlert, soundsEnabled = true) {
+function liveActivityAlertPayload(alert: ApnsLiveActivityAlert) {
   return {
     alert: {
       title: alert.title,
       body: alert.body,
-      ...(soundsEnabled ? { sound: "default" } : {}),
+      sound: "default",
     },
   };
 }
@@ -183,7 +181,7 @@ function buildLiveActivityRequest(input: MakeLiveActivityRequestInput): ApnsLive
           timestamp,
           event: "end",
           ...(input.state ? { "content-state": contentState(input.state) } : {}),
-          ...(input.alert ? liveActivityAlertPayload(input.alert, input.soundsEnabled) : {}),
+          ...(input.alert ? liveActivityAlertPayload(input.alert) : {}),
           "dismissal-date":
             timestamp + (input.state ? DISMISS_AFTER_SECONDS : CONTENTLESS_DISMISS_AFTER_SECONDS),
         },
@@ -200,9 +198,7 @@ function buildLiveActivityRequest(input: MakeLiveActivityRequestInput): ApnsLive
       aps: {
         timestamp,
         event: input.event,
-        ...(input.event === "update" && input.alert
-          ? liveActivityAlertPayload(input.alert, input.soundsEnabled)
-          : {}),
+        ...(input.event === "update" && input.alert ? liveActivityAlertPayload(input.alert) : {}),
         "content-state": contentState(state),
         "stale-date": staleDateSeconds(state, timestamp),
       },

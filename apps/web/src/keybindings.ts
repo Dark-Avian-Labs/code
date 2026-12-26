@@ -3,12 +3,12 @@ import {
   type KeybindingShortcut,
   type KeybindingWhenNode,
   type ResolvedKeybindingRule,
-  MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
   type ResolvedKeybindingsConfig,
-  THREAD_JUMP_KEYBINDING_COMMANDS,
   type ModelPickerJumpKeybindingCommand,
   type ThreadJumpKeybindingCommand,
-} from "@t3tools/contracts";
+  MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
+  THREAD_JUMP_KEYBINDING_COMMANDS,
+} from "@t3tools/contracts/keybindings";
 import {
   createKeybindingShortcutMatcher,
   duplicateSymbolLetterKey,
@@ -629,15 +629,15 @@ export function isTerminalClearShortcut(
     return false;
   }
 
-  const keys = resolveEventKeys(event);
+  const key = event.key.toLowerCase();
 
-  if (keys.has("l") && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+  if (key === "l" && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
     return true;
   }
 
   return (
     isMacPlatform(platform) &&
-    keys.has("k") &&
+    key === "k" &&
     event.metaKey &&
     !event.ctrlKey &&
     !event.altKey &&

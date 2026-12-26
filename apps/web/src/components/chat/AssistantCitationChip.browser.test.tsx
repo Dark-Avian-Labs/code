@@ -1,19 +1,19 @@
-import { type AssistantCitation, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
+import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   serializeAssistantCitation,
   withAssistantCitationComment,
 } from "@t3tools/shared/assistantCitations";
 import { createRef, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import "~/index.css";
-import { act, render } from "../../../test/render";
-import { OwnerWindowContext } from "../../lib/ownerWindow";
-import { PortalContainerContext } from "../ui/portal-container";
+import { act, fakeTimers, render } from "../../../test/render";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import {
   ComposerPromptEditorTiptap,
   type ComposerPromptEditorHandle,
@@ -166,10 +166,10 @@ function mount(
     );
   }
   return render(
-    <>
+    <SharedTooltipProvider>
       <Composer />
       <button type="button">Outside</button>
-    </>,
+    </SharedTooltipProvider>,
   );
 }
 
@@ -199,58 +199,6 @@ async function clickButton(label: string) {
   expect(button, `button ${label}`).toBeDefined();
   await act(async () => button!.click());
 }
-
-describe("citation comment focus restore in a thread pop-out", () => {
-  it("restores composer focus when the main window has its own focused control", async () => {
-    const popoutWindow = window.open("about:blank", "", "popup,width=640,height=480");
-    if (popoutWindow === null) throw new Error("expected pop-out window to open");
-    using _popout = { [Symbol.dispose]: () => popoutWindow.close() };
-    using source = setup();
-    const mainControl = document.createElement("button");
-    document.body.append(mainControl);
-    using _mainControl = { [Symbol.dispose]: () => mainControl.remove() };
-    mainControl.focus();
-    const onRestoreFocus = vi.fn();
-
-    function Composer() {
-      const [open, setOpen] = useState(true);
-      return (
-        <AssistantCitationChip
-          citation={citation}
-          commentEditor={{
-            open,
-            sourceAnchor: source.sourceAnchor,
-            onOpenChange: setOpen,
-            onSave: () => true,
-            onRestoreFocus,
-          }}
-        />
-      );
-    }
-    await using _screen = await render(
-      createPortal(
-        <OwnerWindowContext value={popoutWindow}>
-          <PortalContainerContext value={popoutWindow.document.body}>
-            <Composer />
-          </PortalContainerContext>
-        </OwnerWindowContext>,
-        popoutWindow.document.body,
-      ),
-    );
-
-    const cancel = await vi.waitFor(() => {
-      const button = [...popoutWindow.document.querySelectorAll("button")].find(
-        (element) => element.textContent?.trim() === "Cancel",
-      );
-      if (!button) throw new Error("waiting for the comment editor in the pop-out");
-      return button;
-    });
-    expect(document.activeElement).toBe(mainControl);
-    await act(async () => cancel.click());
-
-    await vi.waitFor(() => expect(onRestoreFocus).toHaveBeenCalledOnce());
-  });
-});
 
 describe("citation comment source disappearance", () => {
   it("keeps a draft open and unsaved when the cited row unmounts mid-typing", async () => {
@@ -288,6 +236,33 @@ describe("citation comment Enter shortcuts", () => {
 
     await press({});
     expect(onSave).toHaveBeenCalledExactlyOnceWith("draft");
+  });
+});
+
+it("keeps the Save tooltip off the comment when the pointer it opened under moves slightly", async () => {
+  using source = setup();
+  const save = () => document.querySelector<HTMLButtonElement>("[data-citation-save]")!;
+  {
+    // Leaves the pointer where Save appears, as clicking Cite does.
+    await using _placement = await mount(source.sourceAnchor, () => true);
+    await userEvent.hover(save(), { position: { x: 20, y: 10 } });
+  }
+  await using _screen = await mount(source.sourceAnchor, () => true);
+  {
+    using _timers = fakeTimers();
+    await userEvent.hover(save(), { position: { x: 22, y: 11 } });
+    expect(save().matches(":hover")).toBe(true);
+    await act(() => vi.advanceTimersByTime(1_000));
+  }
+  await typeComment("Please double check this part");
+
+  // The popup slides into place, so its box is only right once that transition ends.
+  await vi.waitFor(() => {
+    const popup = document.querySelector('[data-slot="tooltip-popup"]');
+    expect(popup).not.toBeNull();
+    expect(popup!.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      textarea()!.getBoundingClientRect().bottom,
+    );
   });
 });
 

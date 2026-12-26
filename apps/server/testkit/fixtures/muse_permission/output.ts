@@ -1,5 +1,5 @@
 import { assert } from "@effect/vitest";
-import type { ProviderReplayTranscript } from "@t3tools/contracts";
+import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
 
 import type { OrchestratorV2ScenarioResult } from "../../OrchestratorScenario.ts";
 import {
@@ -39,14 +39,6 @@ export function assertMusePermissionOutput(
       ["command", "resolved", "decline"],
     ],
   );
-  for (const request of requests) {
-    const status = request.decision === "decline" ? "cancelled" : "completed";
-    assert.equal(projection.nodes.find((node) => node.id === request.nodeId)?.status, status);
-    assert.equal(
-      projection.turnItems.find((item) => item.nodeId === request.nodeId)?.status,
-      status,
-    );
-  }
   const approval = projection.turnItems.find((item) => item.type === "approval_request");
   const options = approval?.type === "approval_request" ? (approval.options ?? []) : [];
   assert.includeDeepMembers(

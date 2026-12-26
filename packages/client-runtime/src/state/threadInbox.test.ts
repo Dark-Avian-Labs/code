@@ -1,11 +1,11 @@
-import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   createInboxReturnTracker,
   isThreadWorking,
   sortInboxThreadsByReturn,
-  WORKING_EXIT_GRACE_MS,
 } from "./threadInbox.ts";
 import { resolveThreadListStatus } from "./threadStatus.ts";
 
@@ -51,7 +51,7 @@ describe("createInboxReturnTracker", () => {
     expect(first.returnedAt(thread("b", false))).toBeUndefined();
 
     const held = tracker.observe([thread("a", false), thread("b", false)]);
-    vi.advanceTimersByTime(WORKING_EXIT_GRACE_MS);
+    vi.advanceTimersByTime(2_000);
     const second = tracker.observe([thread("a", false), thread("b", false)]);
     expect(second.returnedAt(thread("a", false))).toBeDefined();
     expect(second.returnedAt(thread("b", false))).toBeUndefined();
@@ -69,13 +69,13 @@ describe("createInboxReturnTracker", () => {
     tracker.observe([thread("a", false)]);
     expect(isThreadWorking(thread("a", false))).toBe(false);
     expect(tracker.isWorking(thread("a", false))).toBe(true);
-    vi.advanceTimersByTime(WORKING_EXIT_GRACE_MS - 1);
+    vi.advanceTimersByTime(1_999);
     tracker.observe([thread("a", false)]);
     expect(tracker.isWorking(thread("a", false))).toBe(true);
     expect(tracker.returnedAt(thread("a", false))).toBeUndefined();
     vi.advanceTimersByTime(1);
     expect(tracker.isWorking(thread("a", false))).toBe(false);
-    expect(tracker.returnedAt(thread("a", false))).toBe(10_000 + WORKING_EXIT_GRACE_MS);
+    expect(tracker.returnedAt(thread("a", false))).toBe(12_000);
     expect(notify).toHaveBeenCalledTimes(1);
     unsubscribe();
   });
@@ -87,31 +87,30 @@ describe("createInboxReturnTracker", () => {
     tracker.observe([thread("a", true)]);
     expect(tracker.isWorking(thread("a", true))).toBe(true);
     tracker.observe([thread("a", false)]);
-    vi.advanceTimersByTime(WORKING_EXIT_GRACE_MS - 1);
+    vi.advanceTimersByTime(1_500);
     tracker.observe([thread("a", true)]);
     vi.advanceTimersByTime(1_000);
     expect(tracker.returnedAt(thread("a", true))).toBeUndefined();
     tracker.observe([thread("a", false)]);
-    vi.advanceTimersByTime(WORKING_EXIT_GRACE_MS - 1);
+    vi.advanceTimersByTime(1_999);
     expect(tracker.isWorking(thread("a", false))).toBe(true);
     vi.advanceTimersByTime(1);
-    expect(tracker.returnedAt(thread("a", false))).toBe(
-      10_000 + WORKING_EXIT_GRACE_MS - 1 + 1_000 + WORKING_EXIT_GRACE_MS,
-    );
+    expect(tracker.returnedAt(thread("a", false))).toBe(14_500);
   });
 
-  it.each([{ hasPendingApprovals: true }, { pinnedAt: "2026-06-01T00:00:01Z" }])(
-    "ends a grace immediately for attention or manual placement: %j",
-    (change) => {
-      const tracker = createInboxReturnTracker();
-      tracker.observe([thread("a", true)]);
-      tracker.observe([thread("a", false)]);
-      tracker.observe([{ ...thread("a", false), ...change }]);
-      expect(tracker.isWorking(thread("a", false))).toBe(false);
-      expect(tracker.returnedAt(thread("a", false))).toBe(10_000);
-      expect(vi.getTimerCount()).toBe(0);
-    },
-  );
+  it.each([
+    { hasPendingApprovals: true },
+    { runtime: thread("a", true).runtime, pendingGuestMessageCount: 1 },
+    { pinnedAt: "2026-06-01T00:00:01Z" },
+  ])("ends a grace immediately for attention or manual placement: %j", (change) => {
+    const tracker = createInboxReturnTracker();
+    tracker.observe([thread("a", true)]);
+    tracker.observe([thread("a", false)]);
+    tracker.observe([{ ...thread("a", false), ...change }]);
+    expect(tracker.isWorking(thread("a", false))).toBe(false);
+    expect(tracker.returnedAt(thread("a", false))).toBe(10_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it("keeps manual placement until the next return, even above a thread moved to the top", () => {
     const moved = {
@@ -140,7 +139,7 @@ describe("createInboxReturnTracker", () => {
     vi.setSystemTime(Date.parse(returned.latestRun.completedAt) + 100);
     tracker.observe([{ ...moved, ...thread("moved", true) }]);
     tracker.observe([returned]);
-    vi.advanceTimersByTime(WORKING_EXIT_GRACE_MS);
+    vi.advanceTimersByTime(2_000);
     expect(tracker.returnedAt(returned)).toBe(Date.parse(returned.latestRun.completedAt));
 
     // A move after the return wins, even when its server stamp reads older than the return.
@@ -156,8 +155,8 @@ describe("createInboxReturnTracker", () => {
     tracker.observe([a, thread("b", true)]);
     vi.advanceTimersByTime(500);
     tracker.observe([a, b]);
-    vi.advanceTimersByTime(WORKING_EXIT_GRACE_MS - 500);
-    expect(tracker.returnedAt(a)).toBe(10_000 + WORKING_EXIT_GRACE_MS);
+    vi.advanceTimersByTime(1_500);
+    expect(tracker.returnedAt(a)).toBe(12_000);
     expect(tracker.returnedAt(b)).toBeUndefined();
     vi.advanceTimersByTime(500);
     expect(sortInboxThreadsByReturn([a, b], tracker.returnedAt).map((entry) => entry.id)).toEqual([

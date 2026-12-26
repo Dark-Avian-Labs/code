@@ -1,4 +1,5 @@
-import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 /** Base UI updates omit undefined; clear actions with defined actionProps and empty children, treated as
  * invisible. */
@@ -11,26 +12,6 @@ export function hasVisibleToastAction(actionProps: unknown): boolean {
   }
   const children = actionProps.children;
   return children != null && children !== false && children !== "";
-}
-
-export function isCompactConfirmationToast(toast: {
-  readonly description?: unknown;
-  readonly actionProps?: unknown;
-  readonly data?:
-    | {
-        readonly expandableContent?: unknown;
-        readonly additionalActions?: readonly unknown[];
-        readonly secondaryActionProps?: unknown;
-      }
-    | undefined;
-}): boolean {
-  return (
-    (toast.description == null || toast.description === "" || toast.description === false) &&
-    !toast.data?.expandableContent &&
-    !hasVisibleToastAction(toast.actionProps) &&
-    (toast.data?.additionalActions?.length ?? 0) === 0 &&
-    toast.data?.secondaryActionProps === undefined
-  );
 }
 
 const LONG_ERROR_TOAST_DESCRIPTION_MIN_CHARS = 180;

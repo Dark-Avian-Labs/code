@@ -3,13 +3,10 @@ import {
   scopedThreadKey,
   scopeProjectRef,
 } from "@t3tools/client-runtime/environment";
-import {
-  type EnvironmentId,
-  INCOGNITO_BROWSER_PROFILE_ID,
-  type PreviewSessionSnapshot,
-  type ScopedProjectRef,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 
@@ -692,11 +689,6 @@ function recordPreviewTitles(
 export function startPreviewTitleRecording(): () => void {
   const followed = new Map<string, () => void>();
   const followNewThreads = (refs: ReadonlyMap<string, ScopedThreadRef>) => {
-    for (const [threadKey, stop] of followed) {
-      if (refs.has(threadKey)) continue;
-      stop();
-      followed.delete(threadKey);
-    }
     for (const [threadKey, threadRef] of refs) {
       if (followed.has(threadKey)) continue;
       const atom = previewStateAtom(threadKey);

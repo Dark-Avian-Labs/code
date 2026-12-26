@@ -1,4 +1,14 @@
-type CommandWrapper = "env" | "sudo";
+import {
+  SHELL_PROGRAMS,
+  SHELL_COMMAND_WRAPPERS,
+  shellWrapperTarget,
+  SHELL_REDIRECTION_OPERATOR,
+  shellInvocation,
+  wrappedCommand,
+  wrapperOption,
+  type CommandWrapper,
+} from "./commandArguments.ts";
+
 type CommandProgramContext = "exec" | "shell";
 
 // A null result allows alias lookup. An explicit generic label must survive outer shell wrappers.
@@ -7,7 +17,6 @@ type CommandProgram = string | typeof GENERIC_COMMAND | null;
 
 const MAX_COMMAND_SEGMENTS = 64;
 
-const SHELL_PROGRAMS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh", "fish"]);
 const WINDOWS_SHELL_PROGRAMS = new Set([
   "cmd",
   "cmd.exe",
@@ -16,12 +25,6 @@ const WINDOWS_SHELL_PROGRAMS = new Set([
   "pwsh",
   "pwsh.exe",
 ]);
-const SHELL_OPTIONS_WITH_VALUE = new Set(["--rcfile", "--init-file"]);
-const FISH_LONG_OPTION_WITH_VALUE =
-  /^--(?:init-command|debug(?:-stack-frames|-output)?|profile(?:-startup)?|features)$/;
-const TIMEOUT_OPTION =
-  /^(?:-(?:[fpv]+|[fpv]*[ks].+)|--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)=.+)$/u;
-const SHELL_COMMAND_WRAPPERS = new Set(["builtin", "command", "exec"]);
 const SHELL_PRECOMMAND_MODIFIERS = new Set(["nocorrect", "noglob", "time"]);
 const POWERSHELL_SETUP_PROGRAMS = new Set(["pop-location", "push-location", "set-location"]);
 // powershell.exe and pwsh accept any prefix of a parameter name that is at least
@@ -114,6 +117,16 @@ const SKIPPABLE_SUDO_PROBES = new Set(["[", "[[", "test", "true"]);
 const NON_PROGRAM_PREFIX_CHARACTERS = "<>(){}[];|&$`#!%@:";
 const NON_PROGRAM_SUFFIX_CHARACTERS = "){]}`";
 
+// Small first steps. The next command says more about the work, when there is one to name.
+const LEAD_IN_PROGRAMS = new Set([
+  "date",
+  "echo",
+  "mkdir",
+  "printf",
+  "pwd",
+  "write-host",
+  "write-output",
+]);
 const NON_DESCRIPTIVE_SHELL_PROGRAMS = new Set([
   "!",
   "#",
@@ -245,167 +258,6 @@ const TERMINAL_SHELL_PROGRAMS = new Set([
   "while",
 ]);
 
-function applyShellOptionNameNoexec(
-  shell: string,
-  optionName: string | undefined,
-  enabling: boolean,
-  current: boolean,
-): boolean {
-  if (!optionName) return current;
-  const normalized = shell === "zsh" ? optionName.toLowerCase().replaceAll("_", "") : optionName;
-  if (normalized === "noexec" || normalized === "no_exec") return enabling;
-  if (shell === "zsh" && normalized === "exec") return !enabling;
-  return current;
-}
-
-function shellCommandArgument(
-  shell: string,
-  tokens: ReadonlyArray<string>,
-  start: number,
-): number | readonly [index: number, script: string] | null {
-  // Bash reads every option before taking the script, so `-c` only marks command mode.
-  // `-n` / `noexec` only parses the script, so there is no inner command to label.
-  let commandMode = false;
-  let noexec = false;
-  const scriptIndex = (index: number) => (commandMode && !noexec ? index : null);
-  for (let index = start; index < tokens.length; index += 1) {
-    const option = tokens[index]!;
-    if (option === "--" || option === "-") return scriptIndex(index + 1);
-    if (!/^[-+]/.test(option)) return scriptIndex(index);
-    if (shell === "fish") {
-      // fish takes the next token as the script even when it is `--`.
-      if (option === "--command") return index + 1;
-      if (option.startsWith("--command=")) return [index, option.slice("--command=".length)];
-      // A short value option ends the bundle; its value is attached (`-dcomplete`) or the next token.
-      const [, letter, attached] = /^-[hilnNPv]*([cCdDopf])(.*)$/s.exec(option) ?? [];
-      if (letter === "c") return attached ? [index, attached] : index + 1;
-      if ((letter && !attached) || FISH_LONG_OPTION_WITH_VALUE.test(option)) index += 1;
-      continue;
-    }
-    if (option === "--noexec" || option === "--no-exec" || option === "--no-execute") {
-      noexec = true;
-      continue;
-    }
-    if (option === "--exec") {
-      noexec = false;
-      continue;
-    }
-    // zsh and ksh attach `-o` names (`-onoclobber`), which end the bundle.
-    const attachesName = shell === "zsh" || shell === "ksh";
-    const isShortBundle = /^[-+][a-zA-Z]+$/.test(option);
-    // bash and sh take one word per `o`/`O` in a bundle (`-oO pipefail globstar`).
-    const optionValueCount = !isShortBundle
-      ? Number(SHELL_OPTIONS_WITH_VALUE.has(option) || option === "-o" || option === "-O")
-      : attachesName
-        ? Number(option.indexOf("o") === option.length - 1)
-        : shell === "fish"
-          ? Number(/[oO]$/.test(option))
-          : (option.match(/[oO]/g)?.length ?? 0);
-    const flags = attachesName ? option.split("o", 1)[0]! : option;
-    if (attachesName) {
-      const attachedOption = /^([-+])([a-zA-Z]*?)o(.+)$/.exec(option);
-      if (attachedOption) {
-        const [, prefix, leadingFlags, optionName] = attachedOption;
-        if (leadingFlags!.includes("n")) noexec = prefix === "-";
-        noexec = applyShellOptionNameNoexec(shell, optionName, prefix === "-", noexec);
-        if (leadingFlags!.includes("c") || (shell === "zsh" && leadingFlags!.includes("b"))) {
-          commandMode = true;
-        }
-        continue;
-      }
-    }
-    if (isShortBundle && flags.split(/[oO]/, 1)[0]!.includes("n")) {
-      noexec = option.startsWith("-");
-    }
-    // zsh honors `c` in `+` bundles too (`zsh +bc 'git status'`).
-    const hasShortCommand = (
-      shell === "zsh" ? /^[-+][a-zA-Z]*c[a-zA-Z]*$/ : /^-[a-zA-Z]*c[a-zA-Z]*$/
-    ).test(flags);
-    if (shell === "zsh" && /^[-+][a-zA-Z]*b[a-zA-Z]*$/.test(flags)) {
-      return noexec ? null : commandMode || hasShortCommand ? index + 1 + optionValueCount : null;
-    }
-    if (hasShortCommand) {
-      index += optionValueCount;
-      commandMode = true;
-      continue;
-    }
-    // zsh's `-O` is the CORRECT_ALL flag, not Bash's shopt `-O name`.
-    if (shell === "zsh" && option === "--emulate") {
-      index += 1;
-      continue;
-    }
-    if (optionValueCount > 0 && !(shell === "zsh" && option === "-O")) {
-      if (/[oO]/u.test(option) && !SHELL_OPTIONS_WITH_VALUE.has(option)) {
-        const enabling = option.startsWith("-");
-        for (let valueOffset = 1; valueOffset <= optionValueCount; valueOffset += 1) {
-          noexec = applyShellOptionNameNoexec(shell, tokens[index + valueOffset], enabling, noexec);
-        }
-      }
-      index += optionValueCount;
-      continue;
-    }
-    if (option === "--command") {
-      return noexec ? null : index + (tokens[index + 1] === "--" ? 2 : 1);
-    }
-  }
-  return scriptIndex(tokens.length);
-}
-
-const COMMAND_WRAPPER_OPTIONS_WITH_VALUE: Record<CommandWrapper, ReadonlySet<string>> = {
-  env: new Set(["-a", "--argv0", "-C", "--chdir", "-S", "--split-string", "-u", "--unset"]),
-  sudo: new Set([
-    "-C",
-    "--close-from",
-    "-D",
-    "--chdir",
-    "-g",
-    "--group",
-    "-h",
-    "--host",
-    "-p",
-    "--prompt",
-    "-R",
-    "--chroot",
-    "-r",
-    "--role",
-    "-T",
-    "--command-timeout",
-    "-t",
-    "--type",
-    "-u",
-    "--user",
-  ]),
-};
-
-const COMMAND_WRAPPER_FLAGS: Record<CommandWrapper, ReadonlySet<string>> = {
-  env: new Set(["-", "-0", "--null", "-i", "--ignore-environment", "--debug", "-v"]),
-  sudo: new Set([
-    "-A",
-    "--askpass",
-    "-B",
-    "--bell",
-    "-b",
-    "--background",
-    "-E",
-    "-H",
-    "--set-home",
-    "-i",
-    "--login",
-    "-k",
-    "--reset-timestamp",
-    "-N",
-    "--no-update",
-    "-n",
-    "--non-interactive",
-    "-P",
-    "--preserve-groups",
-    "-S",
-    "--stdin",
-    "-s",
-    "--shell",
-  ]),
-};
-
 const ANSI_C_UTF8 = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const ANSI_C_ESCAPES: Record<string, string> = {
@@ -445,14 +297,7 @@ function shellPayloadProgram(
   posixWordRules = shell === "posix";
   payloadShell = shell;
   try {
-    return commandProgramNameInternal(
-      script,
-      depth + 1,
-      "shell",
-      segments,
-      false,
-      shell === "posix",
-    );
+    return commandProgramNameInternal(script, depth + 1, "shell", segments);
   } finally {
     ({ posixWordRules, payloadShell } = previous);
   }
@@ -469,7 +314,6 @@ type ShellSyntax = {
   redirections: Map<number, boolean>;
   tokenEnds?: number[];
   hasCommandSubstitution: boolean;
-  substitutedTokens?: Set<number>;
 };
 
 // Like bash, `$((`/`((` is arithmetic only when its first inner `)` is directly followed by `)`.
@@ -481,7 +325,6 @@ function quotedExpansionEnd(
   start: number,
   quote: ShellQuote | null,
   syntax?: ShellSyntax,
-  joins?: Set<number>,
 ) {
   const open = quote === '"' && text[start] === "$" ? text[start + 1] : undefined;
   if (open !== "(" && open !== "{") return open === "$" ? start + 1 : start;
@@ -508,12 +351,11 @@ function quotedExpansionEnd(
     const top = stack.at(-1)!;
     const inCommand = top === "$)" || top === ")" || top === "w)";
     const inArithmetic = top === "a)" || top === "A)";
-    const allowSingle = inCommand || top === "}" || top === '"}' || inArithmetic;
+    const allowSingle = inCommand || top === "}" || inArithmetic;
     const pair = ch === "$" && top !== "'" && top !== "$'" ? text[i + 1] : undefined;
     if (inArithmetic && (ch === "#" || (ch === "<" && text[i + 1] === "<"))) {
       arithmetic.at(-1)!.dirty = true;
     }
-    if (ch === "\\" && top !== "'" && top !== "$'" && text[i + 1] === "\n") joins?.add(i);
     if ((ch === "\\" && top !== "'") || pair === "$") i += 1;
     else if (ch === top.at(-1)) {
       stack.pop();
@@ -569,7 +411,7 @@ function quotedExpansionEnd(
       if (text[i + 2] === "<") i += 2;
       else {
         const stripTabs = text[i + 2] === "-";
-        const delimiter = readHeredocDelimiter(text, i + (stripTabs ? 3 : 2), stripTabs, joins);
+        const delimiter = readHeredocDelimiter(text, i + (stripTabs ? 3 : 2), stripTabs);
         if (delimiter !== null) {
           heredocFrames.at(-1)!.push(delimiter.heredoc);
           i = delimiter.end - 1;
@@ -579,7 +421,7 @@ function quotedExpansionEnd(
       }
     } else if (ch === "\n" && inCommand && heredocFrames.at(-1)!.length > 0) {
       const heredocs = heredocFrames.at(-1)!;
-      const end = heredocBodyEnd(text, i + 1, heredocs, joins);
+      const end = heredocBodyEnd(text, i + 1, heredocs);
       if (end === null) return text.length;
       heredocs.length = 0;
       i = end - 1;
@@ -688,9 +530,6 @@ function tokenizeShellCommand(command: string, syntax?: ShellSyntax): string[] |
       syntax.hasCommandSubstitution = true;
     }
     if (quote !== null) {
-      if (quote === '"' && (character === "`" || (character === "$" && input[index + 1] === "("))) {
-        syntax?.substitutedTokens?.add(tokens.length);
-      }
       if (character === (quote === "$'" ? "'" : quote)) {
         quote = null;
       } else {
@@ -702,7 +541,6 @@ function tokenizeShellCommand(command: string, syntax?: ShellSyntax): string[] |
       continue;
     }
     if (character === "`") {
-      syntax?.substitutedTokens?.add(tokens.length);
       current += character;
       inBackticks = true;
       tokenStarted = true;
@@ -735,7 +573,6 @@ function tokenizeShellCommand(command: string, syntax?: ShellSyntax): string[] |
       if (syntax && character === "$" && input[index + 2] !== "(") {
         syntax.hasCommandSubstitution = true;
       }
-      syntax?.substitutedTokens?.add(tokens.length);
       current += `${character}(`;
       substitutionDepth += 1;
       tokenStarted = true;
@@ -869,15 +706,11 @@ function readHeredocDelimiter(
   command: string,
   start: number,
   stripTabs: boolean,
-  joins?: Set<number>,
 ): { readonly heredoc: Heredoc; readonly end: number } | null {
   let index = start;
-  if (!joins) {
-    while (command[index] === " " || command[index] === "\t") index += 1;
-  }
+  while (command[index] === " " || command[index] === "\t") index += 1;
 
   const wordStart = index;
-  let wordStarted = false;
   let delimiter = "";
   let quote: '"' | "'" | null = null;
   let escaping = false;
@@ -890,13 +723,6 @@ function readHeredocDelimiter(
       escaping = false;
       continue;
     }
-    if (joins && character === "\\" && quote !== "'" && command[index + 1] === "\n") {
-      joins.add(index);
-      index += 1;
-      continue;
-    }
-    if (joins && !wordStarted && (character === " " || character === "\t")) continue;
-    if (joins) wordStarted = true;
     if (character === "\\" && quote !== "'") {
       escaping = true;
       quoted = true;
@@ -930,7 +756,7 @@ function readHeredocDelimiter(
     delimiter += character;
   }
 
-  if ((joins ? !wordStarted : index === wordStart) || quote !== null || escaping) return null;
+  if (index === wordStart || quote !== null || escaping) return null;
   return { heredoc: { delimiter, stripTabs, quoted }, end: index };
 }
 
@@ -938,7 +764,6 @@ function heredocBodyEnd(
   command: string,
   start: number,
   heredocs: ReadonlyArray<Heredoc>,
-  continuations?: Set<number>,
 ): number | null {
   let cursor = start;
   for (const heredoc of heredocs) {
@@ -955,13 +780,11 @@ function heredocBodyEnd(
       const comparableLine = heredoc.stripTabs ? line.replace(/^\t+/u, "") : line;
       cursor = newlineIndex === -1 ? command.length : newlineIndex + 1;
       if (comparableLine === heredoc.delimiter) {
-        if (continued !== "" && !continuations) return null;
+        if (continued !== "") return null;
         foundDelimiter = true;
         break;
       }
-      const join = !heredoc.quoted && /(?<!\\)(?:\\\\)*\\$/u.test(rawLine);
-      if (join && newlineIndex !== -1) continuations?.add(newlineIndex - 1);
-      continued = join ? line.slice(0, -1) : "";
+      continued = !heredoc.quoted && /(?<!\\)(?:\\\\)*\\$/u.test(rawLine) ? line.slice(0, -1) : "";
       if (newlineIndex === -1) break;
     }
     if (!foundDelimiter) return null;
@@ -979,14 +802,10 @@ function commandAfterHeredocs(
   return cursor === null ? null : command.slice(cursor).trim() || null;
 }
 
-// `posixScript` is set only for a script handed to a POSIX shell, where a
-// backslash escapes the next character. A bare command may be PowerShell, where
-// `cd C:\repo\ # note` ends in a comment, so there the hash still opens one.
-function splitFirstShellCommand(command: string, posixScript = false): ShellCommandSplit {
+function splitFirstShellCommand(command: string): ShellCommandSplit {
   let quote: ShellQuote | null = null;
   let powerShellHereStringQuote: '"' | "'" | null = null;
   let escaping = false;
-  let escapedIndex = -1;
   let inBackticks = false;
   let inComment = false;
   let substitutionDepth = 0;
@@ -1016,7 +835,6 @@ function splitFirstShellCommand(command: string, posixScript = false): ShellComm
     }
     if (escaping) {
       escaping = false;
-      if (character !== "\n") escapedIndex = index;
       continue;
     }
     if (character === "\\" && quote !== "'") {
@@ -1058,9 +876,7 @@ function splitFirstShellCommand(command: string, posixScript = false): ShellComm
     if (
       character === "#" &&
       !inParameterWord &&
-      (index === 0 ||
-        ((!posixScript || escapedIndex !== index - 1) &&
-          (hasWordSeparator(command[index - 1]!) || ";&|(".includes(command[index - 1]!))))
+      (index === 0 || hasWordSeparator(command[index - 1]!) || ";&|(".includes(command[index - 1]!))
     ) {
       inComment = true;
       commentStart = index;
@@ -1188,7 +1004,6 @@ function commandWithoutLeadingShellComments(command: string): string | null {
 // Bash keeps a backslash before CR, so only labels, not the displayed script,
 // treat backslash-CRLF as a continuation.
 function withoutShellLineContinuations(command: string, joinCrlf = true): string {
-  if (!command.includes("\\\n") && !(joinCrlf && command.includes("\\\r\n"))) return command;
   let normalizedCommand = "";
   let quote: ShellQuote | null = null;
   let escaping = false;
@@ -1220,17 +1035,6 @@ function withoutShellLineContinuations(command: string, joinCrlf = true): string
     }
     if (quote !== null) {
       if (character === (quote === "$'" ? "'" : quote)) quote = null;
-      else if (quote === '"' && character === "$") {
-        const continuations = new Set<number>();
-        const end = quotedExpansionEnd(command, index, quote, undefined, continuations);
-        normalizedCommand += command
-          .slice(index, end + 1)
-          .replaceAll(/\\\n/gu, (match, offset: number) =>
-            continuations.has(index + offset) ? "" : match,
-          );
-        index = end;
-        continue;
-      }
     } else if (character === "$" && (command[index + 1] === "$" || command[index + 1] === "'")) {
       if (command[index + 1] === "'") quote = "$'";
       normalizedCommand += command.slice(index, index + 2);
@@ -1244,9 +1048,6 @@ function withoutShellLineContinuations(command: string, joinCrlf = true): string
 
   return normalizedCommand;
 }
-
-const SHELL_REDIRECTION_OPERATOR =
-  /^((?:(?:\d+|\*|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<<|<<-|<<|<>|>>|>\||<&|>&|<|>))|&>>|&>)(.*)$/su;
 
 function indexAfterShellRedirection(
   tokens: ReadonlyArray<string>,
@@ -1287,88 +1088,6 @@ function serializeShellTokens(
       return `${match[1]}${operand || hasQuotedOperand ? quoteShellWord(operand) : ""}`;
     })
     .join(" ");
-}
-
-// util-linux `script [file] -c CMD` (options may follow the file) runs CMD in the
-// shell: returned as a string. BSD `script -q file command` returns the command's
-// index; requiring an option before the file avoids guessing at `script file`.
-function scriptWrappedCommand(tokens: ReadonlyArray<string>, index: number) {
-  let fileIndex = 0;
-  for (let i = index + 1, token = tokens[i]; token !== undefined; token = tokens[++i]) {
-    if (token.startsWith("--command=")) return token.slice("--command=".length);
-    if (/^(?:-[adefkpqr]*c|--command)$/u.test(token)) return tokens[i + 1] ?? null;
-    const attachedCommand = /^-[adefkpqr]*c(.+)$/su.exec(token);
-    if (attachedCommand) return attachedCommand[1]!;
-    if (/^(?:-[adefkpqr]+|--(?:append|flush|force|quiet|return))$/u.test(token)) continue;
-    if (token.startsWith("-") || SHELL_REDIRECTION_OPERATOR.test(token)) return null;
-    if (fileIndex) return fileIndex > index + 1 ? i : null;
-    fileIndex = i;
-  }
-  return null;
-}
-
-function transparentWrapperCommandIndex(
-  wrapper: string,
-  tokens: ReadonlyArray<string>,
-  index: number,
-): number | null {
-  if (wrapper === "bundle") {
-    return tokens[index + 1] === "exec" && tokens[index + 2] !== undefined ? index + 2 : null;
-  }
-
-  if (wrapper === "nohup") {
-    let targetIndex = index + 1;
-    if (tokens[targetIndex] === "--") targetIndex += 1;
-    const target = tokens[targetIndex];
-    return target && !target.startsWith("-") ? targetIndex : null;
-  }
-
-  if (wrapper === "nice") {
-    let targetIndex = index + 1;
-    while (true) {
-      const option = tokens[targetIndex];
-      if (option === "--") return tokens[targetIndex + 1] ? targetIndex + 1 : null;
-      if (!option?.startsWith("-")) return option ? targetIndex : null;
-      if (option === "-n" || option === "--adjustment") {
-        if (!/^[+-]?\d+$/u.test(tokens[targetIndex + 1] ?? "")) return null;
-        targetIndex += 2;
-      } else if (/^(?:(?:-n|--adjustment=)[+-]?|--?)\d+$/u.test(option)) targetIndex += 1;
-      else return null;
-    }
-  }
-
-  if (wrapper === "script") {
-    const target = scriptWrappedCommand(tokens, index);
-    return typeof target === "number" ? target : null;
-  }
-
-  if (wrapper === "arch") {
-    if (/^-(?:arm64|arm64e|i386|x86_64)$/u.test(tokens[index + 1] ?? "")) {
-      return tokens[index + 2] !== undefined ? index + 2 : null;
-    }
-    return tokens[index + 1] === "-arch" && tokens[index + 3] !== undefined ? index + 3 : null;
-  }
-
-  if (wrapper === "timeout" || wrapper === "gtimeout") {
-    let targetIndex = index + 1;
-    while (true) {
-      const option = tokens[targetIndex];
-      if (option === "--") {
-        targetIndex += 1;
-        break;
-      }
-      if (!option?.startsWith("-")) break;
-      if (/^(?:-[fpv]*[ks]|--(?:kill-after|signal))$/u.test(option)) targetIndex += 2;
-      else if (TIMEOUT_OPTION.test(option)) targetIndex += 1;
-      else return null;
-    }
-    return /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/u.test(tokens[targetIndex] ?? "") &&
-      tokens[targetIndex + 1] !== undefined
-      ? targetIndex + 1
-      : null;
-  }
-
-  return null;
 }
 
 function staticProgramName(value: string): string | null {
@@ -1607,24 +1326,6 @@ function referencedCommandAlias(token: string): string | null {
   return reference?.[1] ?? reference?.[2] ?? null;
 }
 
-const SHELL_ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*(?:\+?=|(\[))/u;
-
-function isShellAssignmentToken(token: string): boolean {
-  const match = SHELL_ASSIGNMENT_PREFIX.exec(token);
-  if (!match) return false;
-  if (!match[1]) return true;
-  const open = match[0].length - 1;
-  let depth = 0;
-  for (let index = open; index < token.length; index += 1) {
-    if (token[index] === "[") depth += 1;
-    else if (token[index] === "]") {
-      depth -= 1;
-      if (depth === 0) return index > open + 1 && /^\+?=/u.test(token.slice(index + 1));
-    }
-  }
-  return false;
-}
-
 function programForSegment(
   program: CommandProgram,
   remainingCommand: string | null,
@@ -1658,7 +1359,7 @@ function literalCommandAliasProgramName(command: string): CommandProgram {
         commandIndex = indexAfterRedirection;
         continue;
       }
-      if (isShellAssignmentToken(tokens[commandIndex] ?? "")) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/u.test(tokens[commandIndex] ?? "")) {
         commandIndex += 1;
         continue;
       }
@@ -1724,9 +1425,7 @@ function wrappedShellCommandProgramName(
   separator: string | null,
   segmentsRemaining: number,
   afterOrGuard: boolean,
-  posixScript: boolean,
 ): CommandProgram {
-  let index = start;
   const skipRedirections = (from: number): number | null => {
     let next = from;
     while (next < tokens.length) {
@@ -1738,88 +1437,28 @@ function wrappedShellCommandProgramName(
     return next;
   };
 
-  if (wrapper === "command") {
-    let isLookup = false;
-    while (index < tokens.length) {
-      const afterRedirections = skipRedirections(index);
-      if (afterRedirections === null) return null;
-      index = afterRedirections;
-      const option = tokens[index];
-      if (option === undefined) break;
-      if (option === "--") {
-        index += 1;
-        break;
-      }
-      if (!option.startsWith("-") || option === "-") break;
-      if (!/^-[pvV]+$/u.test(option)) return null;
-      if (/[vV]/u.test(option)) isLookup = true;
-      index += 1;
-    }
-    if (isLookup) {
-      if (skipRedirections(index) === null) return null;
-      return remainingCommand
-        ? commandProgramNameInternal(
-            remainingCommand,
-            depth,
-            "shell",
-            segmentsRemaining - 1,
-            separator === "||",
-            posixScript,
-          )
-        : null;
-    }
-  } else if (wrapper === "builtin") {
-    const afterRedirections = skipRedirections(index);
-    if (afterRedirections === null) return null;
-    index = afterRedirections;
-    if (tokens[index] === "--") index += 1;
-    else if (tokens[index]?.startsWith("-")) return null;
-  } else if (wrapper === "exec") {
-    let needsName = false;
-    while (index < tokens.length) {
-      const indexAfterRedirection = indexAfterShellRedirection(tokens, index, redirections);
-      if (indexAfterRedirection !== null) {
-        if (indexAfterRedirection > tokens.length) return null;
-        index = indexAfterRedirection;
-        continue;
-      }
-      if (needsName) {
-        needsName = false;
-        index += 1;
-        continue;
-      }
-      const option = tokens[index]!;
-      if (option === "--") {
-        index += 1;
-        break;
-      }
-      if (/^-[cl]*a$/u.test(option)) {
-        needsName = true;
-        index += 1;
-        continue;
-      }
-      if (/^-[cl]*a.+/u.test(option) || /^-[cl]+$/u.test(option)) {
-        index += 1;
-        continue;
-      }
-      if (option.startsWith("-") && option !== "-") return null;
-      break;
-    }
+  const targetIndex = shellWrapperTarget(wrapper, tokens, start, skipRedirections);
+  if (targetIndex === "lookup") {
+    return remainingCommand
+      ? commandProgramNameInternal(
+          remainingCommand,
+          depth,
+          "shell",
+          segmentsRemaining - 1,
+          separator === "||",
+        )
+      : null;
   }
-
-  const targetIndex = skipRedirections(index);
   if (targetIndex === null) return null;
   const target = tokens[targetIndex];
   if (target === undefined) return null;
-  if (isShellAssignmentToken(target)) return null;
+  if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/u.test(target)) return null;
 
   const wrappedProgram = commandProgramNameInternal(
     serializeShellTokens(tokens, targetIndex, redirections),
     depth + 1,
     wrapper === "exec" ? "exec" : "shell",
     segmentsRemaining,
-    false,
-    posixScript,
   );
   if (wrappedProgram !== null) return programForSegment(wrappedProgram, remainingCommand);
 
@@ -1838,7 +1477,6 @@ function wrappedShellCommandProgramName(
       "shell",
       segmentsRemaining - 1,
       separator === "||",
-      posixScript,
     );
   }
   return null;
@@ -1850,7 +1488,6 @@ function parseCommandProgramName(
   context: CommandProgramContext,
   segmentsRemaining: number,
   afterOrGuard = false,
-  posixScript = false,
 ): CommandProgram {
   if (depth >= 8 || segmentsRemaining <= 0) return null;
   const commandWithoutComments = commandWithoutLeadingShellComments(command);
@@ -1866,12 +1503,12 @@ function parseCommandProgramName(
   // `&&` and `||` inside a `[[ ... ]]` expression are not top-level command
   // separators. Keep the label conservative instead of scanning the test body.
   if (commandWithoutComments.startsWith("[[")) return null;
-  const commandSplit = splitFirstShellCommand(commandWithoutComments, posixScript);
+  const commandSplit = splitFirstShellCommand(commandWithoutComments);
   // An unquoted leading `!` negates the pipeline, flipping which `&&`/`||` branch runs next,
   // so label only the negated command and never a later one.
   const negatedCommand = /^\s*!\s+(\S[\s\S]*)$/u.exec(commandSplit.firstCommand)?.[1];
   if (context === "shell" && negatedCommand) {
-    return commandProgramNameInternal(negatedCommand, depth + 1, "shell", 1, false, posixScript);
+    return commandProgramNameInternal(negatedCommand, depth + 1, "shell", 1);
   }
   if (/^@["'](?:\r?\n)/u.test(commandSplit.firstCommand.trimStart())) {
     return commandSplit.remainingCommand
@@ -1880,8 +1517,6 @@ function parseCommandProgramName(
           depth,
           "shell",
           segmentsRemaining - 1,
-          false,
-          posixScript,
         )
       : null;
   }
@@ -1918,8 +1553,6 @@ function parseCommandProgramName(
           depth,
           context,
           segmentsRemaining - 1,
-          false,
-          posixScript,
         )
       : null;
   }
@@ -1939,7 +1572,7 @@ function parseCommandProgramName(
       index = indexAfterRedirection;
       continue;
     }
-    if (isShellAssignmentToken(token)) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(token)) {
       sawAssignment = true;
       index += 1;
       continue;
@@ -1951,8 +1584,6 @@ function parseCommandProgramName(
             depth,
             executionContext,
             segmentsRemaining - 1,
-            false,
-            posixScript,
           )
         : null;
     }
@@ -1972,7 +1603,6 @@ function parseCommandProgramName(
             "shell",
             segmentsRemaining - 1,
             commandSplit.separator === "||",
-            posixScript,
           )
         : null;
     }
@@ -1990,100 +1620,18 @@ function parseCommandProgramName(
       continue;
     }
     if (wrapper !== null && token.startsWith("-")) {
-      if (wrapper === "env" && (token === "-S" || token === "--split-string")) {
-        const splitCommand = tokens[index + 1];
-        return splitCommand
-          ? commandProgramNameInternal(
-              splitCommand,
-              depth + 1,
-              executionContext,
-              segmentsRemaining,
-              false,
-              posixScript,
-            )
-          : null;
-      }
-      if (wrapper === "env" && token.startsWith("--split-string=")) {
-        return commandProgramNameInternal(
-          token.slice("--split-string=".length),
-          depth + 1,
-          executionContext,
-          segmentsRemaining,
-          false,
-          posixScript,
-        );
-      }
-      if (
-        wrapper === "sudo" &&
-        (token === "--preserve-env" || token.startsWith("--preserve-env="))
-      ) {
-        index += 1;
-        continue;
-      }
-      if (COMMAND_WRAPPER_OPTIONS_WITH_VALUE[wrapper].has(token)) {
-        if (tokens[index + 1] === undefined) return null;
-        index += 2;
-        continue;
-      }
-      if (COMMAND_WRAPPER_FLAGS[wrapper].has(token)) {
-        index += 1;
-        continue;
-      }
-      const equalsIndex = token.indexOf("=");
-      if (token.startsWith("--") && equalsIndex > 2) {
-        if (!COMMAND_WRAPPER_OPTIONS_WITH_VALUE[wrapper].has(token.slice(0, equalsIndex))) {
-          return null;
-        }
-        index += 1;
-        continue;
-      }
-      if (/^-[A-Za-z].+/.test(token) && !token.startsWith("--")) {
-        let consumesNextToken = false;
-        for (const [optionIndex, option] of token.slice(1).split("").entries()) {
-          const shortOption = `-${option}`;
-          if (wrapper === "env" && shortOption === "-S") {
-            if (optionIndex === token.length - 2) {
-              const splitCommand = tokens[index + 1];
-              return splitCommand
-                ? commandProgramNameInternal(
-                    splitCommand,
-                    depth + 1,
-                    executionContext,
-                    segmentsRemaining,
-                    false,
-                    posixScript,
-                  )
-                : null;
-            }
-            // An attached payload such as -S"FOO=1" can be followed by the program itself.
-            const payloadProgram = commandProgramNameInternal(
-              token.slice(optionIndex + 2),
-              depth + 1,
-              executionContext,
-              segmentsRemaining,
-              false,
-              posixScript,
-            );
-            if (payloadProgram !== null) return payloadProgram;
-            break;
-          }
-          if (COMMAND_WRAPPER_OPTIONS_WITH_VALUE[wrapper].has(shortOption)) {
-            consumesNextToken = optionIndex === token.length - 2;
-            break;
-          }
-          if (!COMMAND_WRAPPER_FLAGS[wrapper].has(shortOption)) return null;
-        }
-        if (consumesNextToken && tokens[index + 1] === undefined) return null;
-        index += consumesNextToken ? 2 : 1;
-        continue;
-      }
-      return null;
+      const option = wrapperOption(wrapper, token, tokens[index + 1]);
+      if (option === null) return null;
+      if (typeof option === "string")
+        return commandProgramNameInternal(option, depth + 1, executionContext, segmentsRemaining);
+      index += option;
+      continue;
     }
     const shellProgram = tokenProgram?.replace(/\.exe$/i, "").toLowerCase();
     if (shellProgram && SHELL_PROGRAMS.has(shellProgram)) {
-      const argument = shellCommandArgument(shellProgram, tokens, index + 1);
-      if (argument !== null) {
-        const script = typeof argument === "number" ? tokens[argument] : argument[1];
+      const argument = shellInvocation(shellProgram, tokens, index + 1);
+      if (argument.index !== null) {
+        const script = tokens[argument.index]?.slice(argument.offset);
         if (!script) return null;
         const program = shellPayloadProgram(
           shellProgram === "fish" ? "fish" : "posix",
@@ -2125,22 +1673,17 @@ function parseCommandProgramName(
       if (tokens[index]?.startsWith("-")) return null;
       continue;
     }
-    const scriptPayload =
-      isUnqualifiedToken && tokenProgram === "script" ? scriptWrappedCommand(tokens, index) : null;
-    if (typeof scriptPayload === "string") {
-      const program = shellPayloadProgram("posix", scriptPayload, depth, segmentsRemaining);
-      if (program !== null) return programForSegment(program, commandSplit.remainingCommand);
-    }
-    if (isUnqualifiedToken && tokenProgram) {
-      const targetIndex = transparentWrapperCommandIndex(tokenProgram, tokens, index);
-      if (targetIndex !== null) {
+    if (tokenProgram) {
+      const targetIndex = wrappedCommand(tokenProgram, tokens, index);
+      if (typeof targetIndex === "string") {
+        const program = shellPayloadProgram("posix", targetIndex, depth, segmentsRemaining);
+        if (program !== null) return programForSegment(program, commandSplit.remainingCommand);
+      } else if (targetIndex !== null) {
         const wrappedProgram = commandProgramNameInternal(
           serializeShellTokens(tokens, targetIndex, redirections),
           depth + 1,
           "exec",
           segmentsRemaining,
-          false,
-          posixScript,
         );
         if (wrappedProgram !== null) {
           return programForSegment(wrappedProgram, commandSplit.remainingCommand);
@@ -2158,7 +1701,6 @@ function parseCommandProgramName(
         commandSplit.separator,
         segmentsRemaining,
         afterOrGuard,
-        posixScript,
       );
     }
     if (
@@ -2189,7 +1731,6 @@ function parseCommandProgramName(
         "shell",
         segmentsRemaining - 1,
         tokenProgram !== "false" && commandSplit.separator === "||",
-        posixScript,
       );
     }
     if (
@@ -2204,8 +1745,6 @@ function parseCommandProgramName(
         depth,
         "shell",
         segmentsRemaining - 1,
-        false,
-        posixScript,
       );
     }
     if (
@@ -2218,6 +1757,21 @@ function parseCommandProgramName(
     ) {
       return null;
     }
+    if (
+      LEAD_IN_PROGRAMS.has(tokenProgram.toLowerCase()) &&
+      // `echo … > file` writes something, so it keeps its own label.
+      (tokenProgram === "mkdir" || redirections.size === 0) &&
+      commandSplit.remainingCommand &&
+      !commandSplit.separator?.startsWith("|")
+    ) {
+      const next = commandProgramNameInternal(
+        commandSplit.remainingCommand,
+        depth,
+        "shell",
+        segmentsRemaining - 1,
+      );
+      if (typeof next === "string" && !LEAD_IN_PROGRAMS.has(next.toLowerCase())) return next;
+    }
     return programForSegment(tokenProgram, commandSplit.remainingCommand);
   }
 
@@ -2229,7 +1783,6 @@ function parseCommandProgramName(
       executionContext,
       segmentsRemaining - 1,
       executionContext === "shell" && commandSplit.separator === "||",
-      posixScript,
     );
   }
   return null;
@@ -2241,40 +1794,21 @@ function commandProgramNameInternal(
   context: CommandProgramContext,
   segmentsRemaining = MAX_COMMAND_SEGMENTS,
   afterOrGuard = false,
-  posixScript = false,
 ): CommandProgram {
   if (segmentsRemaining <= 0) return null;
   const calledProgram = powerShellCallOperatorProgramName(command);
   if (calledProgram !== undefined) return calledProgram;
   return (
-    parseCommandProgramName(
-      command,
-      depth,
-      context,
-      segmentsRemaining,
-      afterOrGuard,
-      posixScript,
-    ) ?? (context === "shell" ? literalCommandAliasProgramName(command) : null)
+    parseCommandProgramName(command, depth, context, segmentsRemaining, afterOrGuard) ??
+    (context === "shell" ? literalCommandAliasProgramName(command) : null)
   );
 }
 
-/** `shell` is the dialect the tool reported for a bare command; leave it out when unknown. */
-export function commandProgramName(
-  command: string,
-  windowsHost = false,
-  shell?: "posix",
-): string | null {
+export function commandProgramName(command: string, windowsHost = false): string | null {
   const previous = payloadShell;
   payloadShell = windowsHost ? "windows" : null;
   try {
-    const program = commandProgramNameInternal(
-      command,
-      0,
-      "shell",
-      MAX_COMMAND_SEGMENTS,
-      false,
-      shell === "posix",
-    );
+    const program = commandProgramNameInternal(command, 0, "shell", MAX_COMMAND_SEGMENTS);
     return program === GENERIC_COMMAND ? null : program;
   } finally {
     payloadShell = previous;
@@ -2304,12 +1838,7 @@ function withoutShellWrapper(command: string): string {
   const split = splitFirstShellCommand(trimmed);
   if (split.remainingCommand !== null || split.separator !== null) return trimmed;
   const joined = trimmed.includes("\\\n") ? withoutShellLineContinuations(trimmed, false) : trimmed;
-  const substitutedTokens = new Set<number>();
-  let tokens = tokenizeShellCommand(joined, {
-    redirections: new Map(),
-    hasCommandSubstitution: false,
-    substitutedTokens,
-  });
+  let tokens = tokenizeShellCommand(joined);
   const executable = tokens?.[0]?.split(/[\\/]/u).at(-1)?.toLowerCase();
   const program = executable?.replace(/\.exe$/u, "");
   if (!tokens || !executable || !program) return trimmed;
@@ -2326,18 +1855,13 @@ function withoutShellWrapper(command: string): string {
       tokens = [...tokens.slice(0, index), "/c", option.slice(2), ...tokens.slice(index + 1)];
     }
   }
-  const argument = SHELL_PROGRAMS.has(program)
-    ? shellCommandArgument(program, tokens, 1)
-    : WINDOWS_SHELL_PROGRAMS.has(executable)
-      ? windowsShellScriptIndex(program, tokens)
-      : null;
-  const [index, script] =
-    typeof argument === "number" ? ([argument, tokens[argument]] as const) : (argument ?? []);
+  const shell = SHELL_PROGRAMS.has(program) ? shellInvocation(program, tokens, 1) : null;
+  const index =
+    shell?.index ??
+    (WINDOWS_SHELL_PROGRAMS.has(executable) ? windowsShellScriptIndex(program, tokens) : null);
+  const script = index === null ? undefined : tokens[index]?.slice(shell?.offset ?? 0);
   // Positional arguments can affect the script; keep those invocations intact.
-  if (index !== tokens.length - 1) return trimmed;
-  // The outer shell does not reparse a substitution's output as a script.
-  if (SHELL_PROGRAMS.has(program) && substitutedTokens.has(index)) return trimmed;
-  return script?.trim() || trimmed;
+  return index === tokens.length - 1 ? script?.trim() || trimmed : trimmed;
 }
 
 function windowsShellScriptIndex(shell: string, tokens: ReadonlyArray<string>): number | null {

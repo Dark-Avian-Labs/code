@@ -1,13 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { describe, it, assert } from "@effect/vitest";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  ProviderDriverKind,
-  ProviderInstanceId,
   type ServerProvider,
   type ServerProviderUpdateState,
-} from "@t3tools/contracts";
-import { ServerProviderUpdateError } from "@t3tools/contracts";
+  ServerProviderUpdateError,
+} from "@t3tools/contracts/server";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -23,8 +22,10 @@ import * as Sink from "effect/Sink";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -220,7 +221,6 @@ function makeRegistry(
       getProviders: Ref.get(providersRef),
       refresh: () => Ref.get(providersRef),
       refreshInstance: () => Ref.get(providersRef),
-      retryFailedAndRefresh: () => Ref.get(providersRef),
       reloadSecretsAndRefresh: () => Ref.get(providersRef),
       rebuildMissingAndRefresh: Ref.get(providersRef),
       applySecretAndRefresh: () => Ref.get(providersRef),
@@ -384,7 +384,7 @@ describe("providerMaintenanceRunner", () => {
         Ref.getAndUpdate(eligibilityReads, (reads) => reads + 1),
         Ref.get(busyFromRead),
       ]).pipe(Effect.map(([busy, read, busyFrom]) => busy || read >= busyFrom));
-      const sweep = ProviderAutoUpdate.sweep(machineBusy, new Map()).pipe(
+      const sweep = ProviderAutoUpdate.sweep(machineBusy).pipe(
         Effect.provideService(ProviderRegistry.ProviderRegistry, registry),
         Effect.provideService(ProviderMaintenanceRunner.ProviderMaintenanceRunner, runner),
       );
@@ -494,6 +494,46 @@ describe("providerMaintenanceRunner", () => {
     );
   });
 
+  it.effect("a release's one-day wait survives a server restart", () => {
+    const installed: string[] = [];
+    return Effect.gen(function* () {
+      const { registry } = yield* makeRegistry({
+        ...baseNativeCliProvider,
+        versionAdvisory: createProviderVersionAdvisory({
+          driver: NATIVE_CLI_DRIVER,
+          currentVersion: baseNativeCliProvider.version,
+          latestVersion: "1.0.0",
+          maintenanceCapabilities: lifecycleFor(NATIVE_CLI_DRIVER),
+        }),
+      });
+      const runner = yield* makeTestRunner(registry);
+      // A sweep keeps nothing in memory, so each one stands for a newly started server's first.
+      const firstSweepAfterStart = ProviderAutoUpdate.sweep(Effect.succeed(false)).pipe(
+        Effect.provideService(ProviderRegistry.ProviderRegistry, registry),
+        Effect.provideService(ProviderMaintenanceRunner.ProviderMaintenanceRunner, runner),
+      );
+      yield* firstSweepAfterStart;
+      assert.deepStrictEqual(installed, []);
+      yield* TestClock.adjust("1 day");
+      yield* firstSweepAfterStart;
+      assert.deepStrictEqual(installed, ["native-agent"]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          Settings.ServerSettingsService.layerTest({ autoUpdateProviders: true }),
+          ProviderInstallationGate.layer,
+          layerNonWindowsPlatform,
+          layerLatestVersionHttpClient("1.0.0"),
+          layerMockSpawner((command) => {
+            installed.push(command);
+            return { stdout: "updated" };
+          }),
+        ),
+      ),
+    );
+  });
+
   it.effect("a work lease shows as machine work until it is released", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -516,9 +556,9 @@ describe("providerMaintenanceRunner", () => {
     Effect.gen(function* () {
       const appDir = "/tmp/.mount_T3-CodXXXX";
       const runtime = {
-        APPIMAGE: "/home/ada/T3-Code.AppImage",
+        APPIMAGE: "/home/ada/DAL-Code.AppImage",
         APPDIR: appDir,
-        ARGV0: "/home/ada/T3-Code.AppImage",
+        ARGV0: "/home/ada/DAL-Code.AppImage",
         OWD: "/home/ada",
         LD_LIBRARY_PATH: `${appDir}/usr/lib`,
       };
@@ -1631,30 +1671,22 @@ it.effect("fails a manual update and drops an auto-update when provider work sta
       .pipe(Effect.forkScoped);
     yield* Deferred.await(workStarted);
 
-    // Auto-update drops silently and restores prior state.
-    const autoFiber = yield* updater
-      .updateProvider({ provider: CODEX_DRIVER, dropIfBusy: true })
-      .pipe(Effect.forkScoped);
-    yield* Deferred.await(waitingForDrain);
-    yield* Effect.yieldNow;
-    yield* TestClock.adjust("5 seconds");
-    const autoResult = yield* Fiber.join(autoFiber);
-    assert.isUndefined(autoResult.providers[0]?.updateState);
+    const runBusy = (dropIfBusy: boolean) =>
+      Effect.gen(function* () {
+        waitingForDrain = Deferred.makeUnsafe<void>();
+        const fiber = yield* updater
+          .updateProvider({ provider: CODEX_DRIVER, dropIfBusy })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(waitingForDrain);
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("5 seconds");
+        return yield* Fiber.join(fiber);
+      });
 
-    // Manual update fails with an actionable busy message without running the installer.
-    waitingForDrain = Deferred.makeUnsafe<void>();
-    const manualFiber = yield* updater
-      .updateProvider({ provider: CODEX_DRIVER })
-      .pipe(Effect.forkScoped);
-    yield* Deferred.await(waitingForDrain);
-    yield* Effect.yieldNow;
-    yield* TestClock.adjust("5 seconds");
-    const manualResult = yield* Fiber.join(manualFiber);
-    assert.strictEqual(manualResult.providers[0]?.updateState?.status, "failed");
-    assert.match(
-      manualResult.providers[0]?.updateState?.message ?? "",
-      /Active turns or a running server/,
-    );
+    assert.isUndefined((yield* runBusy(true)).providers[0]?.updateState);
+    const manual = (yield* runBusy(false)).providers[0]?.updateState;
+    assert.strictEqual(manual?.status, "failed");
+    assert.match(manual?.message ?? "", /Active turns or a running server/);
     assert.deepStrictEqual(calls, []);
 
     yield* Deferred.succeed(releaseWork, undefined);

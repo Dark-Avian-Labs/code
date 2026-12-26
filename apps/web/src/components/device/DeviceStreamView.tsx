@@ -1,6 +1,8 @@
-import type { DevicePlatform, EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DevicePlatform } from "@t3tools/contracts/device";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { T, useGT, useMessages } from "gt-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -37,17 +39,8 @@ const NO_AX_ATOM = Atom.make(AsyncResult.initial<ReadonlyArray<DeviceAxElement>,
 );
 const CONTROLS_RAIL_WIDTH = 56;
 
-function screenAspect(
-  platform: DevicePlatform,
-  screen: DeviceScreenSize | null,
-  deviceName: string,
-): number {
+function screenAspect(platform: DevicePlatform, screen: DeviceScreenSize | null): number {
   if (!screen) return platform === "ios" ? 9 / 19.5 : 9 / 20;
-  // A Duo panel reports the inner or outer display; the flat view keeps the inner shape.
-  if (deviceModel(platform, deviceName)?.id === "iphone-duo") {
-    const inner = Math.max(screen.width, screen.height) / Math.min(screen.width, screen.height);
-    if (inner < 1.2) return 466 / 678;
-  }
   const landscape =
     screen.orientation === "landscape_left" || screen.orientation === "landscape_right";
   const w = landscape
@@ -97,8 +90,6 @@ export function DeviceStreamView(props: {
   readonly platform: DevicePlatform;
   readonly deviceId: string;
   readonly deviceName?: string;
-  /** Hardware product name, which picks the 3D body when the simulator was renamed. */
-  readonly deviceModel?: string | undefined;
   readonly deviceDescription?: string;
   readonly visible: boolean;
   readonly hostId: string;
@@ -110,8 +101,7 @@ export function DeviceStreamView(props: {
   /** The host serves only serve-sim's stream and input socket (Simlock). */
   readonly serveSimOnly?: boolean;
 }) {
-  const hardwareName = props.deviceModel ?? props.deviceName ?? "";
-  const model = deviceModel(props.platform, hardwareName);
+  const model = deviceModel(props.platform, props.deviceName ?? "");
   const isDuo = model?.id === "iphone-duo";
   const gt = useGT();
   // The Duo's fold and stand controls exist only in 3D view, so it still opens there.
@@ -164,7 +154,7 @@ export function DeviceStreamView(props: {
     return () => canvas.remove();
   };
 
-  const aspect = screenAspect(props.platform, screen, props.deviceName ?? "");
+  const aspect = screenAspect(props.platform, screen);
 
   const retainingFrame =
     status === "connecting" && hasFrame && inputState.connected && screen !== null;
@@ -261,7 +251,7 @@ export function DeviceStreamView(props: {
             ? gt`Turn off accessibility frames to use 3D`
             : null;
 
-  const keyboardSource = deviceKeyboard(props.platform, hardwareName);
+  const keyboardSource = deviceKeyboard(props.platform, props.deviceName ?? "");
   const resetView = () => {
     if (!isDuo) {
       const orientation = keyboardAttached ? "landscape_right" : "portrait";
@@ -271,14 +261,14 @@ export function DeviceStreamView(props: {
   };
   const profile = resolveDeviceShape({
     platform: props.platform,
-    name: hardwareName,
+    name: props.deviceName ?? "",
     portraitAspect: Math.min(aspect, 1 / aspect),
   });
 
   return (
     <div
       className={cn(
-        "relative flex size-full min-h-0 min-w-0",
+        "relative flex size-full min-h-0 min-w-0 rounded-[inherit]",
         props.allowPhoneView ? "bg-background" : "bg-black/90",
       )}
     >
@@ -341,9 +331,9 @@ export function DeviceStreamView(props: {
       <div
         ref={hostRef}
         className={cn(
-          "relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden outline-none",
+          "relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden rounded-[inherit] outline-none",
           // Overlay so the ring paints above the stream canvas.
-          "after:pointer-events-none after:absolute after:inset-0 after:z-10 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring",
+          "after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-[inherit] focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring",
           controlsInset && "pr-14",
         )}
         tabIndex={0}
@@ -458,7 +448,7 @@ export function DeviceStreamView(props: {
         ) : session && showPhone ? (
           <DevicePhoneViewport
             profile={profile}
-            model={model}
+            model={deviceModel(props.platform, props.deviceName ?? "")}
             accessory={keyboardAttached ? keyboardSource : null}
             source={session.canvas}
             onFrameListener={session.setFrameListener}

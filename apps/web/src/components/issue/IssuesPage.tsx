@@ -3,6 +3,7 @@ import {
   applyIssueContinuations,
   groupIssues,
   holdIssuePages,
+  issueCursorsForHost,
   issueMoreFailureForHost,
   issueFilterScopes,
   issueTrackerKey,
@@ -12,8 +13,8 @@ import {
 import { issueTrackerDetailText } from "@t3tools/client-runtime/state/issue-trackers";
 import { issueEntryKey } from "@t3tools/client-runtime/state/issues";
 import { leftOutEnvironmentIds } from "@t3tools/client-runtime/state/workspace";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   IssueInvolvement,
   IssueListCursors,
   IssueListInput,
@@ -21,9 +22,8 @@ import type {
   IssueListState,
   IssueTrackerKind,
   IssueTrackerSummary,
-  ProjectId,
-} from "@t3tools/contracts";
-import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+} from "@t3tools/contracts/issue";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import {
   ArrowDownUpIcon,
   AtSignIcon,
@@ -36,7 +36,7 @@ import {
   UserCheckIcon,
   UsersIcon,
 } from "lucide-react";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
 import {
   Fragment,
@@ -107,6 +107,7 @@ import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { usePanelAnimationSettings, usePanelPresence } from "~/panelAnimations";
 import {
   ISSUES_PANEL_REF,
+  isRightPanelOpen,
   selectActiveRightPanelSurface,
   selectSelectedRightPanelSurface,
   selectThreadRightPanelState,
@@ -119,6 +120,7 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import { useProjects } from "~/state/entities";
 import { useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
+import { readPagePanelRef } from "~/state/pagePanel";
 import { environmentSummaries } from "~/state/presentation";
 import { useDebouncedValue } from "~/state/queries";
 import { primaryServerKeybindingsAtom } from "~/state/server";
@@ -167,6 +169,7 @@ function getShortcutContext() {
     terminalOpen: false,
     previewFocus: false,
     previewOpen: false,
+    rightPanelOpen: isRightPanelOpen(readPagePanelRef("/issues")),
     modelPickerOpen: false,
     isWeb: !isElectron,
     isDesktop: isElectron,
@@ -223,9 +226,7 @@ export function IssuesPage() {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
 
   const capableEnvironments = environments.filter(
-    (environment) =>
-      environment.entry.enabled &&
-      environment.serverConfig?.environment.capabilities.issues === true,
+    (environment) => environment.serverConfig?.environment.capabilities.issues === true,
   );
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
   const filterProjects = issueFilterProjects(
@@ -264,13 +265,28 @@ export function IssuesPage() {
     connections.filter((connection) => targetIds.has(connection.environmentId)),
   );
   const targets = eligibleTargets.filter((target) => !leftOut.has(target.environmentId));
-  const list = useIssueList(targets);
+  const read = useIssueList(targets);
+  // A saved list settles while its machine connects. It counts as loading then, as without one, but
+  // not once connecting has failed before the first answer: a machine that is down holds up no other.
+  const list = {
+    ...read,
+    isPending:
+      read.isPending ||
+      read.answers.some(([environmentId, answer]) =>
+        connections.some(
+          (each) =>
+            each.environmentId === environmentId &&
+            (each.connectionState === "connecting" || each.connectionState === "reconnecting") &&
+            (each.connectionError === null || !("saved" in answer)),
+        ),
+      ),
+  };
   // Refreshing a list still loading would cancel it and start over, losing the scopes already read.
   useLiveRefresh(
     () => {
       if (!list.isPending) list.reload();
     },
-    { key: "issues-list" },
+    { key: JSON.stringify(targets) },
   );
 
   const [pagesAtom] = useState(() =>
@@ -312,12 +328,9 @@ export function IssuesPage() {
   });
   const [loadingMore, setLoadingMore] = useState<string | null>(null);
   // One tracker group's button carries on that tracker's scopes only.
-  const loadMore = async (
-    environmentId: EnvironmentId,
-    host: string,
-    cursors: IssueListCursors,
-  ) => {
+  const loadMore = async (environmentId: EnvironmentId, host: string) => {
     const page = held.get(environmentId);
+    const cursors = page ? issueCursorsForHost(page.nextCursors, host) : {};
     if (!page || page.rereading || Object.keys(cursors).length === 0 || loadingMore !== null)
       return;
     setLoadingMore(`${environmentId} ${host}`);
@@ -386,7 +399,10 @@ export function IssuesPage() {
     resolve,
   );
 
-  const updateSearch = (patch: { [Key in keyof IssuesSearch]?: IssuesSearch[Key] | undefined }) => {
+  const updateSearch = (
+    patch: { [Key in keyof IssuesSearch]?: IssuesSearch[Key] | undefined },
+    options?: { readonly replace: boolean },
+  ) => {
     const merged = { ...search, ...patch };
     const next: IssuesSearch = {
       who: merged.who ?? search.who,
@@ -407,8 +423,10 @@ export function IssuesPage() {
       ...(merged.key ? { key: merged.key } : {}),
     };
     writeIssueListPreferences(issueListPreferences(next));
-    void navigate({ search: next });
+    void navigate({ search: next, ...options });
   };
+  // Typing must not add a history entry per character.
+  const updateQuery = (q: string) => updateSearch({ q: q || undefined }, { replace: true });
   const clearedSelection = {
     selectedEnvironmentId: undefined,
     selectedProjectId: undefined,
@@ -426,16 +444,10 @@ export function IssuesPage() {
   const selectedSurface = useRightPanelStore((state) =>
     selectSelectedRightPanelSurface(state.byThreadKey, rightPanelRef),
   );
-  const isPanelSurfaceEligible = (
-    surface: RightPanelSurface,
-  ): surface is Extract<RightPanelSurface, { kind: "issue" | "pull-request" }> =>
-    (surface.kind === "issue" || surface.kind === "pull-request") &&
-    (surface.environmentId === undefined ||
-      capableEnvironments.some(
-        (environment) => environment.environmentId === surface.environmentId,
-      ));
   const panelSurface =
-    selectedSurface && isPanelSurfaceEligible(selectedSurface) ? selectedSurface : null;
+    selectedSurface?.kind === "issue" || selectedSurface?.kind === "pull-request"
+      ? selectedSurface
+      : null;
   const { active: panelAnimationsActive, durationMs } = usePanelAnimationSettings();
   const presenceValue = { activeSurface: panelSurface, surfaces: rightPanelState.surfaces };
   const presence = usePanelPresence(
@@ -486,7 +498,9 @@ export function IssuesPage() {
       group.rows.some(
         (row) =>
           row.environmentId === target.environmentId &&
-          issueEntryKey(row) === issueEntryKey(target),
+          issueEntryKey(row) === issueEntryKey(target) &&
+          // The issue of a saved row can be closed since, so the row loads nothing ahead.
+          !("saved" in (held.get(row.environmentId)?.answer ?? {})),
       ),
     ),
   );
@@ -507,17 +521,17 @@ export function IssuesPage() {
   const urlNamedIssueRef = useRef(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors the URL-linked issue into the right panel store, hiding it when history clears the selection
   useEffect(() => {
+    const wasNamed = urlNamedIssueRef.current;
+    urlNamedIssueRef.current = false;
+    if (rightPanelRef === null) return;
     if (!search.tracker || !search.scope || !search.key || !search.selectedProjectId) {
-      if (!urlNamedIssueRef.current) return;
-      urlNamedIssueRef.current = false;
-      // Back still hides the saved issue when every Issues environment is off.
+      // Back past the first selection: hide the issue, keeping its tab and any open pull request.
       const store = useRightPanelStore.getState();
-      const active = selectActiveRightPanelSurface(store.byThreadKey, ISSUES_PANEL_REF);
-      if (active?.kind === "issue") store.close(ISSUES_PANEL_REF);
+      const active = selectActiveRightPanelSurface(store.byThreadKey, rightPanelRef);
+      if (wasNamed && active?.kind === "issue") store.close(rightPanelRef);
       return;
     }
     urlNamedIssueRef.current = true;
-    if (rightPanelRef === null) return;
     useRightPanelStore.getState().openIssue(rightPanelRef, {
       ...(search.selectedEnvironmentId === undefined
         ? {}
@@ -543,7 +557,6 @@ export function IssuesPage() {
     useRightPanelStore.getState().closeSurfaces(
       rightPanelRef,
       surfaces.map((surface) => surface.id),
-      isPanelSurfaceEligible,
     );
     selectSurfaceInUrl(
       selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, rightPanelRef),
@@ -572,7 +585,7 @@ export function IssuesPage() {
   const onRightPanelKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || isCommandPaletteOpen() || panelSurface === null) return;
     const command = resolveShortcutCommand(event, keybindings, {
-      context: { ...getShortcutContext(), rightPanelOpen: rightPanelState.isOpen },
+      context: getShortcutContext(),
     });
     if (command === "thread.copyReference") {
       const target = readActiveCopyTarget();
@@ -607,13 +620,16 @@ export function IssuesPage() {
 
   const listBody: ReactNode = !issuesSupported ? (
     <PullRequestsUnavailableState
+      icon={<IssueGlyph.issue />}
       title={gt`Issues unavailable`}
       error={gt`Update this environment's DAL Code server to browse issues.`}
     />
-  ) : noneAnswered && list.isPending ? (
+  ) : noneAnswered && list.awaitingFirstAnswer ? (
     <PullRequestListGhost ariaLabel={gt`Loading issues`} />
   ) : noneAnswered && list.error ? (
     <PullRequestsUnavailableState
+      icon={<IssueGlyph.issue />}
+      title={gt`Could not load issues`}
       error={list.error}
       onRetry={list.retry}
       refreshing={list.isPending}
@@ -697,21 +713,6 @@ export function IssuesPage() {
                 className="px-3 text-xs text-destructive"
               >
                 {error.projectTitle}: {error.message}
-                {error.reason === "unauthenticated" ? (
-                  <>
-                    {" "}
-                    <Link
-                      to="/settings/source-control"
-                      search={{ machine: error.environmentId }}
-                      className="underline underline-offset-2"
-                    >
-                      {gt`Open settings`}
-                      {capableEnvironments.length > 1 && environmentLabels.has(error.environmentId)
-                        ? ` · ${environmentLabels.get(error.environmentId)}`
-                        : null}
-                    </Link>
-                  </>
-                ) : null}
               </p>
             ))}
             {group.tracker.configured && group.rows.length === 0 && group.errors.length === 0 ? (
@@ -729,7 +730,6 @@ export function IssuesPage() {
                   {index > 0 ? <Separator /> : null}
                   <IssueRow
                     entry={row}
-                    deferDecorations={group.rows.length > 100}
                     selected={row === panelListEntry}
                     showScope={showScope}
                     showTracker={showTracker}
@@ -755,13 +755,7 @@ export function IssuesPage() {
                     variant="ghost-muted"
                     className="self-start"
                     disabled={loadingMore !== null}
-                    onClick={() =>
-                      void loadMore(
-                        environmentId,
-                        group.tracker.host,
-                        group.moreCursors.get(environmentId) ?? {},
-                      )
-                    }
+                    onClick={() => void loadMore(environmentId, group.tracker.host)}
                   >
                     {loadingMore === `${environmentId} ${group.tracker.host}` ? (
                       <T>Loading…</T>
@@ -836,8 +830,8 @@ export function IssuesPage() {
                       (search.q ?? "") !== debouncedQuery ||
                       (debouncedQuery.length > 0 && list.isPending)
                     }
-                    onChange={(q) => updateSearch({ q: q || undefined })}
-                    onSubmit={(q) => updateSearch({ q: q || undefined })}
+                    onChange={updateQuery}
+                    onSubmit={updateQuery}
                   />
                 </div>
                 <PullRequestCompactFilterMenu
@@ -910,9 +904,6 @@ export function IssuesPage() {
         {presence.present &&
         renderedSurface &&
         panelEnvironmentId !== null &&
-        capableEnvironments.some(
-          (environment) => environment.environmentId === panelEnvironmentId,
-        ) &&
         rightPanelRef !== null ? (
           <RightPanelTabs
             ref={rightPanelTabsRef}
@@ -922,7 +913,7 @@ export function IssuesPage() {
             getShortcutContext={getShortcutContext}
             widthStorageKey="t3code:issue-panel-width"
             defaultWidth={typeof window === "undefined" ? 640 : Math.floor(window.innerWidth / 2)}
-            surfaces={presence.value?.surfaces.filter(isPanelSurfaceEligible) ?? []}
+            surfaces={presence.value?.surfaces ?? []}
             environmentId={panelEnvironmentId}
             activeSurfaceId={renderedSurface.id}
             pendingSurfaceIds={EMPTY_SET}

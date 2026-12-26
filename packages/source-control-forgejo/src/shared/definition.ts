@@ -1,10 +1,9 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { canonicalRepositoryPath } from "@t3tools/shared/git";
 import {
   buildCommitUrl,
   changeRequestUrlBelow,
   type ChangeRequestHostIdentity,
-  defaultRepositorySelector,
   defineSourceControl,
   isChangeRequestAuthorityOfProject,
   isChangeRequestInProjectRepository,
@@ -15,7 +14,6 @@ import {
   repositoryUrlFromPagePath,
   projectChangeRequestHost,
   remoteWebOrigin,
-  type SourceControlMediaUrl,
 } from "@t3tools/source-control-core/shared/definition";
 import { icon } from "./icon.ts";
 
@@ -25,23 +23,16 @@ const CHANGE_REQUEST_REFERENCE =
 
 // Forgejo and Gitea run on any hostname, possibly mounted below a path.
 const CHANGE_REQUEST_PATH = /^\/([^/]+(?:\/[^/]+)+)\/pulls\/(\d+)(?:\/|$)/u;
-const COMMIT_PATH = /^\/([^/]+(?:\/[^/]+)+)\/commit\/([0-9a-f]+)\/?$/iu;
+// Forgejo reserves `-` as a repository name, and GitLab ends a project path with `/-/commit/`.
+const COMMIT_PATH =
+  /^\/([^/]+(?:\/[^/]+)*\/(?!-\/)[^/]+)\/(?:commit|pulls\/\d+\/commits)\/([0-9a-f]+)\/?$/iu;
 const ISSUE_PATH = /^\/([^/]+(?:\/[^/]+)+)\/issues\/(\d+)(?:\/|$)/u;
 const REPOSITORY_PAGE_PATH = /^\/([^/]+(?:\/[^/]+)+?)\/src\/(?:branch|tag|commit)\/[^/]/u;
-
-const ATTACHMENT_PATH =
-  /^\/attachments\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
+// Codeberg has no mount path, so a repository is exactly two segments here.
+const CODEBERG_PAGE_PATH =
+  /^\/(?!(?:org|user|-)\/)([^/]+\/[^/]+)\/(?:src|raw|blame|commits?|issues|pulls|compare|releases|tags|branches|labels|milestones|activity|actions|wiki)(?:\/|$)/u;
 
 const KIND = SourceControlProviderKind.make("forgejo");
-
-/** An upload, which a private repository serves only to a signed-in request. */
-function attachmentMediaUrl(url: URL): SourceControlMediaUrl | null {
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  const uuid = ATTACHMENT_PATH.exec(url.pathname)?.[1]?.toLowerCase();
-  return uuid === undefined
-    ? null
-    : { fetchUrl: `${url.origin}/attachments/${uuid}`, fileName: uuid, immutable: true };
-}
 
 function isForgejoHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
@@ -117,21 +108,21 @@ export const definition = defineSourceControl({
   // unless a Forgejo project on that host vouches for it.
   parseIssueUrl: (url, known) =>
     known || isForgejoHost(url.hostname) ? parseIssuePath(url, ISSUE_PATH) : null,
-  issueScope: (identity) =>
-    resolvedWebUrl(identity)?.pathname.replace(/^\/+|\/+$/g, "") ||
-    defaultRepositorySelector(identity),
   changeRequestUrlFromReferenceAutolink: () => null,
   commitUrl: (input) => buildCommitUrl(input, "commit"),
   parseCommitUrl: (url) => parseCommitPath(url, COMMIT_PATH),
   repositoryUrlFromPage: (url, known) => {
     // A mount path may itself contain `src/branch/`, so a `.git` path is always the clone URL.
     if (url.pathname.replace(/\/$/u, "").endsWith(".git")) return null;
-    const repositoryUrl = repositoryUrlFromPagePath(url, REPOSITORY_PAGE_PATH);
+    const route = url.hostname === "codeberg.org" ? CODEBERG_PAGE_PATH : REPOSITORY_PAGE_PATH;
+    const repositoryUrl = repositoryUrlFromPagePath(url, route);
     // Elsewhere the same path is a GitLab project nested under groups named `src` and `branch`.
     return repositoryUrl === null || known ? repositoryUrl : url.href;
   },
   changeRequestActions: new Set([
     "merge",
+    "ready",
+    "draft",
     "close",
     "reopen",
     "update-branch",
@@ -143,12 +134,11 @@ export const definition = defineSourceControl({
     repositoryUrl
       ? `git fetch '${repositoryUrl.replaceAll("'", "'\\''")}' ${changeRequestHeadRef(number)} && git checkout -B pulls/${number} FETCH_HEAD`
       : null,
-  // fj pr create prints no URL to link to the thread.
-  changeRequestCreateCommand: /\bgt\s+pr\s+(?:create|new)\b/u,
   // The archived tea also took `pull` for `pulls` and `m` for `merge`.
   changeRequestCloseCommand: /\b(?:tea\s+(?:pr|pulls?)|(?:fj|gt)\s+pr)\s+(?:merge|m|close)\b/u,
   authorProfileUrl: () => null,
   hardLineBreaks: true,
+  githubEmoji: true,
   // Forgejo refuses a change request review without a summary, even with inline comments.
   reviewSummaryRequired: (verdict) => verdict === "request-changes",
   checkoutCommandArgument: (input) => CHECKOUT_COMMAND.exec(input)?.[1]?.trim() ?? null,
@@ -176,8 +166,6 @@ export const definition = defineSourceControl({
     );
   },
   // A server mounted below a path serves only repositories under that mount.
-  // Forgejo runs on any host; the driver sends a token only to a server fj is signed in to.
-  mediaUrl: attachmentMediaUrl,
   canReadChangeRequestOnHost: (identity, link) => {
     const web = resolvedWebUrl(identity);
     if (!web) return isChangeRequestOnProjectHost(changeRequestHost(identity), identity, link);

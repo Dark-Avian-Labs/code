@@ -4,18 +4,20 @@ import {
   AuthMcpClientAccess,
   AuthMcpClientRegistration,
   AuthMcpRegistrationError,
+  mcpClientScopes,
+} from "@t3tools/contracts/auth";
+import {
   type EnvironmentCloudLinkStateResult,
   EnvironmentHttpApi,
-  MCP_PEER_LINK_SOFTWARE_ID,
-  mcpClientScopes,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentHttp";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
@@ -44,17 +46,6 @@ const PAGE_HEADERS = {
 const noStore = HttpEffect.appendPreResponseHandler((_request, response) =>
   Effect.succeed(
     HttpServerResponse.setHeaders(response, { "cache-control": "no-store", pragma: "no-cache" }),
-  ),
-);
-
-// RFC 6749 §5.2: invalid_client after an Authorization header attempt is a 401 with a challenge.
-const basicChallenge = HttpEffect.appendPreResponseHandler((_request, response) =>
-  Effect.succeed(
-    HttpServerResponse.setHeader(
-      HttpServerResponse.setStatus(response, 401),
-      "www-authenticate",
-      'Basic realm="t3code"',
-    ),
   ),
 );
 
@@ -145,7 +136,6 @@ export const layerWithLinkState = <E = never>(
             Effect.map((client) => ({
               client_id: client.clientId,
               client_name: client.name,
-              ...(client.peerLink ? ({ software_id: MCP_PEER_LINK_SOFTWARE_ID } as const) : {}),
               redirect_uris: client.redirectUris,
               grant_types: ["authorization_code" as const],
               response_types: ["code" as const],
@@ -228,15 +218,7 @@ export const layerWithLinkState = <E = never>(
         .handle("token", ({ payload, request }) =>
           Effect.gen(function* () {
             yield* noStore;
-            return yield* oauth
-              .exchangeCode({ request, urls: yield* requestUrls, token: payload })
-              .pipe(
-                Effect.tapError((error) =>
-                  error.error === "invalid_client" && request.headers.authorization !== undefined
-                    ? basicChallenge
-                    : Effect.void,
-                ),
-              );
+            return yield* oauth.exchangeCode({ request, urls: yield* requestUrls, token: payload });
           }),
         )
         .handle("revoke", ({ payload }) =>

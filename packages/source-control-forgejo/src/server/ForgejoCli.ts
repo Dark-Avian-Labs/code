@@ -12,17 +12,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Semaphore from "effect/Semaphore";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- fj storage paths use explicit Windows and POSIX layouts, independently of this process's platform.
 import * as NodePath from "node:path";
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpClientError,
-  HttpClientRequest,
-  type HttpClientResponse,
-} from "effect/http";
-import type * as Scope from "effect/Scope";
-import type { SourceControlMediaRequest } from "@t3tools/source-control-core/server/driver";
-import { ChildProcessSpawner } from "effect/process";
-import { VcsProcessExitError } from "@t3tools/contracts";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
@@ -35,6 +30,7 @@ const API_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const UNTRUSTED_CERTIFICATE_CODES = new Set([
   "DEPTH_ZERO_SELF_SIGNED_CERT",
   "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
   "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
   "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
 ]);
@@ -226,18 +222,8 @@ export class ForgejoCli extends Context.Service<
     readonly api: (
       input: ForgejoApiInput,
     ) => Effect.Effect<SourceControlHost.SourceControlProcessOutput, ForgejoCliError>;
-    /** Fetches an attachment the definition's `mediaUrl` claimed, signed in when fj is. */
-    readonly fetchMedia: (
-      request: SourceControlMediaRequest,
-    ) => Effect.Effect<
-      HttpClientResponse.HttpClientResponse | null,
-      HttpClientError.HttpClientError,
-      Scope.Scope
-    >;
   }
 >()("@t3tools/source-control-forgejo/server/ForgejoCli") {}
-
-const MAX_MEDIA_REDIRECTS = 3;
 
 export const NO_DEFAULT_GT_SERVER =
   "Several gt servers are signed in and gt's default server has no account. Choose one with `gt config set default_host <server-url>`.";
@@ -265,27 +251,15 @@ export const gtAccountArgs = (repository: Pick<ForgejoRepository, "login" | "bas
   ...(repository.login ? ["--user", repository.login] : []),
 ];
 
-export const normalizeForgejoHttpPathname = (pathname: string) =>
-  pathname
-    .replace(/%([0-9a-f]{2})/gi, (match, hex: string) => {
-      const ch = String.fromCharCode(Number.parseInt(hex, 16));
-      return /^[A-Za-z0-9\-._~]$/.test(ch) ? ch : match;
-    })
-    .replace(/^\/+|\/+$/g, "");
-
-export function parseForgejoRemote(value: string, stripCloneSuffix = true) {
+export function parseForgejoRemote(value: string) {
   if (/^(?:https?|ssh):\/\//i.test(value)) {
     try {
       const url = new URL(value);
-      const ssh = url.protocol === "ssh:";
-      const path = ssh
-        ? url.pathname.replace(/^\/+|\/+$/g, "")
-        : normalizeForgejoHttpPathname(url.pathname);
       return {
         host: url.host.toLowerCase(),
         hostname: url.hostname.toLowerCase(),
-        ssh,
-        path: stripCloneSuffix ? path.replace(/\.git$/, "") : path,
+        ssh: url.protocol === "ssh:",
+        path: url.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, ""),
       };
     } catch {
       return null;
@@ -303,9 +277,6 @@ export function parseForgejoRemote(value: string, stripCloneSuffix = true) {
     : null;
 }
 
-// gt treats `host` and `host:22` as the same SSH host.
-const withoutDefaultSshPort = (host: string) => host.replace(/^([^:]+|\[[^\]]*\]):22$/, "$1");
-
 export function matchForgejoLogin(
   logins: ReturnType<typeof parseForgejoLogins>,
   remote: NonNullable<ReturnType<typeof parseForgejoRemote>>,
@@ -316,13 +287,12 @@ export function matchForgejoLogin(
     ...new Map(
       logins
         .filter((login) => {
-          const url = parseForgejoRemote(login.url, false);
+          const url = parseForgejoRemote(login.url);
           if (!url) return false;
           if (requestedHost !== undefined && url.host !== requestedHost.toLowerCase()) return false;
-          const sshHost = login.ssh_host && withoutDefaultSshPort(login.ssh_host.toLowerCase());
           return remote.ssh
-            ? sshHost === withoutDefaultSshPort(remote.host) ||
-                sshHost === remote.hostname ||
+            ? login.ssh_host?.toLowerCase() === remote.host ||
+                login.ssh_host?.toLowerCase() === remote.hostname ||
                 url.hostname === remote.hostname
             : url.host === remote.host &&
                 ((hostOnly && !remote.path) ||
@@ -336,7 +306,7 @@ export function matchForgejoLogin(
   if (!remote.ssh && remote.path) {
     // A root login matches every path on its host; the instance mounted deepest owns the remote.
     const depth = (login: (typeof matches)[number]) =>
-      parseForgejoRemote(login.url, false)?.path.length ?? 0;
+      parseForgejoRemote(login.url)?.path.length ?? 0;
     const deepest = Math.max(...matches.map(depth));
     matches = matches.filter((login) => depth(login) === deepest);
   }
@@ -438,25 +408,16 @@ export const make = Effect.gen(function* () {
 
   const publicLogins = (
     keys: typeof ForgejoKeysSchema.Type,
-    remoteUrl: string | undefined,
-    gtServers: ReadonlyArray<string>,
+    remoteUrl?: string,
   ): ReturnType<typeof parseForgejoLogins> => {
     const remote = remoteUrl ? parseForgejoRemote(remoteUrl) : null;
     return Object.keys(keys.hosts).flatMap((host) => {
       const url = parseForgejoRemote(`https://${host}`);
       // fj drops URL mounts during whoami and OAuth renewal; gt supports them.
       if (!url || url.path) return [];
-      // fj omits the scheme in storage. A web remote on the host states it; without one, the gt
-      // accounts for that server do, when they agree. Nothing else opts into HTTP.
-      const stated =
-        remoteUrl && remote && !remote.ssh && remote.host === url.host
-          ? [remoteUrl]
-          : gtServers.filter((server) => {
-              const parsed = parseForgejoRemote(server, false);
-              return parsed?.host === url.host && !parsed.path;
-            });
+      // fj omits the scheme in storage. Only an explicit matching HTTP remote opts into HTTP.
       const scheme =
-        stated.length > 0 && stated.every((server) => /^http:\/\//i.test(server))
+        remote && !remote.ssh && remote.host === url.host && /^http:\/\//i.test(remoteUrl ?? "")
           ? "http"
           : "https";
       const login = { name: host, url: `${scheme}://${host}`, user: "", default: "false" };
@@ -480,21 +441,7 @@ export const make = Effect.gen(function* () {
         if (Result.isFailure(available) && available.failure.reason === "missing-cli") return [];
         return yield* keys.failure;
       }
-      const remote = input.remoteUrl ? parseForgejoRemote(input.remoteUrl) : null;
-      // Reading gt's stored accounts is local. A gt that cannot be asked states nothing.
-      const gtServers =
-        (remote && !remote.ssh) || Object.keys(keys.success.hosts).length === 0
-          ? []
-          : yield* execute({
-              cwd: input.cwd,
-              args: ["auth", "status", "--json", GT_ACCOUNT_FIELDS],
-              allowNonZeroExit: true,
-              timeoutMs: 5_000,
-            }).pipe(
-              Effect.map((accounts) => parseForgejoLogins(accounts.stdout).map(({ url }) => url)),
-              Effect.orElseSucceed(() => []),
-            );
-      return publicLogins(keys.success, input.remoteUrl, gtServers);
+      return publicLogins(keys.success, input.remoteUrl);
     }
     const accounts = yield* execute({
       cwd: input.cwd,
@@ -678,13 +625,7 @@ export const make = Effect.gen(function* () {
       command: "fj",
       cwd: yield* HostProcess.HomeDirectory,
       args: ["--host", login.url, "whoami"],
-    }).pipe(
-      // whoami reads GET /user, which tokens without read:user cannot; later API calls report a real denial.
-      Effect.catchIf(
-        (error) => token !== undefined && error.reason === undefined,
-        () => Effect.void,
-      ),
-    );
+    });
     // fj owns OAuth renewal. Re-read the file after it has refreshed an expired token.
     const refreshed = (yield* readKeys(cwd)).hosts[login.name]?.token;
     if (!refreshed)
@@ -734,17 +675,14 @@ export const make = Effect.gen(function* () {
     input: ForgejoRepositoryInput,
     hostOnly = false,
   ) {
-    const stripCloneSuffix = !hostOnly;
-    const referenceRemote = input.reference
-      ? parseForgejoRemote(input.reference, stripCloneSuffix)
-      : null;
+    const referenceRemote = input.reference ? parseForgejoRemote(input.reference) : null;
     let remoteUrl = [input.reference, input.repository, input.context?.remoteUrl].find(
-      (value) => value && parseForgejoRemote(value, stripCloneSuffix),
+      (value) => value && parseForgejoRemote(value),
     );
     let remote =
       referenceRemote ??
-      (input.repository ? parseForgejoRemote(input.repository, stripCloneSuffix) : null) ??
-      (input.context ? parseForgejoRemote(input.context.remoteUrl, stripCloneSuffix) : null);
+      (input.repository ? parseForgejoRemote(input.repository) : null) ??
+      (input.context ? parseForgejoRemote(input.context.remoteUrl) : null);
     if (!remote && (!input.repository || input.host)) {
       const result = yield* process
         .run({
@@ -789,7 +727,7 @@ export const make = Effect.gen(function* () {
       } else {
         remoteUrl = result.stdout.trim();
       }
-      remote = remoteUrl ? parseForgejoRemote(remoteUrl, stripCloneSuffix) : null;
+      remote = remoteUrl ? parseForgejoRemote(remoteUrl) : null;
     }
     if (
       input.host &&
@@ -807,14 +745,9 @@ export const make = Effect.gen(function* () {
     const callerNamedRemote =
       referenceRemote ?? (input.repository ? parseForgejoRemote(input.repository) : null);
     const schemeSource = callerNamedRemote ? input.context?.remoteUrl : remoteUrl;
-    // An SSH remote does not say how the web server is reached. A base URL resolved to HTTP
-    // does; an HTTPS one may only be the default assumed for a recognized hostname.
-    const baseUrl = input.context?.provider.baseUrl;
     const schemeRemoteUrl =
       schemeSource && parseForgejoRemote(schemeSource)?.ssh
-        ? baseUrl && /^http:\/\//i.test(baseUrl)
-          ? baseUrl
-          : undefined
+        ? input.context?.provider.baseUrl
         : schemeSource;
     const fjLogins = yield* listLogins({
       cwd: input.cwd,
@@ -894,20 +827,16 @@ export const make = Effect.gen(function* () {
       });
     if (hostOnly)
       return { command, login: login.name, repository: "", baseUrl: login.url.replace(/\/+$/, "") };
-    const bareRepository =
-      !referenceRemote && input.repository && !parseForgejoRemote(input.repository)
+    const path =
+      referenceRemote?.path ??
+      (input.repository && !parseForgejoRemote(input.repository)
         ? input.repository
-        : undefined;
-    const path = referenceRemote?.path ?? bareRepository ?? remote?.path ?? "";
-    const basePath = normalizeForgejoHttpPathname(new URL(login.url).pathname);
-    const segments = path.split("/");
-    const mountDepth = basePath.split("/").length;
-    const mount = segments.slice(0, mountDepth).join("/");
+        : remote?.path) ??
+      "";
+    const basePath = new URL(login.url).pathname.replace(/^\/+|\/+$/g, "");
     const relativePath =
-      basePath &&
-      segments.length > Math.max(2, mountDepth) &&
-      (bareRepository ? normalizeForgejoHttpPathname(mount) : mount) === basePath
-        ? path.slice(mount.length + 1)
+      basePath && path.split("/").length > 2 && path.startsWith(`${basePath}/`)
+        ? path.slice(basePath.length + 1)
         : path;
     const repositoryPath = relativePath.replace(/\/pulls\/\d+.*$/, "").replace(/\.git$/, "");
     if (command === "fj" && !repositoryPath.includes("/")) {
@@ -1008,9 +937,7 @@ export const make = Effect.gen(function* () {
                 : {}),
         detail:
           status === 401 || status === 403 || signedOut
-            ? status && body
-              ? `Forgejo denied access (HTTP ${status}): ${body}`
-              : "Forgejo denied access. Check this server's `gt auth status` credentials and permissions."
+            ? "Forgejo denied access. Check this server's `gt auth status` credentials and permissions."
             : status === 404
               ? "Forgejo repository or pull request was not found."
               : status === 429
@@ -1033,55 +960,7 @@ export const make = Effect.gen(function* () {
       });
     return result;
   });
-  const mediaHttpClient = HttpClient.withScope(httpClient);
-  const fetchMedia = Effect.fn("ForgejoCli.fetchMedia")(function* (
-    request: SourceControlMediaRequest,
-  ) {
-    const origin = URL.parse(request.url);
-    if (origin === null || (origin.protocol !== "https:" && origin.protocol !== "http:")) {
-      return null;
-    }
-    const keys = yield* readKeys(".").pipe(Effect.orElseSucceed(() => null));
-    const host = origin.host.toLowerCase();
-    // fj stores a server without its scheme and assumes HTTPS unless the user named a port.
-    const token =
-      origin.protocol === "https:" || origin.port !== "" ? keys?.hosts[host]?.token : undefined;
-    let target = origin;
-    for (let hop = 0; ; hop += 1) {
-      // A redirect to object storage carries its own signature; the token stays on its server.
-      const authorization =
-        token !== undefined && target.origin === origin.origin ? `token ${token}` : null;
-      const response: HttpClientResponse.HttpClientResponse = yield* mediaHttpClient
-        .execute(
-          HttpClientRequest.get(target.toString()).pipe(
-            HttpClientRequest.setHeaders({
-              ...request.headers,
-              "accept-encoding": "identity",
-              ...(authorization === null ? {} : { authorization }),
-            }),
-          ),
-        )
-        .pipe(
-          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-          Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
-        );
-      if (response.status < 300 || response.status >= 400) return response;
-      const location = response.headers.location;
-      if (!location || hop >= MAX_MEDIA_REDIRECTS) return null;
-      const next = URL.parse(location, target.href);
-      if (
-        next === null ||
-        (next.protocol !== "https:" && next.protocol !== "http:") ||
-        next.username ||
-        next.password
-      ) {
-        return null;
-      }
-      target = next;
-    }
-  });
-
-  return ForgejoCli.of({ execute, listLogins, getAccount, resolveRepository, api, fetchMedia });
+  return ForgejoCli.of({ execute, listLogins, getAccount, resolveRepository, api });
 });
 
 export const layer = Layer.effect(ForgejoCli, make);

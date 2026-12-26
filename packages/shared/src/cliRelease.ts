@@ -42,7 +42,7 @@ export function cliArchiveFileName(version: string, platformKey: CliArchivePlatf
   return `t3-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
 }
 
-export const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
+const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
 
 export function cliReleaseDownloadBaseUrl(
   version: string,
@@ -103,8 +103,10 @@ export function desktopUpdateChannelOf(version: string): "latest" | "nightly" {
   return cliReleaseChannelOf(version) === "nightly" ? "nightly" : "latest";
 }
 
-export function desktopDownloadPage(_channel: "latest" | "nightly"): string {
-  return "https://git.darkavianlabs.com/Dark-Avian-Labs/code/releases";
+export function desktopDownloadPage(channel: "latest" | "nightly"): string {
+  return channel === "nightly"
+    ? "https://t3.codes/download?channel=nightly"
+    : "https://t3.codes/download";
 }
 
 /**
@@ -152,7 +154,7 @@ export function newestCliReleaseVersion(
   for (const release of releases) {
     if (release.draft && options?.includeDrafts !== true) continue;
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
-    if (version === undefined || (channel === "stable" && version.includes("-"))) continue;
+    if (version === undefined) continue;
     if (cliReleaseChannelOf(version) === channel) return version;
   }
   return undefined;

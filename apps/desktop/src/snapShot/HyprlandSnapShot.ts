@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as Schema from "effect/Schema";
-import type { DesktopCaptureHelperState } from "@t3tools/contracts";
+import type { DesktopCaptureHelperState } from "@t3tools/contracts/ipc";
 import type { LinuxWindowSnapshot } from "./LinuxSnapShot.ts";
 import { CaptureSetupRequiredError, readPortalPng } from "./linuxCaptureSession.ts";
 import { startNativeCaptureFeedback } from "./NativeCaptureFeedback.ts";
@@ -47,21 +47,12 @@ export async function hyprlandCaptureShortcut(
   };
 }
 
-function run(
-  executable: string,
-  args: string[],
-  options?: { readonly signal?: AbortSignal; readonly stdin?: string },
-): Promise<string> {
+function run(executable: string, args: string[], signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = NodeChildProcess.execFile(
+    NodeChildProcess.execFile(
       executable,
       args,
-      {
-        timeout: 20_000,
-        maxBuffer: 128 * 1024,
-        encoding: "utf8",
-        ...(options?.signal ? { signal: options.signal } : {}),
-      },
+      { timeout: 20_000, maxBuffer: 128 * 1024, encoding: "utf8", ...(signal ? { signal } : {}) },
       (error, stdout, stderr) => {
         if (error)
           reject(
@@ -73,10 +64,6 @@ function run(
         else resolve(stdout);
       },
     );
-    if (options?.stdin !== undefined) {
-      child?.stdin?.on("error", () => undefined);
-      child?.stdin?.end(options.stdin);
-    }
   });
 }
 async function regularFile(path: string): Promise<Buffer | undefined> {
@@ -159,18 +146,6 @@ export class HyprlandCaptureSetup {
 
 const Dimension = Schema.Int.check(Schema.isGreaterThan(0));
 const Bounds = Schema.Struct({ x: Schema.Int, y: Schema.Int, width: Dimension, height: Dimension });
-const IntPair = Schema.Tuple([Schema.Int, Schema.Int]);
-const WindowIdentity = Schema.Struct({
-  address: Schema.String,
-  stableId: Schema.optional(Schema.NullOr(Schema.String)),
-  pid: Dimension,
-  title: Schema.String,
-  class: Schema.String,
-  at: IntPair,
-  size: IntPair,
-  mapped: Schema.Boolean,
-  hidden: Schema.Boolean,
-});
 const decodeCapture = Schema.decodeUnknownSync(
   Schema.fromJsonString(
     Schema.Struct({
@@ -184,12 +159,8 @@ const decodeCapture = Schema.decodeUnknownSync(
           clientBounds: Bounds,
         }),
       ),
-      identity: Schema.optional(Schema.NullOr(WindowIdentity)),
     }),
   ),
-);
-const decodeVerify = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.Struct({ valid: Schema.Boolean })),
 );
 
 export async function captureHyprlandWindow(
@@ -228,29 +199,14 @@ export async function captureHyprlandWindow(
     }
     const activation = new AbortController();
     let targetTitle = "";
-    const capturedIdentity =
-      result.window && result.identity ? JSON.stringify(result.identity) : undefined;
     return {
       png,
       ...(result.window ? { window: result.window } : {}),
-      ...(capturedIdentity
-        ? {
-            verifyWindow: async (signal) =>
-              decodeVerify(
-                await run(executable, ["verify"], {
-                  ...(signal ? { signal } : {}),
-                  stdin: capturedIdentity,
-                }),
-              ).valid,
-          }
-        : {}),
       feedback: {
         animationStarted: effects?.animationStarted ?? false,
         activate: async (title) => {
           targetTitle = title;
-          await run(executable, ["activate", String(process.pid), title], {
-            signal: activation.signal,
-          });
+          await run(executable, ["activate", String(process.pid), title], activation.signal);
         },
         animateTo: async (frame) => {
           await effects?.animateTo(targetTitle, frame);

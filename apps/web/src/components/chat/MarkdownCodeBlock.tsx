@@ -65,7 +65,7 @@ export function MarkdownCodeBlockFrame({
   return (
     <Wrapper
       dir="ltr"
-      className="chat-markdown-codeblock my-[0.65rem] text-start overflow-hidden rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
+      className="chat-markdown-codeblock my-[0.65rem] text-start overflow-clip rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
       data-language={language}
       data-wrap={wrapped ? "true" : "false"}
     >
@@ -106,7 +106,9 @@ function MarkdownCodeBlockTitleContent({
     return (
       <>
         <PierreEntryIcon pathValue={fenceTitle} kind="file" theme={theme} className="size-3.5" />
-        <span className="truncate">{fenceTitle}</span>
+        <span dir="ltr" className="truncate">
+          {fenceTitle}
+        </span>
       </>
     );
   }
@@ -132,7 +134,6 @@ function MarkdownCodeBlockTitleContent({
 
 export function MarkdownCodeBlock({
   code,
-  rawHtml,
   language,
   fenceTitle,
   theme,
@@ -144,7 +145,6 @@ export function MarkdownCodeBlock({
   children,
 }: {
   code: string;
-  rawHtml?: boolean;
   language: string;
   fenceTitle: string | null;
   theme: "light" | "dark";
@@ -185,8 +185,7 @@ export function MarkdownCodeBlock({
     // make the rendered command differ from what the terminal would receive.
     !/[\p{Cc}\p{Cf}]/u.test(code.slice(0, -1));
 
-  const handleCopy = () =>
-    copyToClipboard(!rawHtml && code.endsWith("\n") ? code.slice(0, -1) : code);
+  const handleCopy = () => copyToClipboard(code.endsWith("\n") ? code.slice(0, -1) : code);
 
   const copyButton = (
     <SharedTooltipTrigger
@@ -223,7 +222,12 @@ export function MarkdownCodeBlock({
       fenceTitle={fenceTitle}
       theme={theme}
       wrapped={canWrap && wrapped}
-      headerProps={THREAD_FIND_IGNORE_PROPS}
+      headerProps={{
+        ...THREAD_FIND_IGNORE_PROPS,
+        className: canWrap
+          ? "sticky top-0 z-10 bg-code in-[.messages-timeline-scroll.topbar-scroll-fade]:top-(--workspace-titlebar-scroll-fade-height)"
+          : undefined,
+      }}
       actions={
         <span
           className="flex items-center gap-0.5"

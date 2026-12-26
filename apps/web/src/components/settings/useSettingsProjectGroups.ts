@@ -15,12 +15,11 @@ export function useSettingsProjectGroups() {
   );
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const { environments } = useEnvironments();
-  const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   const m = useMessages();
+  const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   return buildSidebarProjectSnapshots(
     {
       projects,
-      groupScratchProjects: true,
       settings: { sidebarProjectGroupingMode, sidebarProjectGroupingOverrides },
       primaryEnvironmentId,
       resolveEnvironmentLabel: (id) => labels.get(id) ?? null,

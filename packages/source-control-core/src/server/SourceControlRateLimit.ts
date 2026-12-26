@@ -10,7 +10,7 @@ import * as Schema from "effect/Schema";
 import {
   SourceControlProviderKind as SourceControlProviderKindSchema,
   type SourceControlProviderKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sourceControl";
 
 const FALLBACK_COOLDOWN = Duration.seconds(30);
 const MAX_FALLBACK_COOLDOWN = Duration.minutes(15);
@@ -33,13 +33,8 @@ interface RateLimitKey {
   readonly host: string;
 }
 
-export interface Lease {
-  readonly generation: number;
-  readonly bypassedPause: boolean;
-}
-
-interface RateLimitRequest extends RateLimitKey {
-  readonly lease: Lease;
+interface RateLimitLease extends RateLimitKey {
+  readonly lease: number;
 }
 
 interface RateLimitEntry {
@@ -77,11 +72,11 @@ export class SourceControlRateLimit extends Context.Service<
     readonly check: (
       key: RateLimitKey,
       options?: { readonly allowPaused: boolean },
-    ) => Effect.Effect<Lease, SourceControlRateLimitPausedError>;
+    ) => Effect.Effect<number, SourceControlRateLimitPausedError>;
     readonly recordRateLimit: (
-      input: RateLimitRequest & { readonly retryAt?: number | undefined },
+      input: RateLimitLease & { readonly retryAt?: number | undefined },
     ) => Effect.Effect<void>;
-    readonly recordSuccess: (input: RateLimitRequest) => Effect.Effect<void>;
+    readonly recordSuccess: (input: RateLimitLease) => Effect.Effect<void>;
   }
 >()("@t3tools/source-control-core/server/SourceControlRateLimit") {}
 
@@ -102,7 +97,7 @@ export function retryAtFromHeader(value: string | undefined, now: number): numbe
   if (/^\d+$/u.test(normalized)) {
     const seconds = Number(normalized);
     const retryAt = now + seconds * 1_000;
-    return Number.isSafeInteger(retryAt) ? retryAt : undefined;
+    return Number.isSafeInteger(retryAt) && retryAt > now ? retryAt : undefined;
   }
   const retryAt = Date.parse(normalized);
   return Number.isFinite(retryAt) && retryAt > now ? retryAt : undefined;
@@ -118,15 +113,14 @@ export const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const key = normalizedKey(input, yield* CredentialScope);
     const entry = (yield* Ref.get(entries)).get(key);
-    const paused = entry !== undefined && entry.retryAt > now;
-    if (paused && options?.allowPaused !== true) {
+    if (entry !== undefined && entry.retryAt > now && options?.allowPaused !== true) {
       return yield* new SourceControlRateLimitPausedError({
         provider: input.provider,
         host: input.host.trim().toLowerCase(),
         retryAt: entry.retryAt,
       });
     }
-    return { generation: entry?.generation ?? 0, bypassedPause: paused };
+    return entry?.generation ?? 0;
   });
 
   const recordRateLimit: SourceControlRateLimit["Service"]["recordRateLimit"] = Effect.fn(
@@ -136,26 +130,33 @@ export const make = Effect.gen(function* () {
     const key = normalizedKey(input, yield* CredentialScope);
     yield* Ref.update(entries, (current) => {
       const previous = current.get(key);
-      const reset = input.retryAt !== undefined && input.retryAt > now ? input.retryAt : undefined;
-      if (previous !== undefined && previous.generation > input.lease.generation) {
-        if (reset === undefined || reset <= previous.retryAt) return current;
+      if (previous !== undefined && previous.generation > input.lease) {
+        if (previous.retryAt <= now && (input.retryAt === undefined || input.retryAt <= now)) {
+          return current;
+        }
+        const retryAt =
+          input.retryAt !== undefined && input.retryAt > previous.retryAt
+            ? input.retryAt
+            : previous.retryAt;
+        if (retryAt === previous.retryAt) return current;
         const next = new Map(current);
-        next.set(key, { ...previous, retryAt: reset });
+        next.set(key, { ...previous, retryAt });
         return next;
       }
 
-      // An interactive read that bypassed a pause can finish after it expired. Only a new
-      // deadline from the host should delay the background retry in that case.
-      const paused = previous !== undefined && previous.retryAt > now;
-      if (input.lease.bypassedPause && !paused && reset === undefined) return current;
-      const attempt = (previous?.attempt ?? 0) + (paused || input.lease.bypassedPause ? 0 : 1);
-      const retryAt = paused
-        ? Math.max(previous.retryAt, reset ?? previous.retryAt)
-        : (reset ?? now + fallbackCooldownMs(attempt));
+      const attempt = (previous?.attempt ?? 0) + 1;
+      const proposedRetryAt =
+        input.retryAt !== undefined && input.retryAt > now
+          ? input.retryAt
+          : now + fallbackCooldownMs(attempt);
+      const retryAt =
+        previous !== undefined && previous.retryAt > now
+          ? Math.max(previous.retryAt, proposedRetryAt)
+          : proposedRetryAt;
       const next = new Map(current);
       next.set(key, {
         attempt,
-        generation: input.lease.generation + 1,
+        generation: Math.max(previous?.generation ?? 0, input.lease) + 1,
         retryAt,
       });
       return next;
@@ -169,11 +170,7 @@ export const make = Effect.gen(function* () {
     const key = normalizedKey(input, yield* CredentialScope);
     yield* Ref.update(entries, (current) => {
       const previous = current.get(key);
-      if (
-        previous === undefined ||
-        previous.generation !== input.lease.generation ||
-        previous.retryAt > now
-      ) {
+      if (previous === undefined || previous.generation !== input.lease || previous.retryAt > now) {
         return current;
       }
       const next = new Map(current);

@@ -1,22 +1,25 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import {
-  type ChatAttachment,
   isCompactionCommandMessage,
-  orchestrationV2SteerRejectionReason,
-  parseGoalCommand,
   type OrchestrationV2ProviderCapabilities,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import { copySorted } from "@t3tools/shared/Array";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 import { compactionBlocksSteering } from "./composerDispatch.ts";
-import type { ThreadStructure } from "./models.ts";
+import type { ThreadOutline, ThreadStructure } from "./models.ts";
 
 type Projection = ThreadStructure;
 type Run = Projection["runs"][number];
 type Message = Projection["messages"][number];
 type ProviderSession = Projection["providerSessions"][number];
+type ProviderSessionSource = Pick<
+  Projection,
+  "thread" | "runs" | "providerThreads" | "providerSessions"
+>;
 
 const ACTIVE_RUN_STATUSES = new Set<Run["status"]>(["preparing", "starting", "running", "waiting"]);
 const MERGE_BACK_RUN_STATUSES = new Set<Run["status"]>(["waiting", "completed"]);
@@ -42,8 +45,6 @@ export interface QueuedThreadRun {
   readonly context?: Message["context"];
   /** After Stop the server still moves a queued command first, but rejects a steer. */
   readonly stopBlocksPromotion: boolean;
-  /** Set when the server would reject promoting this run to a steer. */
-  readonly steerRejectionReason: string | null;
   /** A fresh session or a requested result needs its own turn: it may skip compaction, not steer. */
   readonly startsOwnTurn: boolean;
   /** Carries the attribution a sent message shows: automation, agent sender, or guest. */
@@ -69,7 +70,7 @@ export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Ru
  * checkpoint is captured. Keep that newest turn available for merge-back
  * instead of falling through to an older fully checkpointed run.
  */
-export function resolveLatestMergeBackRun(projection: Projection): Run | null {
+export function resolveLatestMergeBackRun(projection: Pick<Projection, "runs">): Run | null {
   const latestProviderFinishedRun = projection.runs.reduce<Run | null>(
     (latest, run) =>
       MERGE_BACK_RUN_STATUSES.has(run.status) && (latest === null || run.ordinal > latest.ordinal)
@@ -87,8 +88,25 @@ export function resolveLatestMergeBackRun(projection: Projection): Run | null {
   return hasNewerActiveRun ? null : latestProviderFinishedRun;
 }
 
+/** A fork was merged into this thread and the next message sent here will deliver its context. */
+export function hasPendingMergeBack(
+  threadId: ThreadId | undefined,
+  contextTransfers: Projection["contextTransfers"] | undefined,
+): boolean {
+  return (
+    contextTransfers?.some(
+      (transfer) =>
+        transfer.type === "merge_back" &&
+        transfer.status === "pending" &&
+        transfer.targetThreadId === threadId &&
+        // The server records an error on a transfer the next message cannot deliver.
+        transfer.error === null,
+    ) ?? false
+  );
+}
+
 function resolveThreadProviderSession(
-  projection: Projection,
+  projection: ProviderSessionSource,
   activeRun = resolveActiveThreadRun(projection),
 ): ProviderSession | null {
   const providerThreadId = activeRun?.providerThreadId ?? projection.thread.activeProviderThreadId;
@@ -113,7 +131,9 @@ function resolveThreadProviderSession(
   );
 }
 
-export function threadSteersDuringCompaction(projection: Projection | null | undefined): boolean {
+export function threadSteersDuringCompaction(
+  projection: ProviderSessionSource | null | undefined,
+): boolean {
   if (projection == null) return false;
   return (
     resolveThreadProviderSession(projection)?.capabilities.turns.activeSteeringDuringCompaction ===
@@ -129,6 +149,17 @@ function supportsSteering(turns: OrchestrationV2ProviderCapabilities["turns"]): 
 }
 
 /** The server rejects a steer into a run that Stop has reached, though the run still reads as running. */
+/** Every run Stop has reached, for a reader that holds the result instead of the rows. */
+export function stopRequestedRunIds(
+  projection: Pick<Projection, "turnItems"> | null | undefined,
+): ReadonlyArray<Run["id"]> {
+  return (projection?.turnItems ?? []).flatMap((item) =>
+    item.runId !== null && item.type === "run_interrupt_request" && item.status !== "cancelled"
+      ? [item.runId]
+      : [],
+  );
+}
+
 export function runStopRequested(
   projection: Pick<Projection, "turnItems"> | null | undefined,
   runId: Run["id"] | null | undefined,
@@ -140,18 +171,32 @@ export function runStopRequested(
   );
 }
 
+interface ThreadSteerInput {
+  readonly compactCommandIsActive: boolean;
+  readonly compactionRunning: boolean;
+  readonly activeRunId: Run["id"] | null | undefined;
+}
+
+export function threadCanSteer(projection: Projection | null, input: ThreadSteerInput): boolean;
+/** For a reader that holds the outline: it reads `runStopRequested` from the rows by itself. */
 export function threadCanSteer(
-  projection: Projection | null,
-  input: {
-    readonly compactCommandIsActive: boolean;
-    readonly compactionRunning: boolean;
-    readonly activeRunId: Run["id"] | null | undefined;
-  },
+  projection: ThreadOutline | null,
+  input: ThreadSteerInput & { readonly stopRequested: boolean },
+): boolean;
+export function threadCanSteer(
+  projection: (ThreadOutline & Partial<Pick<Projection, "turnItems">>) | null,
+  input: ThreadSteerInput & { readonly stopRequested?: boolean },
 ): boolean {
   const turns = projection && resolveThreadProviderSession(projection)?.capabilities.turns;
   // A steer submitted before the session attaches can wait for its provider turn.
   if (turns && !supportsSteering(turns)) return false;
-  if (runStopRequested(projection, input.activeRunId)) return false;
+  const turnItems = projection?.turnItems;
+  if (
+    input.stopRequested ??
+    (turnItems !== undefined && runStopRequested({ turnItems }, input.activeRunId))
+  ) {
+    return false;
+  }
   return !compactionBlocksSteering({
     compactCommandIsActive: input.compactCommandIsActive,
     compactionRunning: input.compactionRunning,
@@ -161,7 +206,9 @@ export function threadCanSteer(
   });
 }
 
-export function threadSupportsProviderHandoff(projection: Projection | null | undefined): boolean {
+export function threadSupportsProviderHandoff(
+  projection: ProviderSessionSource | null | undefined,
+): boolean {
   if (projection == null) return false;
   const session = resolveThreadProviderSession(projection);
   if (session !== null) {
@@ -172,12 +219,12 @@ export function threadSupportsProviderHandoff(projection: Projection | null | un
 
   // Detaching a stopped session removes it from the projection. The server still
   // hands off from saved app history, which needs the source provider thread but
-  // not its native ref.
+  // not its native ref. The saved selection may already name another provider
+  // (a pending handoff), which must stay switchable before its first turn.
   return projection.providerThreads.some(
     (thread) =>
       thread.id === projection.thread.activeProviderThreadId &&
-      thread.appThreadId === projection.thread.id &&
-      thread.providerInstanceId === projection.thread.modelSelection.instanceId,
+      thread.appThreadId === projection.thread.id,
   );
 }
 
@@ -199,16 +246,6 @@ export function getUserQueuedThreadRuns(
   );
 }
 
-function steerRejectionReason(
-  message: { readonly text: string; readonly attachments: ReadonlyArray<ChatAttachment> },
-  runsNativeGoals: boolean,
-  resolve: M,
-): string | null {
-  const reason = orchestrationV2SteerRejectionReason(message);
-  if (reason !== null || runsNativeGoals || parseGoalCommand(message) === null) return reason;
-  return resolve(msg("Goal commands must run as a separate turn."));
-}
-
 export function deriveThreadQueueWorkflowState(
   projection: Projection,
   resolve: M = mSource,
@@ -216,18 +253,6 @@ export function deriveThreadQueueWorkflowState(
   const activeRun = resolveActiveThreadRun(projection);
   const session = resolveThreadProviderSession(projection, activeRun);
   const capabilities = session?.capabilities.turns;
-  // Mirrors the server's goalDriverFor: elsewhere a goal cannot stop the turn, so it cannot steer.
-  const sessionRunsNativeGoals =
-    session === null ||
-    session.driver === "codex" ||
-    session.driver === "claudeAgent" ||
-    ((session.driver === "opencode" || session.driver === "antigravity") &&
-      capabilities?.supportsNativeGoals === true);
-  // The server checks the queued run's own provider; one the session does not show is left to it.
-  const runsNativeGoals = (run: Run) =>
-    sessionRunsNativeGoals ||
-    run.modelSelection?.instanceId !== session?.providerInstanceId ||
-    projection.thread.modelSelection?.instanceId !== session?.providerInstanceId;
   const canSteer = capabilities !== undefined && supportsSteering(capabilities);
   const activeMessage =
     activeRun === null
@@ -256,14 +281,6 @@ export function deriveThreadQueueWorkflowState(
       attachments: message?.attachments ?? [],
       messageId: run.userMessageId,
       stopBlocksPromotion: stopRequested && !(message !== undefined && isSlashCommand(message)),
-      steerRejectionReason:
-        message === undefined
-          ? resolve(msg("Queued message is still loading."))
-          : steerRejectionReason(
-              { text: message.text, attachments: message.attachments ?? [] },
-              runsNativeGoals(run),
-              resolve,
-            ),
       startsOwnTurn: run.freshContext === true || run.outputSchema !== undefined,
       ...(message?.context ? { context: message.context } : {}),
       ...(message ? { message } : {}),

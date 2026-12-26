@@ -1,8 +1,13 @@
 // oxlint-disable effecttsgo/global-date -- A fixed instant keeps calendar-window assertions deterministic.
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { UsageSource } from "@t3tools/contracts";
+import type { UsageSource } from "@t3tools/contracts/usage";
 
-import { formatTokens, makeWindow, usageSourceMessages } from "./usageFormat.ts";
+import {
+  formatRelativeHourShort,
+  formatTokens,
+  makeWindow,
+  usageSourceMessages,
+} from "./usageFormat.ts";
 
 function malformedSource(count: number, overrides: Partial<UsageSource> = {}): UsageSource {
   return {
@@ -36,14 +41,6 @@ describe("usage source messages", () => {
 });
 
 describe("token formatting", () => {
-  it("uses the app language's digits before and after the compact threshold", () => {
-    const locale = "en-US-u-nu-arab";
-    expect(formatTokens(42, locale)).toBe("٤٢");
-    expect(formatTokens(999, locale)).toBe("٩٩٩");
-    expect(formatTokens(1_000, locale)).toBe("١K");
-    expect(formatTokens(999)).toBe("999");
-  });
-
   it("uses the app language's decimal separator and keeps English unchanged", () => {
     expect([1_500, 1_250_000, 12_300, 999_999].map((n) => formatTokens(n))).toEqual([
       "1.50K",
@@ -58,19 +55,46 @@ describe("token formatting", () => {
       "1M",
     ]);
   });
+
+  it("rounds halfway values up in every unit", () => {
+    expect(
+      [2_665, 2_675, 10_350, 100_500, 10_350_000, 999_500, -10_350].map((n) => formatTokens(n)),
+    ).toEqual(["2.67K", "2.68K", "10.4K", "101K", "10.4M", "1M", "-10.4K"]);
+  });
 });
 
 describe("hourly usage formatting", () => {
-  it("builds a 24-hour request on the viewer's clock hours", () => {
-    const resolved = new Intl.DateTimeFormat().resolvedOptions();
-    using _zone = vi
-      .spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions")
-      .mockReturnValue({ ...resolved, timeZone: "Asia/Kolkata" });
-    // 18:07 in Kolkata, where hours start on the UTC half hour.
+  it("uses ISO day keys when Intl formats Canadian dates month first", () => {
+    const DateTimeFormat = Intl.DateTimeFormat;
+    using _legacyFormat = vi
+      .spyOn(Intl, "DateTimeFormat")
+      .mockImplementation(function (locale, options) {
+        return new DateTimeFormat(locale === "en-CA" ? "en-US" : locale, options);
+      });
+
+    const now = new Date(2026, 7, 11, 12, 37);
+    expect(makeWindow(2, now)).toMatchObject({
+      sinceDay: "2026-08-10",
+      untilDay: "2026-08-11",
+    });
+    expect(makeWindow(1, now, "hour")).toMatchObject({
+      sinceDay: "2026-08-10",
+      untilDay: "2026-08-11",
+    });
+    expect(
+      formatRelativeHourShort(
+        "2026-08-11T00:00:00Z",
+        "2026-08-11T08:00:00Z",
+        "America/Los_Angeles",
+      ),
+    ).toBe("5 PM yesterday");
+  });
+
+  it("builds an exact minute-aligned 24-hour request", () => {
     const window = makeWindow(1, new Date("2026-08-11T12:37:42.123Z"), "hour");
 
     expect(window.resolution).toBe("hour");
-    expect(window.sinceTime).toBe("2026-08-10T13:30:00.000Z");
-    expect(window.untilTime).toBe("2026-08-11T13:30:00.000Z");
+    expect(window.sinceTime).toBe("2026-08-10T12:37:00.000Z");
+    expect(window.untilTime).toBe("2026-08-11T12:37:00.000Z");
   });
 });

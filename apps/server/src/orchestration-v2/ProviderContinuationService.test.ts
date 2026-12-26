@@ -5,14 +5,16 @@ import {
   MessageId,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   RunId,
   ThreadId,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Notification,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Notification,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -138,56 +140,43 @@ describe("ProviderContinuationService", () => {
     }).pipe(Effect.provide(harnessLayer("continuation-message-text")), Effect.scoped),
   );
 
-  it.effect("retires a former provider's wake after a handoff and sends the notice as text", () =>
+  it.effect("shortens an over-limit buffered wake and still refuses an over-limit prompt", () =>
     Effect.gen(function* () {
       yield* createThread(threadId);
-      const now = yield* DateTime.now;
-      const handoffTarget = ProviderThreadId.make("provider-thread:handoff-target");
-      yield* (yield* EventSink.EventSinkV2).write({
-        events: [
-          {
-            id: EventId.make("evt:handoff-target"),
-            type: "provider-thread.updated",
-            threadId,
-            occurredAt: now,
-            payload: {
-              id: handoffTarget,
-              appThreadId: threadId,
-              ownerNodeId: null,
-              driver,
-              providerInstanceId: instanceId,
-              providerSessionId: null,
-              nativeThreadRef: null,
-              nativeConversationHeadRef: null,
-              status: "idle",
-              firstRunOrdinal: null,
-              lastRunOrdinal: null,
-              handoffIds: [],
-              forkedFrom: null,
-              createdAt: now,
-              updatedAt: now,
-            },
-          },
-        ],
-      });
-      const messageCommitted = yield* awaitEvent(
-        (event) => event.type === "message.updated" && event.threadId === threadId,
+      const detail = "report ".repeat(20_000);
+      const promptRefused = yield* Deferred.make<void>();
+      const wakeRefused = yield* Deferred.make<void>();
+      const runCreated = yield* awaitEvent(
+        (event) => event.type === "run.created" && event.threadId === threadId,
       );
-      const cleared = yield* Deferred.make<void>();
-      yield* (yield* ProviderContinuationRequests.ProviderContinuationRequests).offer({
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      yield* requests.offer({
         threadId,
         providerThreadId,
         driver,
-        detail: null,
-        clearIfCurrent: () => Deferred.succeed(cleared, undefined),
+        detail,
+        delivery: "message_text",
+        clearIfCurrent: () => Deferred.succeed(promptRefused, undefined),
       });
-      yield* Deferred.await(cleared);
-      yield* Fiber.join(messageCommitted);
+      yield* Deferred.await(promptRefused);
+      yield* requests.offer({
+        threadId,
+        providerThreadId,
+        driver,
+        detail,
+        clearIfCurrent: () => Deferred.succeed(wakeRefused, undefined),
+      });
+      yield* Effect.raceFirst(Fiber.join(runCreated), Deferred.await(wakeRefused));
 
       const projection = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(threadId);
-      assert.equal(projection.messages[0]?.creationSource, "server");
-      assert.equal(projection.thread.activeProviderThreadId, handoffTarget);
-    }).pipe(Effect.provide(harnessLayer("continuation-after-handoff")), Effect.scoped),
+      assert.lengthOf(projection.messages, 1);
+      const message = projection.messages[0]!;
+      assert.equal(message.creationSource, "provider");
+      assert.equal(projection.runs[0]?.userMessageId, message.id);
+      assert.isAtMost(message.text.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+      assert.isTrue(message.text.startsWith("report report "));
+      assert.include(message.text, "Shortened from 140,000 characters");
+    }).pipe(Effect.provide(harnessLayer("continuation-over-limit")), Effect.scoped),
   );
 
   it.effect(
@@ -340,7 +329,7 @@ describe("ProviderContinuationService", () => {
             payload: {
               id: parentRunId,
               threadId,
-              ordinal: 1,
+              ordinal: 2,
               providerInstanceId: instanceId,
               modelSelection,
               providerThreadId: null,
@@ -376,7 +365,7 @@ describe("ProviderContinuationService", () => {
             payload: {
               id: interruptedRunId,
               threadId,
-              ordinal: 2,
+              ordinal: 3,
               providerInstanceId: instanceId,
               modelSelection,
               providerThreadId: null,
@@ -416,6 +405,27 @@ describe("ProviderContinuationService", () => {
         ],
       });
 
+      const { delegatedCompletion: _delivery, ...parent } =
+        (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const laterId = RunId.make("run:steer-recovery-newer");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("evt:steer-later-run"),
+            type: "run.created",
+            threadId,
+            runId: laterId,
+            occurredAt: now,
+            payload: {
+              ...parent,
+              id: laterId,
+              ordinal: 4,
+              userMessageId: MessageId.make("message:newer"),
+              workStartedAt: DateTime.subtract(now, { minutes: 5 }),
+            },
+          },
+        ],
+      });
       const redelivered = yield* awaitEvent(
         (event) =>
           event.type === "run.created" &&
@@ -437,6 +447,7 @@ describe("ProviderContinuationService", () => {
       const message = after.messages.find((candidate) => candidate.id === delegatedMessageId);
       assert.equal(message?.delegatedCompletion?.generation, 1);
       assert.lengthOf(message?.delegatedCompletion?.taskIds ?? [], 2);
+      assert.deepEqual(after.runs.at(-1)?.workStartedAt, DateTime.subtract(now, { minutes: 5 }));
     }).pipe(Effect.provide(harnessLayer("continuation-unaccepted-steer")), Effect.scoped),
   );
 
@@ -560,6 +571,8 @@ describe("ProviderContinuationService", () => {
         yield* Deferred.await(blockedEntered);
         yield* Fiber.join(fastCommitted);
         dispatchedAt.set(threadId, yield* Clock.currentTimeMillis);
+        // A tool that waits for this wake's run must not be let go before the run is stored.
+        assert.isDefined(requests.settled!(blockedThreadId));
 
         yield* TestClock.adjust("10 minutes");
         yield* Fiber.join(blockedCommitted);
@@ -590,5 +603,60 @@ describe("ProviderContinuationService", () => {
         Effect.scoped,
       );
     }),
+  );
+
+  it.effect(
+    "holds a waking agent's tools until a run starts, also one queued before its wake",
+    () =>
+      Effect.gen(function* () {
+        yield* createThread(threadId);
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const send = (name: string, type: "start_immediately" | "queue_after_active") =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`dispatch:${name}`),
+            threadId,
+            messageId: MessageId.make(`message:${name}`),
+            text: name,
+            attachments: [],
+            dispatchMode: { type },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        yield* send("closing", "start_immediately");
+        yield* send("queued", "queue_after_active");
+        yield* TestClock.adjust("1 second");
+        const closing = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const wakeQueued = yield* awaitEvent(
+          (event) => event.type === "run.created" && event.payload.ordinal === 3,
+        );
+        yield* requests.offer({ threadId, providerThreadId, driver, detail: null });
+        yield* Fiber.join(wakeQueued);
+
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("evt:closing-run"),
+              type: "run.updated",
+              threadId,
+              runId: closing.id,
+              occurredAt: now,
+              payload: { ...closing, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+        const statuses = orchestrator
+          .getThreadProjection(threadId)
+          .pipe(Effect.map(({ runs }) => runs.map((run) => run.status)));
+        while (true) {
+          const nextRun = requests.settled!(threadId)!;
+          if ((yield* statuses)[1] !== "queued") break;
+          yield* nextRun;
+        }
+        assert.deepEqual(yield* statuses, ["completed", "starting", "queued"]);
+      }).pipe(Effect.provide(harnessLayer("continuation-queued-wake")), Effect.scoped),
   );
 });

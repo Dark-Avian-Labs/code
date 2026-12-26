@@ -1,4 +1,4 @@
-import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
+import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/server";
 
 // Protocol 4 launchers coordinate selection writes and reconcile the unit. A remote update
 // replaces only the child, so an installed protocol-3 launcher stays until a local update or
@@ -26,71 +26,6 @@ export const SERVICE_LAUNCHER_LOCK_FILE = "service-launcher.lock";
 /** Held by a launcher while it has, or is about to start, a server: an SSH launch waits for that
     server instead of starting its own. Released while the launcher idles. */
 export const SERVICE_SERVING_LOCK_FILE = "service-serving.lock";
-
-export const BOOT_SERVICE_UNIT_FILE = "t3code.service";
-
-/** systemd expands `%` specifiers, including in unquoted append-log paths. */
-const escapeSystemdSpecifiers = (value: string): string => value.replaceAll("%", "%%");
-
-function quoteSystemdValue(value: string): string {
-  const escaped = escapeSystemdSpecifiers(value);
-  return /[\s"'\\]/.test(escaped)
-    ? `"${escaped.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
-    : escaped;
-}
-
-export interface SystemdServiceUnitPlan {
-  readonly program: ReadonlyArray<string>;
-  readonly baseDir: string;
-  readonly logPath: string;
-  readonly installBinDir?: string;
-}
-
-/**
- * The systemd user unit, shared with the launcher so a unit it repoints matches what its own
- * runtime would install. Service units cannot rely on the user's shell or PATH.
- */
-export function renderSystemdServiceUnit(plan: SystemdServiceUnitPlan): string {
-  // The user manager has no reliable network-online target; server networking retries itself.
-  return [
-    "[Unit]",
-    "Description=DAL Code server",
-    "StartLimitIntervalSec=300",
-    "StartLimitBurst=5",
-    "",
-    "[Service]",
-    "Type=simple",
-    "WorkingDirectory=%h",
-    `Environment=T3CODE_HOME=${quoteSystemdValue(plan.baseDir)}`,
-    ...(plan.installBinDir === undefined
-      ? []
-      : [`Environment=T3CODE_INSTALL_BIN_DIR=${quoteSystemdValue(plan.installBinDir)}`]),
-    `Environment=${SERVICE_UNIT_ENV}=${BOOT_SERVICE_UNIT_FILE}`,
-    `ExecStart=${plan.program.map(quoteSystemdValue).join(" ")}`,
-    // Let the launcher mark an explicit stop before it signals the server.
-    // systemd still SIGKILLs the whole cgroup if graceful shutdown times out.
-    "KillMode=mixed",
-    // Helpers share this cgroup; default OOMPolicy=stop would stop the unit if one is OOM-killed.
-    "OOMPolicy=continue",
-    "Restart=always",
-    "RestartSec=5",
-    // Weights favor the server over the sibling agents slice; IOWeight needs a delegated io controller.
-    "CPUWeight=1000",
-    "IOWeight=1000",
-    // Reclaim takes the agents' unprotected pages first. The kernel caps this at the
-    // protection of user.slice and user@.service, which only root can grant.
-    "MemoryLow=1536M",
-    // A user manager's own score, the lowest it may set: below its other services (200) and agents (300).
-    // `t3 service protect` lowers it further through a drop-in.
-    "OOMScoreAdjust=100",
-    `StandardOutput=append:${escapeSystemdSpecifiers(plan.logPath)}`,
-    `StandardError=append:${escapeSystemdSpecifiers(plan.logPath)}`,
-    "",
-    "[Install]",
-    "WantedBy=default.target",
-    "",
-  ].join("\n");
-}
 
 const unquoteSystemdValue = (raw: string) =>
   (raw.startsWith('"') && raw.endsWith('"')
@@ -195,6 +130,9 @@ export interface ServiceLauncherContext {
   readonly protocol: SupportedLauncherProtocol;
   readonly childVersion: string;
   readonly update?: ServiceUpdateRecord;
+  /** The launcher restarts its trial deadline on `migrating`. Absent means unknown: the first
+      nightlies that do so, from 0.1.18-nightly.20261219.6465 on, do not say it. */
+  readonly waitsForMigrations?: boolean;
 }
 
 export type ServiceLauncherChildMessage =
@@ -424,6 +362,7 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
     protocol: parsed.protocol,
     childVersion: parsed.childVersion,
     ...(update === undefined ? {} : { update }),
+    ...(parsed.waitsForMigrations === true ? { waitsForMigrations: true } : {}),
   };
 }
 

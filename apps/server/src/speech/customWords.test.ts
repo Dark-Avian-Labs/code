@@ -1,5 +1,5 @@
 import { expect, it } from "vite-plus/test";
-import { applySpeechAliases, makeSpeechTextCorrector } from "./customWords.ts";
+import { makeSpeechTextCorrector } from "./customWords.ts";
 
 it("corrects each streaming partial the same as a fresh corrector would", () => {
   const words = ["GitHub", "Kubernetes"];
@@ -19,18 +19,14 @@ it("corrects each streaming partial the same as a fresh corrector would", () => 
   expect(reused("git hub's kubernetis")).toBe("GitHub's Kubernetes");
 });
 
-it("leaves ordinary words and spoken capitals that a dictionary term only resembles", () => {
-  const corrector = makeSpeechTextCorrector(
-    [],
-    ["DAL Code", "kb"].map((term) => ({ term, aliases: [] })),
-  );
-  expect(corrector("I want to code this. The KB has a page.")).toBe(
-    "I want to code this. The KB has a page.",
-  );
-});
+it("prefers the longest exact match while keeping shorter fuzzy ties", () => {
+  const correct = (terms: readonly string[], text: string) =>
+    makeSpeechTextCorrector(
+      terms,
+      terms.map((term) => ({ term, aliases: [] })),
+    )(text);
 
-it("rewrites a dictionary phrase whose spaces are not a single ASCII space", () => {
-  expect(applySpeechAliases("open git\u00a0hub", [{ term: "GitHub", aliases: ["git hub"] }])).toBe(
-    "open GitHub",
-  );
+  expect(correct(["GitHub", "GitHub Actions"], "git hub actions")).toBe("GitHub Actions");
+  expect(correct(["T3", "DAL Code"], "t 3 codex")).toBe("T3 codex");
+  expect(correct(["PostgreSQL"], "postgres is fast")).toBe("PostgreSQL is fast");
 });

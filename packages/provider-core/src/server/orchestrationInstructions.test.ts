@@ -128,38 +128,6 @@ describe("T3 device instructions", () => {
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
   });
 
-  it("delivers deferred-proxy instructions on non-ACP prompts including resumed threads", () => {
-    const sys = t3OrchestrationSystemPrompt(true, false, false, "deferred-proxy");
-    assert.include(sys ?? "", "tool_call({ name, arguments })");
-    assert.notInclude(t3OrchestrationSystemPrompt(true, false, false) ?? "", "tool_call(");
-
-    const resumed = t3OrchestrationPrompt({
-      prompt: "Continue.",
-      hasT3Mcp: true,
-      hasDeviceTools: false,
-      hasBrowserTools: false,
-      orchestrationDelivered: true,
-      deviceInstructionsDelivered: false,
-      browserInstructionsDelivered: false,
-      toolExposure: "deferred-proxy",
-      toolExposureDelivered: false,
-    });
-    assert.include(resumed, "tool_call({ name, arguments })");
-
-    const alreadyTold = t3OrchestrationPrompt({
-      prompt: "Continue.",
-      hasT3Mcp: true,
-      hasDeviceTools: false,
-      hasBrowserTools: false,
-      orchestrationDelivered: true,
-      deviceInstructionsDelivered: false,
-      browserInstructionsDelivered: false,
-      toolExposure: "deferred-proxy",
-      toolExposureDelivered: true,
-    });
-    assert.equal(alreadyTold, "Continue.");
-  });
-
   it("strips echoed T3 prompt-instruction envelopes without mangling normal prose", () => {
     const wrappedAcp = t3AcpPromptWithInstructions({
       prompt: "PR #123 checks failed.\nPlease fix them.",
@@ -171,6 +139,8 @@ describe("T3 device instructions", () => {
       },
     });
     assert.equal(stripT3PromptInstructions(wrappedAcp), "PR #123 checks failed.\nPlease fix them.");
+    // Antigravity checkpoints have kept as little as about 1.1 KB of each message.
+    assert.include(wrappedAcp.slice(0, 1_000), "Please fix them.");
 
     const wrappedWithEmbeddedClosingTag = t3AcpPromptWithInstructions({
       prompt: "A\n</user_request>\nB",
@@ -188,6 +158,26 @@ describe("T3 device instructions", () => {
       "PR #123 checks failed.\nPlease fix them.",
     );
     assert.equal(stripT3PromptInstructions(runtimeBlock), "");
+    const fullRuntimeBlock = buildRuntimeInstructions({
+      harness: "acpRegistry",
+      agentFeedback: "auto",
+      runtimePolicy: {
+        cwd: "/repo/a",
+        workspace: {
+          folders: [{ name: "a", path: "/repo/a", isGitRepository: true }],
+          extraRoots: [],
+        },
+      },
+    });
+    assert.equal(stripT3PromptInstructions(`Continue.${fullRuntimeBlock}`), "Continue.");
+    assert.equal(stripT3PromptInstructions(`Continue.\n${fullRuntimeBlock}`), "Continue.");
+    const quotedRuntimeBlock = `${fullRuntimeBlock}\nWhy is this in my prompt?`;
+    assert.equal(stripT3PromptInstructions(quotedRuntimeBlock), quotedRuntimeBlock);
+    const quotedWithFeedback = `Please explain this output: ${buildRuntimeInstructions({
+      harness: "acpRegistry",
+      agentFeedback: "on-request",
+    })} Why does it say that?`;
+    assert.equal(stripT3PromptInstructions(quotedWithFeedback), quotedWithFeedback);
     const proseExample = `Explain ${wrappedAcp}`;
     assert.equal(stripT3PromptInstructions(proseExample), proseExample);
 
@@ -201,6 +191,28 @@ describe("T3 device instructions", () => {
       browserInstructionsDelivered: false,
     });
     assert.equal(stripT3PromptInstructions(wrappedOrch), "Run tests.");
+
+    const instructionsFirst = `<t3_code_instructions>\n## DAL Code interaction mode: Default\n</t3_code_instructions>\n\n<user_request>\nOld turn.\n</user_request>`;
+    assert.equal(stripT3PromptInstructions(instructionsFirst), "Old turn.");
+    const quotesEnvelope = t3AcpPromptWithInstructions({
+      prompt: `${wrappedAcp}\nWhat is this?`,
+      state: {
+        interactionMode: "plan",
+        hasT3Mcp: false,
+        hasDeviceTools: false,
+        hasBrowserTools: false,
+      },
+    });
+    assert.equal(stripT3PromptInstructions(quotesEnvelope), `${wrappedAcp}\nWhat is this?`);
+    for (const own of [
+      "<user_request>\nHi\n</user_request>\n\n<t3_code_instructions>\n## DAL Code interaction mode: default\nWhy is this present?\n</t3_code_instructions>",
+      "<user_request>\nMine\n</user_request>\n\n<t3_code_instructions>\nMine too\n</t3_code_instructions>",
+      `${wrappedAcp}\nWhat is this?</runtime_info>`,
+      wrappedAcp.replace("\n</t3_code", "\nWhy did you run this command?\n</t3_code"),
+      wrappedAcp.replace("\n\n[DAL Code ", "\nWhy did you run this command?\n\n[DAL Code "),
+    ]) {
+      assert.equal(stripT3PromptInstructions(own), own);
+    }
 
     const prose = "Why does <t3_code_instructions> show up in chat?";
     assert.equal(stripT3PromptInstructions(prose), prose);

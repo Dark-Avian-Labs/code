@@ -28,20 +28,21 @@ function ScrollArea({
   hideScrollbars = false,
   chainVerticalScroll = false,
   observeContent = false,
-  contentClassName,
   radius = "inherit",
   viewportTabIndex,
   focusRing = true,
   ...props
 }: ScrollAreaPrimitive.Root.Props & {
-  scrollFade?: boolean;
+  /**
+   * "horizontal" is for content that only overflows sideways and can be very tall: it uses one
+   * gradient, because Chromium rasterizes the four-sided mask slowly at some subpixel heights.
+   */
+  scrollFade?: boolean | "horizontal";
   scrollFadePadding?: boolean;
   scrollbarGutter?: boolean;
   hideScrollbars?: boolean;
   chainVerticalScroll?: boolean;
   observeContent?: boolean;
-  /** Classes for the measured content wrapper. Percentage heights resolve against the viewport. */
-  contentClassName?: string;
   radius?: "inherit" | "none";
   viewportTabIndex?: number;
   /**
@@ -71,8 +72,11 @@ function ScrollArea({
           focusRing &&
             "transition-shadow focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
           chainVerticalScroll && "overscroll-y-auto",
-          scrollFade &&
-            "mask-t-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-start)))] mask-b-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-end)))] mask-l-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-start)))] mask-r-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-end)))] focus-visible:mask-none [--fade-size:1.5rem]",
+          scrollFade && "focus-visible:mask-none [--fade-size:1.5rem]",
+          scrollFade === true &&
+            "mask-t-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-start)))] mask-b-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-end)))] mask-l-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-start)))] mask-r-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-end)))]",
+          scrollFade === "horizontal" &&
+            "mask-[linear-gradient(to_right,transparent,black_min(var(--fade-size),var(--scroll-area-overflow-x-start)),black_calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-end))),transparent)] mask-no-repeat",
           scrollFade && scrollFadePadding && "scroll-p-[var(--fade-size)]",
           scrollFade && !scrollFadePadding && "has-focus-visible:mask-none",
           scrollbarGutter && "scrollbar-gutter-stable",
@@ -83,7 +87,7 @@ function ScrollArea({
       >
         {observeContent ? (
           // Base UI only observes content resizes through Content; minWidth overrides its fit-content default.
-          <ScrollAreaPrimitive.Content className={contentClassName} style={{ minWidth: 0 }}>
+          <ScrollAreaPrimitive.Content style={{ minWidth: 0 }}>
             {children}
           </ScrollAreaPrimitive.Content>
         ) : (

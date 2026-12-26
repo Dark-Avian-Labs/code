@@ -13,12 +13,8 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, ExternalLinkIcon, PlusIcon, XIcon } from "lucide-react";
 import { useState, type ElementType } from "react";
-import type {
-  EnvironmentId,
-  IssueTrackerConnection,
-  IssueTrackerConnectionList,
-  ProjectId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { IssueTrackerConnection, IssueTrackerConnectionList } from "@t3tools/contracts/issue";
 
 import { useEnvironmentQuery } from "../../state/query";
 import { issueTrackerEnvironment } from "../../state/issueTrackers";
@@ -204,7 +200,7 @@ function TrackerRow({
             {tracker.workspace ? (
               <span className="truncate text-xs text-muted-foreground">{tracker.workspace}</span>
             ) : null}
-            {tracker.connected && tracker.account === null && !tracker.unverified ? (
+            {tracker.connected && tracker.account === null ? (
               <Badge variant="destructive" size="sm">
                 <T>Credential rejected</T>
               </Badge>
@@ -370,12 +366,10 @@ function ProjectBindings({
         // A project bound to another tracker or account keeps that binding; this picker shows it unbound.
         const value = bound(project.id);
         const options = issueTrackerScopeOptions(tracker, value);
-        const location = project.workspaceRoot;
         return (
           <SettingsRow
             key={project.id}
             title={project.title}
-            description={<span className="break-words">{location}</span>}
             control={
               <Select
                 multiple
@@ -384,7 +378,7 @@ function ProjectBindings({
                 onValueChange={(next) => void change(project.id, next)}
               >
                 <SelectTrigger
-                  aria-label={gt`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: `${project.title} (${location})` }}`}
+                  aria-label={gt`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: project.title }}`}
                   className="w-full @min-[32rem]/settings-row:w-56"
                   size="sm"
                 >

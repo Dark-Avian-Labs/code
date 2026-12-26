@@ -46,6 +46,15 @@ import kotlin.math.sqrt
 internal object AttachmentImporter {
   private const val ATTACHMENTS_REL_DIR = "composer-attachments"
   private const val THUMB_EDGE_PX = 256
+  private val HEIC_MIME_TYPES = setOf("image/heic", "image/heif")
+  // Keep in sync with GENERIC_MIME_TYPES in packages/shared/src/image.ts.
+  private val GENERIC_MIME_TYPES = setOf(
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/unknown",
+    "video/mp2t",
+    "video/vnd.dlna.mpeg-tts",
+  )
 
   fun importUris(
     context: Context,
@@ -58,8 +67,7 @@ internal object AttachmentImporter {
     val limit = options.selectionLimit.toInt().takeIf { it > 0 } ?: Int.MAX_VALUE
     val allowedImageMimes = options.imageMimeTypes.map { it.lowercase(Locale.ROOT) }.toSet()
 
-    for (uri in uris) {
-      if (attachments.size >= limit) break
+    for (uri in uris.take(limit)) {
       val displayName = resolveDisplayName(context, uri)
       try {
         val picked = importOne(context, uri, displayName, options, allowedImageMimes, treatImagesOnlyAsImage)
@@ -94,7 +102,7 @@ internal object AttachmentImporter {
         copyUriToFile(context, uri, source)
         val sourceBytes = source.length()
         if (sourceBytes <= 0L) return null
-        if (!treatImagesOnlyAsImage && options.maxImageBytes > 0 && sourceBytes > options.maxImageBytes.toLong()) {
+        if (!treatImagesOnlyAsImage && options.maxImageBytes > 0 && sourceBytes > options.maxImageBytes.toLong() * 8) {
           return savePlainFile(source, outDir, displayName, mime)
         }
         return saveFittedImage(source, outDir, displayName, mime, options, allowedImageMimes)
@@ -408,14 +416,15 @@ internal object AttachmentImporter {
   }
 
   private fun resolveMimeType(context: Context, uri: Uri, displayName: String): String {
-    if (uri.scheme == "content") {
-      context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() }?.let { return it }
-    }
+    val reported =
+      if (uri.scheme == "content") context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() } else null
+    val isGeneric = reported?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) in GENERIC_MIME_TYPES
+    if (reported != null && !isGeneric) return reported
     val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-    if (ext.isNotEmpty()) {
-      MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
-    }
-    return "application/octet-stream"
+    val inferred = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+    if (reported == null) return inferred ?: "application/octet-stream"
+    // Only HEIC needs conversion: resizing another picture could drop its animation or original bytes.
+    return inferred?.takeIf { it in HEIC_MIME_TYPES } ?: reported
   }
 
   private fun extensionFor(displayName: String, mime: String, fallback: String): String {

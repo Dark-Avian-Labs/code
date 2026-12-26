@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import { isHttpClientError } from "effect/http/HttpClientError";
+import * as HttpClientError from "effect/http/HttpClientError";
 
 /** Only unavailable is retryable. Descriptions expose relay explanations and trace IDs, never request details. */
 export class RelayRequestError extends Schema.TaggedError<RelayRequestError>()(
@@ -15,8 +15,6 @@ export class RelayRequestError extends Schema.TaggedError<RelayRequestError>()(
     description: Schema.String,
     /** How long the relay asked callers to wait (`Retry-After`) before retrying. */
     retryAfterMillis: Schema.optionalKey(Schema.Number),
-    /** The relay's clock (`Date`) on an unauthorized answer, to re-date a proof the host clock skewed. */
-    relayDateMillis: Schema.optionalKey(Schema.Number),
   },
 ) {
   override get message(): string {
@@ -36,7 +34,8 @@ export function relayRequestError(cause: unknown): RelayRequestError {
 }
 
 function relayFailureReason(cause: unknown): string {
-  if (isHttpClientError(cause)) return `The relay request failed (${cause.reason._tag}).`;
+  if (HttpClientError.isHttpClientError(cause))
+    return `The relay request failed (${cause.reason._tag}).`;
   if (Cause.isTimeoutError(cause)) return "The relay did not respond in time.";
   return "The relay returned an unexpected response.";
 }
@@ -108,12 +107,7 @@ export const filterRelayResponse = Effect.fn("cloud.filter_relay_response")(func
     return yield* new RelayRequestError({ rejection: "unavailable", description });
   }
   if (response.status === 401) {
-    const relayDateMillis = Date.parse(response.headers["date"] ?? "");
-    return yield* new RelayRequestError({
-      rejection: "unauthorized",
-      description,
-      ...(Number.isFinite(relayDateMillis) ? { relayDateMillis } : {}),
-    });
+    return yield* new RelayRequestError({ rejection: "unauthorized", description });
   }
   if (response.status === 403) {
     return yield* new RelayRequestError({ rejection: "forbidden", description });

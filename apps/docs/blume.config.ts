@@ -33,24 +33,34 @@ export default defineConfig({
   title: "DAL Code Docs",
   description:
     "How to install, use, and run DAL Code, the open-source control plane for coding agents.",
-  logo: { image: "/logo.svg", text: "Code", href: "https://darkavianlabs.com" },
-  github: { owner: "Dark-Avian-Labs", repo: "code", dir: "apps/docs" },
+  logo: { image: "/logo.svg", text: "Code", href: "https://t3.codes" },
+  github: { owner: "pingdotgg", repo: "t3code", dir: "apps/docs" },
   theme: { mode: "dark", toggle: false },
   content: { root: DOCS_ROOT },
   navigation: {
     sidebar: sidebarFromReadme(),
-    actions: [
-      { href: "https://git.darkavianlabs.com/Dark-Avian-Labs/code/releases", label: "Download" },
-    ],
+    actions: [{ href: "https://t3.codes/download", label: "Download" }],
     // The footer lists GitHub as a text link, like t3.codes.
     repo: false,
   },
   // Mirrors the t3.codes footer in apps/marketing/src/layouts/Layout.astro.
   footer: {
-    copyright: `© ${new Date().getFullYear()} T3 Tools Inc and Lutz Schwemer Panchez (https://darkavianlabs.com) · MIT licensed`,
+    copyright: `© ${new Date().getFullYear()} T3 Tools Inc · MIT licensed`,
     links: [
-      { label: "Source", href: "https://git.darkavianlabs.com/Dark-Avian-Labs/code" },
-      { label: "Download", href: "https://git.darkavianlabs.com/Dark-Avian-Labs/code/releases" },
+      { label: "GitHub", href: "https://github.com/pingdotgg/t3code" },
+      { label: "Discord", href: "https://discord.gg/jn4EGJjrvv" },
+      { label: "Download", href: "https://t3.codes/download" },
+      {
+        label: "iOS app",
+        href: "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
+      },
+      {
+        label: "Android app",
+        href: "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
+      },
+      { label: "Terms", href: "https://t3.codes/terms-of-service" },
+      { label: "Privacy", href: "https://t3.codes/privacy-policy" },
+      { label: "Security", href: "https://t3.codes/security-policy" },
     ],
   },
   ai: { openInChat: false },

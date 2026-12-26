@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
@@ -18,14 +18,13 @@ import {
   withWorkflowRun,
 } from "@t3tools/client-runtime/workflows";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  ThreadId,
   type WorkflowRunReference,
   type WorkflowRunSubject,
-  WorkflowRequestError,
   type WorkflowStep,
-} from "@t3tools/contracts";
+  WorkflowRequestError,
+} from "@t3tools/contracts/workflow";
 import { useMessages, part, plural, T, useGT, Var } from "gt-react";
 import {
   ArrowLeftIcon,
@@ -42,13 +41,17 @@ import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { resolveShortcutCommand } from "../../keybindings";
+import { latinLetterKey } from "../../lib/surfaceShortcutKey";
 import { cn, isMacPlatform } from "../../lib/utils";
-import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useEnvironmentQuery } from "../../state/query";
-import { serverEnvironment } from "../../state/server";
+import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { textDirection } from "../../textDirection";
 import ChatMarkdown from "../ChatMarkdown";
+import { threadShortcutContext } from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Kbd } from "../ui/kbd";
@@ -241,16 +244,6 @@ export function WorkflowInbox({
   const gt = useGT();
   const wide = useMediaQuery("md");
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
-  const runDetailQuery = (runId: string) => {
-    const parentId = live.data?.runs.find((run) => run.runId === runId)?.parentRunId;
-    const includeParent =
-      parentId === undefined ||
-      (parentId !== null && !live.data?.runs.some((run) => run.runId === parentId));
-    return serverEnvironment.workflowRun({
-      environmentId,
-      input: includeParent ? { runId, includeParent: true } : { runId },
-    });
-  };
   const canAnswer = useAtomValue(
     serverEnvironment.answerWorkflowQuestion.permissionAtom(environmentId),
   );
@@ -318,7 +311,9 @@ export function WorkflowInbox({
   const wanted = named ?? picked?.runId ?? null;
   const lookUp =
     wanted !== null && live.data !== null && !live.data.runs.some((run) => run.runId === wanted);
-  const unlisted = useEnvironmentQuery(lookUp ? runDetailQuery(wanted) : null);
+  const unlisted = useEnvironmentQuery(
+    lookUp ? serverEnvironment.workflowRun({ environmentId, input: { runId: wanted } }) : null,
+  );
   const snapshot =
     live.data === null ||
     (named !== null && lookUp && unlisted.data === null && unlisted.error === null)
@@ -434,10 +429,16 @@ export function WorkflowInbox({
   const runShown = selected !== null && (ask === null || runOpen);
   const runNode = selected === null ? undefined : nodeById.get(selected.runId);
   const detailRunId = ask?.question.runId ?? selected?.runId ?? null;
-  const detail = useEnvironmentQuery(detailRunId === null ? null : runDetailQuery(detailRunId));
+  const detail = useEnvironmentQuery(
+    detailRunId === null
+      ? null
+      : serverEnvironment.workflowRun({ environmentId, input: { runId: detailRunId } }),
+  );
   // A question asked by a run the row's run invoked: the row's own run lists items too.
   const rowDetail = useEnvironmentQuery(
-    selected === null || selected.runId === detailRunId ? null : runDetailQuery(selected.runId),
+    selected === null || selected.runId === detailRunId
+      ? null
+      : serverEnvironment.workflowRun({ environmentId, input: { runId: selected.runId } }),
   );
   const links =
     selected === null
@@ -716,14 +717,7 @@ export function WorkflowInbox({
   };
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (
-      event.defaultPrevented ||
-      event.isComposing ||
-      event.keyCode === 229 ||
-      isCommandPaletteOpen()
-    ) {
-      return;
-    }
+    if (event.defaultPrevented || isCommandPaletteOpen()) return;
     const area = focusAreaOf(event.target);
     if (event.metaKey || event.ctrlKey || event.altKey) {
       // The reason field's own way to send the choice it is armed with.
@@ -754,6 +748,12 @@ export function WorkflowInbox({
       return;
     }
     const escape = event.key === "Escape";
+    // A configured shortcut on this key keeps it: only the typed character counts then.
+    const bound =
+      resolveShortcutCommand(event, appAtomRegistry.get(primaryServerKeybindingsAtom), {
+        readContext: () => threadShortcutContext(null),
+      }) !== null;
+    const key = bound ? event.key : latinLetterKey(event);
     // J, K and L move from anywhere they mean nothing else, and the numbers arm from the areas
     // in KEY_AREAS. A number only arms a choice and Enter sends it, so a stray key never answers.
     // A focused button's own Enter must not answer too, so arming from one hands focus to the
@@ -783,12 +783,12 @@ export function WorkflowInbox({
       void submit(selected, choice);
     };
     const navigate = () => {
-      if (event.key === "j" || event.key === "k") {
+      if (key === "j" || key === "k") {
         event.preventDefault();
-        pick(workflowInboxStep(queue, current?.key ?? null, event.key === "j" ? 1 : -1, stops));
+        pick(workflowInboxStep(queue, current?.key ?? null, key === "j" ? 1 : -1, stops));
         return true;
       }
-      if (event.key === "l" && links !== null && links.inApp.length > 0) {
+      if (key === "l" && links !== null && links.inApp.length > 0) {
         event.preventDefault();
         toggleLinked();
         return true;
@@ -843,7 +843,7 @@ export function WorkflowInbox({
       event.preventDefault();
       pick(workflowInboxStep(queue, current?.key ?? null, step, stops));
     };
-    switch (event.key) {
+    switch (key) {
       case "j":
       case "ArrowDown":
         return move(1);
@@ -1106,7 +1106,6 @@ export function WorkflowInbox({
       key={node.run.runId}
       environmentId={environmentId}
       node={node}
-      detail={node.run.runId === detailRunId ? detail : rowDetail}
       parent={nodeById.get(node.run.parentRunId ?? "")?.run ?? null}
       shownTab={shownTab}
       embedded
@@ -1147,7 +1146,6 @@ export function WorkflowInbox({
                 aria-label={allRuns ? gt`Filter runs` : gt`Filter questions`}
                 onChange={(event) => setFilter({ ...filter, text: event.currentTarget.value })}
                 onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                   if (event.key === "Enter" || event.key === "ArrowDown") {
                     event.preventDefault();
                     focusList();
@@ -1544,13 +1542,17 @@ function InboxRowItem({
       ) : (
         <ItemGlyph item={row.item} />
       )}
-      <span className={cn("min-w-0 flex-1 truncate", answered !== null && "line-through")}>
+      <span
+        dir="auto"
+        className={cn("min-w-0 flex-1 truncate", answered !== null && "line-through")}
+      >
         {title}
       </span>
       {node === null ? null : <WorkflowRunTrack node={node} className="hidden sm:flex" />}
       {answered !== null || pending !== null || asks || node === null ? (
         <>
           <span
+            dir="auto"
             className={cn(
               "w-28 shrink-0 truncate text-xs",
               failed
@@ -1590,7 +1592,7 @@ function RowAge({ value, nowMs }: { readonly value: string | null; readonly nowM
       data-row-age
       className="w-16 shrink-0 text-right text-xs whitespace-nowrap text-muted-foreground tabular-nums"
     >
-      {value === null ? null : formatRelativeTimeLabel(value, nowMs, m)}
+      {value === null ? null : formatRelativeTimeLabel(value, m, nowMs)}
     </span>
   );
 }
@@ -1793,11 +1795,13 @@ function InboxPreview({
                   >
                     <span className="flex w-full items-center gap-2 text-sm font-medium">
                       <Kbd variant="outline">{index + 1}</Kbd>
-                      <span className="min-w-0 flex-1 truncate">{choice.value}</span>
+                      <span dir="auto" className="min-w-0 flex-1 truncate">
+                        {choice.value}
+                      </span>
                       {isPending ? <Spinner className="size-3.5" /> : null}
                     </span>
                     {choice.description === null ? null : (
-                      <span className="line-clamp-2 text-xs text-muted-foreground">
+                      <span dir="auto" className="line-clamp-2 text-xs text-muted-foreground">
                         {choice.description}
                       </span>
                     )}
@@ -1905,7 +1909,11 @@ function RunContext({
       </div>
       <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
         <span className="font-medium text-warning-foreground">{kindLabel}</span>
-        {asks === null ? null : <span className="min-w-0 truncate text-foreground/80">{asks}</span>}
+        {asks === null ? null : (
+          <span dir="auto" className="min-w-0 truncate text-foreground/80">
+            {asks}
+          </span>
+        )}
         <span aria-hidden>·</span>
         <span>
           <T>
@@ -2092,6 +2100,7 @@ function Evidence({ steps: all }: { readonly steps: ReadonlyArray<WorkflowStep> 
         {steps.map((step) => (
           <li key={step.name} className="flex min-w-0 gap-2">
             <span
+              dir="auto"
               className={cn(
                 "w-24 shrink-0 truncate font-medium",
                 step.status === "failed" && "text-destructive-foreground",
@@ -2099,7 +2108,7 @@ function Evidence({ steps: all }: { readonly steps: ReadonlyArray<WorkflowStep> 
             >
               {step.name}
             </span>
-            <span className="min-w-0 flex-1 truncate text-muted-foreground">
+            <span dir="auto" className="min-w-0 flex-1 truncate text-muted-foreground">
               {(step.said ??
                 workflowResultLines(step.result)
                   .map((line) =>

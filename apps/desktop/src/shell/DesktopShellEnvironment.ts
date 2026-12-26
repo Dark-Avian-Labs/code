@@ -1,8 +1,10 @@
-import { DesktopShellEnvironmentSnapshot, ShellEnvironmentPatch } from "@t3tools/contracts";
+import {
+  DesktopShellEnvironmentSnapshot,
+  ShellEnvironmentPatch,
+} from "@t3tools/contracts/resourceTelemetry";
 import {
   applyShellEnvironment,
   buildEnvironmentCaptureCommand,
-  extractEnvironmentValues,
   listExistingPosixCliDirs,
   listLoginShellCandidates,
   mergePathValues,
@@ -15,7 +17,6 @@ import {
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Deferred from "effect/Deferred";
 import * as Path from "effect/Path";
@@ -93,12 +94,15 @@ export class DesktopShellEnvironmentCommandTimeoutError extends Schema.TaggedErr
 export class DesktopShellEnvironment extends Context.Service<
   DesktopShellEnvironment,
   {
-    // True once a matching cache or finished discovery prepared PATH; false keeps server hydration.
+    // Desktop owns discovery, including on cache misses; the backend receives updates over fd4.
     readonly installIntoProcess: Effect.Effect<boolean>;
     readonly awaitDiscovery: Effect.Effect<boolean>;
     /** Whether the user's own login shell, not a fallback, gave the PATH a new terminal gets. */
     readonly awaitUserShellDiscovery: Effect.Effect<boolean>;
-    /** Whether discovery has settled (the user's shell answered or retries ran out), without waiting. */
+    /**
+     * Whether the user's own login shell answered, so its telemetry opt-outs are in this process,
+     * without waiting. Stays false through a cached PATH, a fallback shell, and failed retries.
+     */
     readonly discoveryFinished: Effect.Effect<boolean>;
     readonly updates: Stream.Stream<DesktopShellEnvironmentSnapshot>;
   }
@@ -128,6 +132,7 @@ const LOGIN_SHELL_ENV_NAMES = [
   "SSL_CERT_DIR",
   "NODE_EXTRA_CA_CERTS",
   "T3CODE_TELEMETRY_ENABLED",
+  "T3CODE_TELEMETRY_TIER",
   "DO_NOT_TRACK",
   "T3CODE_FEATURE_FLAGS",
   "T3CODE_RELEASE_BASE_URL",
@@ -143,10 +148,9 @@ const WINDOWS_PROFILE_ENV_NAMES = [
   "FNM_DIR",
   "FNM_MULTISHELL_PATH",
   "T3CODE_TELEMETRY_ENABLED",
+  "T3CODE_TELEMETRY_TIER",
   "DO_NOT_TRACK",
 ] as const;
-// launchd's default agent, inherited by every Mac app; an agent the profile starts (1Password, gpg) should win.
-const LAUNCHD_SSH_AUTH_SOCK = /\/com\.apple\.launchd\.[^/]+\/Listeners$/u;
 const LOCALE_ENV_NAMES = ["LANG", "LC_ALL", "LC_CTYPE"] as const;
 const ANDROID_SDK_ENV_NAMES = ["ANDROID_HOME", "ANDROID_SDK_ROOT"] as const;
 const FALLBACK_LC_CTYPE = "en_US.UTF-8";
@@ -180,6 +184,15 @@ const trimNonEmpty = (value: string | null | undefined): Option.Option<string> =
 // POSIX directory names may begin or end with whitespace; mergePathValues trims only on Windows.
 const nonEmptyPath = (value: string | null | undefined): Option.Option<string> =>
   Option.fromNullishOr(value).pipe(Option.filter((entry) => entry.length > 0));
+
+// macOS ICU has a null default locale, which segfaults Electron at startup, when the language in
+// LANG or LC_ALL is longer than 11 bytes. ICU counts an "i-" or "x-" prefix as part of it.
+const usableLocale = (value: string | null | undefined): Option.Option<string> =>
+  trimNonEmpty(value).pipe(
+    Option.filter(
+      (locale) => Buffer.byteLength(/^(?:[ix][_-])?[^_.@-]*/iu.exec(locale)?.[0] ?? "") <= 11,
+    ),
+  );
 
 const readEnvPath = (env: NodeJS.ProcessEnv): Option.Option<string> =>
   nonEmptyPath(env.PATH ?? env.Path ?? env.path);
@@ -263,7 +276,27 @@ const captureWindowsEnvironmentCommand = (names: ReadonlyArray<string>) =>
     }),
   ].join("; ");
 
-const extractEnvironment = extractEnvironmentValues;
+const extractEnvironment = (output: string, names: ReadonlyArray<string>): EnvironmentPatch => {
+  const environment: EnvironmentPatch = {};
+
+  for (const name of names) {
+    const start = output.indexOf(startMarker(name));
+    if (start === -1) continue;
+
+    const valueStart = start + startMarker(name).length;
+    const endLine = new RegExp(`\\r?\\n${endMarker(name)}(?=\\r?\\n|$)`, "g");
+    endLine.lastIndex = valueStart;
+    const endMatch = endLine.exec(output);
+    if (endMatch === null) continue;
+
+    const value = output.slice(valueStart, endMatch.index).replace(/^\r?\n/, "");
+    if (value.length > 0) {
+      environment[name] = value;
+    }
+  }
+
+  return environment;
+};
 
 const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(function* (input: {
   readonly probe: DesktopShellEnvironmentProbe;
@@ -273,6 +306,7 @@ const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(
   readonly timeout: Duration.Duration;
   readonly terminateGrace?: Duration.Duration;
   readonly shell?: boolean;
+  readonly optional?: boolean;
 }): Effect.fn.Return<
   string,
   DesktopShellEnvironmentCommandError | DesktopShellEnvironmentCommandTimeoutError,
@@ -298,6 +332,10 @@ const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(
       });
     }),
   ).pipe(
+    Effect.catchIf(
+      (cause) => input.optional === true && cause.reason._tag === "NotFound",
+      () => Effect.succeed(["", 0] as const),
+    ),
     Effect.mapError(
       (cause) =>
         new DesktopShellEnvironmentCommandError({
@@ -383,13 +421,7 @@ const readLoginShellEnvironment = (
           DesktopShellEnvironmentCommandError: (error) =>
             logShellEnvironmentCommandError(error).pipe(Effect.as("")),
         }),
-        Effect.map((output) => {
-          const environment: EnvironmentPatch = {};
-          for (const [name, value] of Object.entries(extractEnvironment(output, names))) {
-            if (value !== undefined) environment[name] = value;
-          }
-          return environment;
-        }),
+        Effect.map((output) => extractEnvironment(output, names)),
       );
 
 const readLaunchctlPath = (env: NodeJS.ProcessEnv) =>
@@ -439,6 +471,8 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
         env,
         timeout,
         terminateGrace: budget.terminateGrace,
+        // Windows ships powershell.exe; PowerShell 7 is a separate install.
+        optional: command === "pwsh.exe",
       }).pipe(
         Effect.catchTags({
           DesktopShellEnvironmentCommandError: (error) => {
@@ -452,10 +486,7 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
           },
         }),
       );
-      const environment: EnvironmentPatch = {};
-      for (const [name, value] of Object.entries(extractEnvironment(output, names))) {
-        if (value !== undefined) environment[name] = value;
-      }
+      const environment = extractEnvironment(output, names);
       if (Object.keys(environment).length > 0) {
         return { environment, fromFallback };
       }
@@ -497,13 +528,18 @@ const installWindowsEnvironment = Effect.fn("desktop.shellEnvironment.installWin
     if (!config.env.FNM_MULTISHELL_PATH && profile.FNM_MULTISHELL_PATH) {
       config.env.FNM_MULTISHELL_PATH = profile.FNM_MULTISHELL_PATH;
     }
-    for (const name of ["T3CODE_TELEMETRY_ENABLED", "DO_NOT_TRACK"] as const) {
+    for (const name of [
+      "T3CODE_TELEMETRY_ENABLED",
+      "T3CODE_TELEMETRY_TIER",
+      "DO_NOT_TRACK",
+    ] as const) {
       if (!config.env[name] && profile[name]) {
         config.env[name] = profile[name];
       }
     }
     const prepared = Boolean(noProfile.PATH && profile.PATH);
-    return { prepared, fromUserShell: prepared && !fromFallback };
+    const fromUserShell = prepared && !fromFallback;
+    return { prepared, fromUserShell, profileKnown: fromUserShell };
   },
 );
 
@@ -521,6 +557,7 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
     const fileSystem = yield* FileSystem.FileSystem;
     const shellEnvironment: EnvironmentPatch = {};
     const userShells = listUserShells(config.env);
+    const preferredShell = config.env.SHELL?.trim() || userShells[0];
 
     let answeredBy: string | undefined;
     let waitedForSlowShell = false;
@@ -566,20 +603,8 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
     if (Option.isSome(mergedPath)) {
       config.env.PATH = mergedPath.value;
     }
-    const shellAgent = shellEnvironment.SSH_AUTH_SOCK;
-    if (shellAgent) {
-      const inheritedAgent = config.env.SSH_AUTH_SOCK;
-      // A forwarded or explicit socket stays, and so does launchd's when the profile's is gone.
-      const replacesLaunchdAgent =
-        config.platform === "darwin" &&
-        LAUNCHD_SSH_AUTH_SOCK.test(inheritedAgent ?? "") &&
-        (yield* fileSystem.stat(shellAgent).pipe(
-          Effect.map((info) => info.type === "Socket"),
-          Effect.orElseSucceed(() => false),
-        ));
-      if (!inheritedAgent || replacesLaunchdAgent) {
-        config.env.SSH_AUTH_SOCK = shellAgent;
-      }
+    if (!config.env.SSH_AUTH_SOCK && shellEnvironment.SSH_AUTH_SOCK) {
+      config.env.SSH_AUTH_SOCK = shellEnvironment.SSH_AUTH_SOCK;
     }
 
     const shellPreferredEnvNames = [
@@ -616,6 +641,7 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
       "GH_CONFIG_DIR",
       "GLAB_CONFIG_DIR",
       "T3CODE_TELEMETRY_ENABLED",
+      "T3CODE_TELEMETRY_TIER",
       "DO_NOT_TRACK",
       "T3CODE_FEATURE_FLAGS",
       "T3CODE_RELEASE_BASE_URL",
@@ -642,7 +668,7 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
       LOCALE_ENV_NAMES.every((name) => Option.isNone(trimNonEmpty(config.env[name])))
     ) {
       for (const name of LOCALE_ENV_NAMES) {
-        const value = trimNonEmpty(shellEnvironment[name]);
+        const value = usableLocale(shellEnvironment[name]);
         if (Option.isSome(value)) {
           config.env[name] = value.value;
         }
@@ -674,12 +700,20 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
     return {
       prepared,
       fromUserShell: prepared && answeredBy !== undefined && userShells.includes(answeredBy),
+      // SHELL is the user's choice for this session, so only it can rule out an opt-out in its
+      // profile. The account shell stands in when SHELL is unset, and any shell when neither exists.
+      profileKnown: prepared && (preferredShell === undefined || answeredBy === preferredShell),
     };
   },
 );
 
-/** `fromUserShell` is false when only a fallback shell answered, whose PATH can miss folders. */
+/** `fromUserShell` is false when only a fallback shell answered, whose PATH and opt-outs can be incomplete. */
 interface ShellDiscovery {
+  /**
+   * The user's preferred shell answered, so its telemetry opt-outs are known. Narrower than
+   * `fromUserShell`: an account shell that only supplies PATH does not count.
+   */
+  readonly profileKnown: boolean;
   readonly prepared: boolean;
   readonly fromUserShell: boolean;
 }
@@ -697,7 +731,7 @@ const installShellEnvironment = (
   if (config.platform === "darwin" || config.platform === "linux") {
     return installPosixEnvironment(config);
   }
-  return Effect.succeed({ prepared: false, fromUserShell: false });
+  return Effect.succeed({ prepared: false, fromUserShell: false, profileKnown: false });
 };
 
 const ShellEnvironmentCache = Schema.fromJsonString(
@@ -726,6 +760,7 @@ const CACHED_ENV_NAMES = [
   "SSL_CERT_DIR",
   "NODE_EXTRA_CA_CERTS",
   "T3CODE_TELEMETRY_ENABLED",
+  "T3CODE_TELEMETRY_TIER",
   "DO_NOT_TRACK",
   // The server reads its flags once at start, before discovery can finish.
   "T3CODE_FEATURE_FLAGS",
@@ -778,12 +813,16 @@ export const make = Effect.gen(function* () {
   const publish = Effect.fn("desktop.shellEnvironment.publish")(function* (
     patch: ShellEnvironmentPatch,
     discovered = false,
+    profileKnown = false,
   ) {
     applyShellEnvironment(env, patch, environment.platform);
+    // After the environment holds any profile opt-out, and before a subscriber sees the snapshot.
+    if (profileKnown) yield* Deferred.succeed(settledDiscovery, undefined);
     const message: DesktopShellEnvironmentSnapshot = {
       version: 1,
       type: "shellEnvironment",
       discovered,
+      ...(profileKnown ? { profileKnown } : {}),
       platform: environment.platform,
       environment: patch,
     };
@@ -827,9 +866,10 @@ export const make = Effect.gen(function* () {
           ...Object.fromEntries(keptValues),
           ...(Option.isSome(path) ? { PATH: path.value } : {}),
         };
-        yield* publish(next, prepared);
-      } else if (prepared || Option.isNone(yield* Ref.get(latest))) {
-        yield* publish(patch, prepared);
+      }
+      // A fallback can supply PATH while the user's shell still has a chance to opt out.
+      if (prepared || Option.isNone(yield* Ref.get(latest))) {
+        yield* publish(next, final, discovery.profileKnown);
       }
       if (prepared && (Option.isNone(kept) || !kept.value.pathTrusted)) {
         const cached = Object.fromEntries(
@@ -882,18 +922,13 @@ export const make = Effect.gen(function* () {
             ),
           ),
     ),
-    Effect.onExit(() => Deferred.succeed(settledDiscovery, undefined)),
   );
-  const applyCache = yield* Effect.cached(
+  const installIntoProcess = yield* Effect.cached(
     Effect.gen(function* () {
       const cache = yield* fileSystem
         .readFileString(cachePath)
-        .pipe(
-          Effect.flatMap(decodeCache),
-          Effect.option,
-          Effect.map(Option.filter((entry) => entry.key === key)),
-        );
-      if (Option.isSome(cache)) {
+        .pipe(Effect.flatMap(decodeCache), Effect.option);
+      if (Option.isSome(cache) && cache.value.key === key) {
         const cached = Object.fromEntries(
           CACHED_ENV_NAMES.flatMap((name) => {
             const value = cache.value.environment[name];
@@ -925,22 +960,8 @@ export const make = Effect.gen(function* () {
         yield* publish(restored);
       }
       yield* Effect.forkIn(refresh, scope);
-      return Option.isSome(cache);
+      return true;
     }).pipe(Effect.withSpan("desktop.shellEnvironment.installIntoProcess")),
-  );
-  const installIntoProcess = applyCache.pipe(
-    Effect.flatMap((cacheApplied) =>
-      cacheApplied
-        ? Effect.succeed(true)
-        : Deferred.poll(discovered).pipe(
-            Effect.flatMap(Effect.transposeOption),
-            Effect.exit,
-            Effect.map(
-              (exit) =>
-                Exit.isSuccess(exit) && Option.exists(exit.value, ({ prepared }) => prepared),
-            ),
-          ),
-    ),
   );
   const updates = Stream.unwrap(
     Effect.gen(function* () {

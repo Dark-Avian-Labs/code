@@ -1,4 +1,4 @@
-import { ThreadId, TurnItemId } from "@t3tools/contracts";
+import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -7,12 +7,7 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 
-import {
-  openCodeCodeModeHtmlRenders,
-  openCodeCodeModeSentMessages,
-  openCodeToolOutput,
-  openCodeToolTurnItem,
-} from "./toolItems.ts";
+import { openCodeToolOutput, openCodeToolTurnItem } from "./toolItems.ts";
 
 describe("openCodeToolOutput", () => {
   it("preserves inline raster file content and leaves other files unserved", () => {
@@ -55,9 +50,17 @@ describe("openCodeToolTurnItem", () => {
       name: "deletion",
       toolName: "edit",
       input: { oldString: "old\n", newString: "", newText: "fallback" },
-      expected: { oldStr: "old\n", newStr: "" },
+      metadata: undefined,
+      expected: { oldStr: "old\n", newStr: "", operation: "edit" },
     },
-  ])("preserves exact file content for $name", ({ toolName, input, expected }) => {
+    {
+      name: "new file",
+      toolName: "write",
+      input: { content: "new\n" },
+      metadata: { exists: false },
+      expected: { newStr: "new\n", operation: "create" },
+    },
+  ])("preserves exact file content for $name", ({ toolName, input, metadata, expected }) => {
     const item = openCodeToolTurnItem(
       {
         id: TurnItemId.make("tool-item"),
@@ -79,52 +82,44 @@ describe("openCodeToolTurnItem", () => {
         name: toolName,
         input: { filePath: "src/index.ts", ...input },
         output: undefined,
-        completedMetadata: undefined,
-        hostPlatform: "linux",
+        completedMetadata: metadata,
       },
     );
     expect(item).toMatchObject({ type: "file_change", fileName: "src/index.ts", ...expected });
   });
 
   it.each([
-    { toolName: "bash", hostPlatform: "linux" as const, shell: "posix" },
-    { toolName: "bash", hostPlatform: "win32" as const, shell: undefined },
-    { toolName: "shell", hostPlatform: "linux" as const, shell: undefined },
-  ])(
-    "marks $toolName commands on $hostPlatform with shell $shell",
-    ({ toolName, hostPlatform, shell }) => {
-      const item = openCodeToolTurnItem(
-        {
-          id: TurnItemId.make("command-item"),
-          threadId: ThreadId.make("thread"),
-          runId: null,
-          nodeId: null,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 0,
-          status: "completed",
-          title: toolName,
-          startedAt: null,
-          completedAt: null,
-          updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
-        },
-        {
-          name: toolName,
-          input: { command: String.raw`cd x\ #tag; git --version` },
-          output: undefined,
-          completedMetadata: undefined,
-          hostPlatform,
-        },
-      );
-      expect(item).toMatchObject({
-        type: "command_execution",
-        input: String.raw`cd x\ #tag; git --version`,
-      });
-      expect("shell" in item ? item.shell : undefined).toBe(shell);
-    },
-  );
+    ["running", "patch", "*** Update File: src/my file.ts\r\n@@\r\n-old\r\n+new", "src/my file.ts"],
+    ["failed", "patch", "*** Add File: new.ts\n+new", "new.ts"],
+    ["running", "apply_patch", "*** Delete File: old.ts", "old.ts"],
+    ["running", "patch", "*** Delete File: a.ts\n*** Add File: b.ts\n+new", "patch"],
+    ["running", "patch", "*** Update File: a.ts\n*** Move to: b.ts", "patch"],
+  ] as const)("labels a %s %s without file metadata for %s", (status, name, body, fileName) => {
+    const base = {
+      id: TurnItemId.make("patch-item"),
+      threadId: ThreadId.make("thread"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 0,
+      status,
+      title: name,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe("2026-12-16T00:00:00Z"),
+    };
+    const output = status === "failed" ? "Patch failed: file already exists\n" : undefined;
+    const item = openCodeToolTurnItem(base, {
+      name,
+      input: { patchText: `*** Begin Patch\n${body}\n*** End Patch\n` },
+      output,
+      completedMetadata: undefined,
+    });
+    expect(item).toEqual({ ...base, type: "file_change", fileName, diffStr: output });
+  });
 
   it("lists the files of an OpenCode 2 patch", () => {
     const patch = (name: string) =>
@@ -157,7 +152,6 @@ describe("openCodeToolTurnItem", () => {
             { file: "b.ts", status: "added", additions: 2, deletions: 1, patch: patch("b.ts") },
           ],
         },
-        hostPlatform: "linux",
       },
     );
     expect(item).toMatchObject({
@@ -203,7 +197,6 @@ describe("openCodeToolTurnItem", () => {
           diff,
           files: names.map((name) => ({ filePath: `/workspace/${name}.txt`, type: "add" })),
         },
-        hostPlatform: "linux",
       },
     );
     const changes = names.map((name) => ({ operation: "add", path: `/workspace/${name}.txt` }));
@@ -251,7 +244,6 @@ describe("openCodeToolTurnItem", () => {
           files: [{ file: "sample.txt", patch, status: "modified", additions: 1, deletions: 1 }],
           truncated: false,
         },
-        hostPlatform: "linux",
       },
     );
     expect(item).toMatchObject({
@@ -289,7 +281,6 @@ describe("openCodeToolTurnItem", () => {
         output:
           'Found 2 matches\n/repo/src/one.ts:\n  Line 1: export const heading = "intro";\n\n\n/repo/src/two.ts:\n  Line 1: export const second = 2;',
         completedMetadata: undefined,
-        hostPlatform: "linux",
       },
     );
     expect(item).toMatchObject({
@@ -300,59 +291,5 @@ describe("openCodeToolTurnItem", () => {
         { fileName: "/repo/src/two.ts", line: 1, preview: "export const second = 2;" },
       ],
     });
-  });
-
-  it("unwraps deferred-proxy tool_call for direct and Code Mode T3 tools", () => {
-    const item = openCodeToolTurnItem(
-      {
-        id: TurnItemId.make("proxy-item"),
-        threadId: ThreadId.make("thread"),
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 0,
-        status: "completed",
-        title: "tool_call",
-        startedAt: null,
-        completedAt: null,
-        updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
-      },
-      {
-        name: "t3-code-0123456789abcdef_tool_call",
-        input: { name: "html_render", arguments: { title: "Diagram", height: 500 } },
-        output: '{"htmlRender":{"title":"Diagram"}}',
-        completedMetadata: undefined,
-        hostPlatform: "linux",
-      },
-    );
-    expect(item).toMatchObject({
-      type: "dynamic_tool",
-      toolName: "t3-code.html_render",
-      input: { title: "Diagram", height: 500 },
-    });
-
-    const meta = {
-      toolCalls: [
-        {
-          tool: "t3-code-0123456789abcdef.tool_call",
-          status: "completed",
-          input: { name: "html_render", arguments: { title: "Nested", height: 320 } },
-        },
-        {
-          tool: "t3-code-0123456789abcdef.tool_call",
-          status: "completed",
-          input: { name: "send_to_user", arguments: { message: "Done" } },
-        },
-      ],
-    };
-    expect(openCodeCodeModeHtmlRenders(meta, "t3-code-0123456789abcdef")).toEqual([
-      { index: 0, input: { title: "Nested", height: 320 } },
-    ]);
-    expect(openCodeCodeModeSentMessages(meta, "t3-code-0123456789abcdef")).toEqual([
-      { index: 1, input: { message: "Done" } },
-    ]);
   });
 });

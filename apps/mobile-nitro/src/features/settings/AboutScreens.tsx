@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
+import { storeReviewUrl } from "@t3tools/client-runtime/app-store";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import { msg } from "gt-i18n";
 import { useEffect, useState } from "react";
@@ -28,6 +29,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { copyText, hitchRecorder, shareFile } from "../../ui/uikit.ts";
 import { WebView } from "../../ui/WebView.tsx";
+import { openStorePage, storePlatform, storeUpdateAtom } from "../appStore/storeUpdate.ts";
 import { ActionRow, ConfirmRow, Note, SettingsPage, TextBlock, ToggleRow } from "./controls.tsx";
 import { formatStartupCrashReport, type StartupCrashRecord } from "./crashLog.logic.ts";
 import { clearStartupCrashRecords, loadStartupCrashRecords } from "./crashLog.ts";
@@ -37,6 +39,7 @@ export function AboutScreen() {
   const navigation = useNavigation<StackNavigationProp<SettingsRoutes>>();
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const m = useMessages();
+  const storeUpdate = useAtomValue(storeUpdateAtom);
   const isAndroid = Platform.OS === "android";
   return (
     <SettingsPage>
@@ -56,6 +59,20 @@ export function AboutScreen() {
           icon="info.circle"
           title={m(msg("Version"))}
           detail={t3Platform().appVersion()}
+        />
+        {storeUpdate === null ? null : (
+          <GroupedRow
+            icon="arrow.down.circle"
+            title={m(msg("Update available"))}
+            chevron
+            onPress={openStorePage}
+          />
+        )}
+        <GroupedRow
+          icon="star.fill"
+          title={m(msg("Rate DAL Code"))}
+          chevron
+          onPress={() => openUrl(storeReviewUrl(storePlatform))}
         />
         <GroupedRow
           icon="atom"
@@ -86,6 +103,12 @@ export function AboutScreen() {
           title={m(msg("Open source licenses"))}
           chevron
           onPress={() => navigation.push("Licenses", undefined)}
+        />
+        <GroupedRow
+          icon="doc.text"
+          title={m(msg("Legal"))}
+          chevron
+          onPress={() => navigation.push("Legal", undefined)}
         />
       </GroupedSection>
       {presentations.size === 0 ? null : (
@@ -167,11 +190,11 @@ export function ClientStorageScreen() {
         {isAndroid
           ? m(
               msg(
-                "This device caches each environment's thread list, opened threads and server config in the app cache directory so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. Android may also clear it when storage runs low.",
+                "This device caches each environment's thread list, opened threads, their images and server config in the app cache directory so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. Android may also clear it when storage runs low.",
               ),
             )
           : m(
-              msg`This device caches each environment's thread list, opened threads and server config under ${{ path: "Library/Caches/t3code" }} so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. iOS may also clear it when storage runs low.`,
+              msg`This device caches each environment's thread list, opened threads, their images and server config under ${{ path: "Library/Caches/t3code" }} so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. iOS may also clear it when storage runs low.`,
             )}
       </Note>
       <GroupedSection title={m(msg("Cached environments"))}>
@@ -346,10 +369,21 @@ export function LicenseDetailScreen() {
   );
 }
 
-const LEGAL_URL = "";
+const LEGAL_URL = "https://t3.codes/legal";
 
-function isLegalDocumentUrl(_value: string): boolean {
-  return false;
+// apps/mobile's legal-document-url allow list: the legal index and the pages it links to.
+const LEGAL_DOCUMENT_URLS = [
+  LEGAL_URL,
+  "https://t3.codes/privacy-policy",
+  "https://t3.codes/terms-of-service",
+  "https://t3.codes/security-policy",
+];
+
+function isLegalDocumentUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  const identity = `${url.origin}${url.pathname.replace(/\/+$/, "") || "/"}`;
+  return LEGAL_DOCUMENT_URLS.includes(identity);
 }
 
 /**
@@ -383,7 +417,7 @@ export function LegalScreen() {
         <WebView
           key={reloadKey}
           source={{ url: LEGAL_URL }}
-          allowedURLs={[]}
+          allowedURLs={LEGAL_DOCUMENT_URLS}
           opensLinksExternally
           javaScriptEnabled={false}
           ephemeral

@@ -1,6 +1,6 @@
-import type { OpenCodeClient } from "@opencode/client/effect";
+import type { Event, OpenCodeClient } from "@opencode/client/effect";
 import type { OpenCodeEvent } from "@opencode/protocol/groups/event";
-import type { ServerProviderUsageLimits } from "@t3tools/contracts";
+import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsageLimits";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Sse from "effect/encoding/Sse";
@@ -23,6 +23,7 @@ export interface OpenCode2UnreadableTerminal {
   readonly type: "unreadable.execution.ended";
   readonly executionType: (typeof EXECUTION_ENDS)[number];
   readonly sessionID: string;
+  readonly eventID: Event.ID | undefined;
 }
 
 export interface OpenCode2UnreadableStart {
@@ -93,11 +94,6 @@ export const NativeImageJob = Schema.Struct({
 /** events resolves on subscription acceptance; subscribe before work because the stream is volatile. */
 export interface OpenCode2Api {
   readonly client: OpenCodeClient;
-  /**
-   * A client whose requests name this location. OpenCode keeps the forms it files under the
-   * "global" session per location and finds one only there; the bundled client cannot say which.
-   */
-  readonly inDirectory: (directory: string) => Effect.Effect<OpenCodeClient>;
   readonly usageLimits: (
     directory: string | undefined,
   ) => Effect.Effect<ServerProviderUsageLimits | undefined>;

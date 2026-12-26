@@ -2,24 +2,23 @@ import { useMessages, msg, plural, part } from "gt-react";
 
 import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
 import type { ChatComposerProps } from "./ChatComposer";
-import {
-  type ComposerContextRecord,
-  type EnvironmentId,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  type PreviewAnnotationPayload,
-  type ThreadContextRecord,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
+import type {
+  ComposerContextRecord,
+  ThreadContextRecord,
+} from "@t3tools/contracts/composerContext";
+import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
 import {
   type ComposerFileAttachment,
   type ComposerThreadDraftState,
   type PersistedComposerFileAttachment,
   type PersistedComposerImageAttachment,
-  composerFileDedupKey,
   composerFileMatchesReattachMarker,
   composerFileNeedsReattach,
   composerTargetKey,
-  type DraftId,
   hydrateImagesFromPersisted,
+  readStoredComposerDrafts,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { type ComposerPromptEditorHandle } from "../ComposerPromptEditorTiptap";
@@ -38,7 +37,6 @@ import { collectComposerPromptInlineTokens } from "@t3tools/client-runtime/compo
 import { readResizeImageAttachments } from "../../hooks/useResizeImageAttachments";
 import { compressImageForStash } from "../../lib/imageCompression";
 import {
-  collectInlineContextIds,
   formatInlineContextReference,
   removeInlineContextReference,
 } from "@t3tools/client-runtime/composer-editor/inline-context-references";
@@ -89,7 +87,7 @@ import { isSideChatCommandTarget, isSideChatShortcutTarget } from "./useChatShor
 import { useStableCallback } from "../../hooks/useStableCallback";
 
 const OPEN_MODAL_DIALOG_SELECTOR =
-  ':is([data-slot="dialog-popup"], [data-slot="alert-dialog-popup"], [data-slot="command-dialog-popup"], [data-slot="sidebar"][data-mobile="true"]):is([data-open],[data-ending-style])';
+  ':is([data-slot="dialog-popup"], [data-slot="media-dialog-popup"], [data-slot="alert-dialog-popup"], [data-slot="command-dialog-popup"], [data-slot="sidebar"][data-mobile="true"]):is([data-open],[data-ending-style])';
 const OPEN_SHEET_SELECTOR = '[data-slot="sheet-popup"]:is([data-open],[data-ending-style])';
 
 export interface QueuedMessageStashMove {
@@ -132,14 +130,6 @@ export function useComposerStash(input: {
     threadDraftTarget?: ChatComposerProps["composerDraftTarget"],
   ) => ReadonlyMap<string, string>;
   readonly expandMobileComposer: () => void;
-  /**
-   * Set while an open question takes a typed answer: stashing takes that answer, its attachments
-   * and the context its chips reference, and leaves the thread's hidden draft alone.
-   */
-  readonly pendingAnswer: {
-    readonly draftTarget: DraftId;
-    readonly clear: () => void;
-  } | null;
   /** Set while the composer edits a queued message: stashing moves that message to the stash. */
   readonly editingQueuedMessage?: {
     /** False when the queued message has attachments or context records the stash cannot hold. */
@@ -178,7 +168,6 @@ export function useComposerStash(input: {
     setComposerTrigger,
     importContextRecords,
     expandMobileComposer,
-    pendingAnswer,
     editingQueuedMessage,
   } = input;
   const getComposerDraft = useComposerDraftStore((store) => store.getComposerDraft);
@@ -403,7 +392,6 @@ export function useComposerStash(input: {
           file.uploadedAttachmentId ? [file.uploadedAttachmentId] : [],
         ),
       );
-      const existingFileKeys = new Set(composerFilesNow.map(composerFileDedupKey));
       const reattachMarkers = composerFilesNow.filter(composerFileNeedsReattach);
       const restoredMarkerIds = new Set<string>();
       const duplicateFiles: PersistedComposerFileAttachment[] = [];
@@ -412,7 +400,6 @@ export function useComposerStash(input: {
       const unrestoredFileIds: string[] = [];
       for (const file of stashedFiles) {
         const expired = expiredAttachmentIds.has(file.attachmentId);
-        const key = composerFileDedupKey(file);
         const restored: ComposerFileAttachment = {
           type: "file",
           id: file.id,
@@ -437,7 +424,6 @@ export function useComposerStash(input: {
         );
         if (reattachMarker) {
           restoredMarkerIds.add(reattachMarker.id);
-          existingFileKeys.add(key);
           if (expired) {
             expiredFileNames.push(file.name);
             unrestoredFileIds.push(file.id);
@@ -448,16 +434,14 @@ export function useComposerStash(input: {
           }
           continue;
         }
-        if (existingFileKeys.has(key)) {
-          if (!expired && !retainedUploadIds.has(file.attachmentId)) {
-            duplicateFiles.push(file);
-          }
+        if (retainedUploadIds.has(file.attachmentId)) {
           unrestoredFileIds.push(file.id);
           continue;
         }
         existingFileIds.add(file.id);
-        existingFileKeys.add(key);
-        if (!expired) {
+        if (expired) {
+          expiredFileNames.push(file.name);
+        } else {
           retainedUploadIds.add(file.attachmentId);
         }
         appendedFiles.push(restored);
@@ -470,9 +454,6 @@ export function useComposerStash(input: {
       );
       const filesToAppend = appendedFiles.slice(0, capacity);
       const skippedFiles = appendedFiles.slice(capacity);
-      expiredFileNames.push(
-        ...filesToAppend.filter(composerFileNeedsReattach).map((file) => file.name),
-      );
       unrestoredFileNames = skippedFiles.map((file) => file.name);
       // A chip for a file that did not come back would stay in the prompt as an unresolved chip.
       let chipFreePrompt = promptRef.current;
@@ -488,30 +469,41 @@ export function useComposerStash(input: {
         setComposerCursor(collapseExpandedComposerCursor(chipFreePrompt, chipFreePrompt.length));
         promptChanged = true;
       }
+      const unrestoredUploads = [
+        ...duplicateFiles.map(({ id, attachmentId }) => ({ id, attachmentId })),
+        ...skippedFiles.flatMap(({ id, uploadedAttachmentId }) =>
+          uploadedAttachmentId ? [{ id, attachmentId: uploadedAttachmentId }] : [],
+        ),
+      ];
       // A non-durable take can resurrect the stash entry after a reload;
       // deleting these uploads would leave it pointing at nothing.
-      if (durable) {
-        for (const file of duplicateFiles) {
-          releasePersistedAttachmentUpload({
-            id: file.id,
-            environmentId,
-            attachmentId: file.attachmentId,
-          });
-        }
-        for (const file of skippedFiles) {
-          forgetVoiceRecording(file.name);
-          if (file.uploadedAttachmentId) {
-            releasePersistedAttachmentUpload({
-              id: file.id,
-              environmentId,
-              attachmentId: file.uploadedAttachmentId,
-            });
-          }
+      // Recordings stay too: their bytes are pruned once no draft or stash names them.
+      if (durable && unrestoredUploads.length > 0) {
+        const { draftsByThreadKey, sendingDraftsByThreadKey } = useComposerDraftStore.getState();
+        const usedUploadIds = new Set([
+          ...[...Object.values(draftsByThreadKey), ...Object.values(sendingDraftsByThreadKey)]
+            .flatMap((draft) => draft.files)
+            .map((file) => file.uploadedAttachmentId),
+          // Other tabs' drafts reach this tab only through storage.
+          ...[...readStoredComposerDrafts(), ...usePromptStashStore.getState().entries]
+            .flatMap((saved) => saved.files ?? [])
+            .map((file) => file.attachmentId),
+        ]);
+        for (const upload of unrestoredUploads) {
+          if (usedUploadIds.has(upload.attachmentId)) continue;
+          releasePersistedAttachmentUpload({ ...upload, environmentId });
         }
       }
-      const restoredFiles = [...markerReplacements, ...filesToAppend];
-      if (restoredFiles.length > 0) {
-        addComposerDraftFiles(composerDraftTarget, restoredFiles, { appendReference: true });
+      if (markerReplacements.length > 0) {
+        addComposerDraftFiles(composerDraftTarget, markerReplacements, { appendReference: true });
+      }
+      if (filesToAppend.length > 0) {
+        addComposerDraftFiles(composerDraftTarget, filesToAppend, {
+          allowDuplicates: true,
+          appendReference: true,
+        });
+      }
+      if (markerReplacements.length > 0 || filesToAppend.length > 0) {
         const restoredFilePrompt = getComposerDraft(composerDraftTarget)?.prompt;
         if (restoredFilePrompt !== undefined && restoredFilePrompt !== promptRef.current) {
           promptRef.current = restoredFilePrompt;
@@ -681,7 +673,10 @@ export function useComposerStash(input: {
     const attachmentDraft = readAttachmentDraft();
     const images = [...attachmentDraft.images];
     const files = [...attachmentDraft.files];
-    const chipRecords: ComposerContextRecord[] = [
+    const stashedRecords: ComposerContextRecord[] = [
+      ...(replyTo ? [replyTo] : []),
+      ...composerThreadContexts,
+      ...(getComposerDraft(composerDraftTarget)?.environmentContexts ?? []),
       ...readTerminalContexts().map(terminalContextRecord),
       ...composerReviewComments.map(reviewCommentContextRecord),
       ...composerPreviewAnnotations.map((annotation) =>
@@ -692,20 +687,6 @@ export function useComposerStash(input: {
         }),
       ),
     ];
-    // An answer's chips can point at records the hidden draft holds (pasted context lands there
-    // during a question, and question drafts keep deleted mentions for undo), so an answer takes
-    // only the records its text references.
-    const answerReferences = new Set(pendingAnswer ? collectInlineContextIds(prompt) : []);
-    const stashedRecords: ComposerContextRecord[] = pendingAnswer
-      ? [...composerThreadContexts, ...chipRecords].filter((record) =>
-          answerReferences.has(record.contextId),
-        )
-      : [
-          ...(replyTo ? [replyTo] : []),
-          ...composerThreadContexts,
-          ...(getComposerDraft(composerDraftTarget)?.environmentContexts ?? []),
-          ...chipRecords,
-        ];
     // The snapshot only holds compressed images; a still-compressing one would land in the
     // emptied composer instead of travelling with this entry.
     if (countPreparingComposerImages(attachmentTargetKey) > 0) {
@@ -719,7 +700,7 @@ export function useComposerStash(input: {
     if (prompt.length === 0 && images.length === 0 && files.length === 0) {
       const entries = usePromptStashStore.getState().entries;
       const entry = entries.length === 1 ? entries[0] : undefined;
-      if (entry && !entry.pendingImageCount && !pendingAnswer) {
+      if (entry && !entry.pendingImageCount) {
         await restoreStashEntry(entry);
       } else {
         toggleOpen();
@@ -862,17 +843,7 @@ export function useComposerStash(input: {
           setComposerTrigger(null);
         }
       };
-      if (pendingAnswer) {
-        promptRef.current = "";
-        pendingAnswer.clear();
-        clearComposerDraftPromptAndImages(pendingAnswer.draftTarget);
-        setComposerDraftThreadContexts(pendingAnswer.draftTarget, []);
-        for (const image of images) {
-          releaseAttachmentUpload(image.id);
-        }
-        setComposerCursor(0);
-        setComposerTrigger(null);
-      } else if (movedQueuedMessage) {
+      if (movedQueuedMessage) {
         // Written before the cancel so a failed write leaves the message queued; a refused
         // cancel takes the entry back out.
         const moved = await movedQueuedMessage.onMovedToStash({
@@ -987,11 +958,11 @@ export function useComposerStash(input: {
     ) {
       return;
     }
-    if (pendingUserInputs.length > 0 && !pendingAnswer) {
+    if (pendingUserInputs.length > 0) {
       toggleOpen();
       return;
     }
-    if (projectSelectionRequired || (activePendingProgress !== null && !pendingAnswer)) return;
+    if (projectSelectionRequired || activePendingProgress !== null) return;
     if (editingQueuedMessage && !editingQueuedMessage.canMoveToStash) return;
     void stashCurrentPromptStable();
   });

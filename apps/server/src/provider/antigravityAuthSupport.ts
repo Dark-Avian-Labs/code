@@ -1,7 +1,8 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
 
-import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { AntigravityAuthMethod } from "@t3tools/contracts/settings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
@@ -48,12 +49,8 @@ const ProfileSettingsFile = Schema.Struct({
       location: Schema.optional(Schema.String),
     }),
   ),
-  useG1Credits: Schema.Boolean,
 });
 const encodeProfileSettings = Schema.encodeSync(Schema.fromJsonString(ProfileSettingsFile));
-const ProfileSettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
-const decodeStoredProfileSettings = Schema.decodeUnknownOption(ProfileSettingsJson);
-const encodeMergedProfileSettings = Schema.encodeSync(ProfileSettingsJson);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -62,16 +59,7 @@ const browserHelperSource =
   `process.stderr.on("error",()=>process.exit(0)).write(` +
   `"${ANTIGRAVITY_AUTH_BROWSER_MARKER}"+JSON.stringify(process.argv[1])+"\\n",` +
   `()=>process.exit(0))`;
-// Node process warnings (e.g. NODE_USE_ENV_PROXY's) would break the helper's exact stderr contract.
-const browserHelperArguments = (url: string) => [
-  "--no-warnings",
-  "-e",
-  browserHelperSource,
-  "--",
-  url,
-];
 const browserPreflightUrl = "https://example.invalid/t3-antigravity-browser-preflight";
-const verifiedBrowserHelpers = new Map<string, string>();
 
 const removedEnvironmentKeys = new Set([
   "GEMINI_API_KEY",
@@ -143,48 +131,29 @@ export function antigravityAuthConfigIssue(auth: AntigravityAuthConfig): string 
     case "oauth-business":
       return auth.gcpProject && auth.gcpLocation
         ? null
-        : "Gemini Enterprise needs a GCP project and location in the Antigravity provider settings.";
+        : "Gemini Enterprise needs a Google Cloud project and region in the Antigravity provider settings.";
     case "gemini-api-key":
       return auth.apiKey ? null : "Enter a Gemini API key in the Antigravity provider settings.";
     case "agent-platform":
-      if (auth.apiKey) {
-        return "Agent Platform signs in with Application Default Credentials, not an API key. Remove the API key from the Antigravity provider settings.";
-      }
-      return auth.gcpProject && auth.gcpLocation
+      return auth.apiKey || (auth.gcpProject && auth.gcpLocation)
         ? null
-        : "Agent Platform needs a GCP project and location in the Antigravity provider settings.";
+        : "Agent Platform needs an API key, or a Google Cloud project and region, in the Antigravity provider settings.";
   }
 }
 
 /**
  * `auth.type` names the selected method so a native logout clears only that method's credentials
- * instead of every stored token. Never holds a credential. T3 owns `auth`, `gcp`, and
- * `useG1Credits`; every other key of an existing file (such as `permissions` rules saved by the
- * user or Antigravity) is kept.
+ * instead of every stored token. Never holds a credential.
  */
-function antigravityProfileSettings(
-  auth: AntigravityAuthConfig,
-  stored: string | undefined,
-  useG1Credits: boolean,
-): string {
+function antigravityProfileSettings(auth: AntigravityAuthConfig): string {
   const gcp = {
     ...(auth.gcpProject ? { project: auth.gcpProject } : {}),
     ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
   };
-  const owned = encodeProfileSettings({
+  return `${encodeProfileSettings({
     auth: { type: auth.authMethod },
     ...(Object.keys(gcp).length > 0 ? { gcp } : {}),
-    useG1Credits,
-  });
-  const {
-    auth: _auth,
-    gcp: _gcp,
-    useG1Credits: _useG1Credits,
-    ...kept
-  } = stored === undefined ? {} : Option.getOrElse(decodeStoredProfileSettings(stored), () => ({}));
-  if (Object.keys(kept).length === 0) return `${owned}\n`;
-  const ownedFields = Option.getOrThrow(decodeStoredProfileSettings(owned));
-  return `${encodeMergedProfileSettings({ ...kept, ...ownedFields })}\n`;
+  })}\n`;
 }
 
 export interface AntigravityAuthorizationUrl {
@@ -193,59 +162,34 @@ export interface AntigravityAuthorizationUrl {
   readonly state: string;
 }
 
-function authSupportError(detail: string) {
-  return new AcpErrors.AcpTransportError({ detail, cause: undefined });
+function authSupportError(detail: string, cause?: unknown) {
+  return new AcpErrors.AcpTransportError({ detail, cause });
+}
+
+const AntigravityHelperResourceCode = Schema.Literals(["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"]);
+const isHelperResourceFailure = Schema.is(Schema.Struct({ code: AntigravityHelperResourceCode }));
+
+export const ANTIGRAVITY_HELPER_RESOURCE_MESSAGE =
+  "Antigravity's helper process could not start because system resources are temporarily unavailable. Try again shortly.";
+
+/** The OS had no process, file or memory capacity to launch the browser helper. */
+export class AntigravityHelperResourceError extends Schema.TaggedError<AntigravityHelperResourceError>()(
+  "AntigravityHelperResourceError",
+  { code: AntigravityHelperResourceCode, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return ANTIGRAVITY_HELPER_RESOURCE_MESSAGE;
+  }
 }
 
 // The 1.5 CLI answers `authenticate` with this internal error when it has no sign-in and no display.
 const NATIVE_CLI_NO_BROWSER_PREFIX = "No browser is available here";
 
-export function isAntigravityNoBrowserError(error: unknown): boolean {
-  return (
-    isAcpRequestError(error) &&
-    error.code === -32603 &&
-    error.errorMessage.startsWith(NATIVE_CLI_NO_BROWSER_PREFIX)
-  );
-}
-
-export const ANTIGRAVITY_SIGN_IN_UNVERIFIED_MESSAGE =
-  "Antigravity could not verify your Google sign-in because Google did not answer. Check your connection and try again.";
-
-const CLI_LOG_NAME = /^acp-server-\d{8}_\d{6}-\d+\.log$/;
-const MAX_CLI_LOG_BYTES = 4 * 1024 * 1024;
-
-/**
- * The 1.5 CLI answers `authenticate` identically for no sign-in, a token Google rejected and a
- * refresh that never reached Google. Only the log of the newest process says which.
- */
-export const antigravityTokenRefreshUnreachable = Effect.fn("antigravityTokenRefreshUnreachable")(
-  function* (profileDirectory: string) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const logDirectory = path.join(profileDirectory, "antigravity-acp", "log");
-    const newest = (yield* fs.readDirectory(logDirectory))
-      .filter((name) => CLI_LOG_NAME.test(name))
-      .toSorted()
-      .at(-1);
-    if (newest === undefined) return false;
-    const logPath = path.join(logDirectory, newest);
-    if (Number((yield* fs.stat(logPath)).size) > MAX_CLI_LOG_BYTES) return false;
-    const verdict = (yield* fs.readFileString(logPath))
-      .split("\n")
-      .findLast(
-        (line) =>
-          line.includes("keyringAuth: timed out after") ||
-          line.includes("keyringAuth: saved token invalid: "),
-      );
-    return verdict !== undefined && !verdict.includes("keyringAuth: saved token invalid: oauth2:");
-  },
-  Effect.orElseSucceed(() => false),
-);
-
 export function isAntigravitySignInRequiredError(error: unknown): boolean {
   return (
-    (isAcpRequestError(error) && error.code === -32000) ||
-    isAntigravityNoBrowserError(error) ||
+    (isAcpRequestError(error) &&
+      (error.code === -32000 ||
+        (error.code === -32603 && error.errorMessage.startsWith(NATIVE_CLI_NO_BROWSER_PREFIX)))) ||
     (isAcpTransportError(error) && error.detail === ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE)
   );
 }
@@ -278,21 +222,18 @@ function antigravityEnvironment(
   baseEnv: NodeJS.ProcessEnv,
   auth: AntigravityAuthConfig,
 ) {
-  // Application Default Credentials are the selected credential here, not an ambient override.
-  const usesApplicationDefaultCredentials = auth.authMethod === "agent-platform" && !auth.apiKey;
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     // Windows treats environment keys as case-insensitive. Remove aliases too.
-    const name = key.toUpperCase();
-    if (
-      !removedEnvironmentKeys.has(name) ||
-      (usesApplicationDefaultCredentials && name === "GOOGLE_APPLICATION_CREDENTIALS")
-    ) {
-      environment[key] = value;
-    }
+    if (!removedEnvironmentKeys.has(key.toUpperCase())) environment[key] = value;
   }
+  // Put the GCP pair in settings.json because GOOGLE_API_KEY takes precedence in the environment.
   const credential =
-    auth.authMethod === "gemini-api-key" && auth.apiKey ? { GEMINI_API_KEY: auth.apiKey } : {};
+    auth.authMethod === "gemini-api-key" && auth.apiKey
+      ? { GEMINI_API_KEY: auth.apiKey }
+      : auth.authMethod === "agent-platform" && auth.apiKey
+        ? { GOOGLE_API_KEY: auth.apiKey }
+        : {};
   return {
     ...environment,
     ...credential,
@@ -374,9 +315,7 @@ export function antigravityUsageEnvironment(
 ) {
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    const upper = key.toUpperCase();
-    // Any SSH_CONNECTION fails `agy usage` eligibility; usage needs 1.5.22+, which honors forced file storage.
-    if (!removedEnvironmentKeys.has(upper) && upper !== "SSH_CONNECTION") environment[key] = value;
+    if (!removedEnvironmentKeys.has(key.toUpperCase())) environment[key] = value;
   }
   return {
     ...environment,
@@ -389,6 +328,8 @@ export function antigravityUsageEnvironment(
     HOME: home,
     USERPROFILE: home,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+    // Keep the older storage hint for runtimes that predate AGY_CLI_FORCE_FILE_TOKEN_STORAGE.
+    SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
     AGY_ACP_FORCE_FILE_STORAGE: "1",
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   };
@@ -406,8 +347,6 @@ class AntigravitySkillLinkError extends Schema.TaggedError<AntigravitySkillLinkE
 const antigravityUserConfigFiles = [
   ["AGENTS.md"],
   ["GEMINI.md"],
-  ["config", "AGENTS.md"],
-  ["config", "GEMINI.md"],
   ["config", "mcp_config.json"],
 ] as const;
 
@@ -587,14 +526,8 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
     yield* Effect.gen(function* () {
       const parentDir = path.dirname(link);
       if (parentDir !== input.profileDirectory && (yield* isSymlink(fs, parentDir))) return;
-      const skillDirectoryLink = link === links[0] || link === links[1];
-      const straySkillFile =
-        skillDirectoryLink &&
-        (yield* fs.stat(link).pipe(
-          Effect.map((info) => info.type === "File"),
-          Effect.orElseSucceed(() => false),
-        ));
-      const retireSkillLink = !input.linkSkillDirectories && skillDirectoryLink && !straySkillFile;
+      const retireSkillLink =
+        !input.linkSkillDirectories && (link === links[0] || link === links[1]);
       if (retireSkillLink || !(yield* fs.exists(target))) {
         // We create absolute links. Normalizing a custom link can collapse ".." across a symlink.
         const previous = yield* fs.readLink(link).pipe(Effect.option);
@@ -605,13 +538,11 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
         // An empty folder or file is the harness's placeholder from a launch without the link
         // (the CLI writes a 0-byte mcp_config.json). rmdir refuses a non-empty folder.
-        // A file where a folder link belongs is a broken placeholder, such as a Cygwin-style fake symlink.
         Effect.catch((error) =>
           Effect.tryPromise({
             try: async () => {
               const info = await NodeFSP.lstat(link);
-              if (info.isFile() && (info.size === 0 || type !== "file"))
-                return NodeFSP.unlink(link);
+              if (info.isFile() && info.size === 0) return NodeFSP.unlink(link);
               return NodeFSP.rmdir(link);
             },
             catch: (cause) => new AntigravitySkillLinkError({ link, cause }),
@@ -710,10 +641,8 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
-  readonly useG1Credits?: boolean;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
-  const useG1Credits = input.useG1Credits ?? false;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -738,7 +667,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     ));
   const helperExecutable =
     platform === "win32" ? runtimeExecutablePath.replaceAll("\\", "/") : runtimeExecutablePath;
-  const browserArguments = [helperExecutable, ...browserHelperArguments("%s")];
+  const browserArguments = [helperExecutable, "-e", browserHelperSource, "--", "%s"];
   const browserCommand = browserArguments.map(quoteBrowserArgument).join(" ");
   if (
     browserCommand.includes(platform === "win32" ? ";" : ":") ||
@@ -764,61 +693,54 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
   };
   const environment = antigravityEnvironment(profile, input.baseEnv ?? process.env, auth);
-  const runtimeInfo = yield* fs.stat(helperExecutable).pipe(Effect.option);
-  const fingerprint = Option.map(runtimeInfo, (info) =>
-    JSON.stringify([
-      platform,
-      String(info.dev),
-      String(Option.getOrUndefined(info.ino)),
-      String(info.size),
-      Option.getOrUndefined(info.mtime)?.getTime(),
-      Object.entries(environment).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-    ]),
-  );
-  const alreadyVerified =
-    Option.isSome(fingerprint) &&
-    verifiedBrowserHelpers.get(helperExecutable) === fingerprint.value;
-  if (!alreadyVerified) {
-    yield* Effect.gen(function* () {
-      const child = yield* spawner.spawn(
-        ChildProcess.make(helperExecutable, browserHelperArguments(browserPreflightUrl), {
-          env: environment,
-          extendEnv: false,
-          shell: false,
+  yield* Effect.gen(function* () {
+    const child = yield* spawner
+      .spawn(
+        ChildProcess.make(
+          helperExecutable,
+          ["-e", browserHelperSource, "--", browserPreflightUrl],
+          { env: environment, extendEnv: false, shell: false },
+        ),
+      )
+      .pipe(
+        Effect.mapError((cause) => {
+          if (!isHelperResourceFailure(cause.cause)) return cause;
+          return authSupportError(
+            ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
+            new AntigravityHelperResourceError({ code: cause.cause.code, cause }),
+          );
         }),
       );
-      const [stdout, stderr, exitCode] = yield* Effect.all(
-        [
-          collectUint8StreamText({ stream: child.stdout, maxBytes: 4_096 }),
-          collectUint8StreamText({ stream: child.stderr, maxBytes: 4_096 }),
-          child.exitCode,
-        ],
-        { concurrency: "unbounded" },
-      );
-      if (
-        Number(exitCode) !== 0 ||
-        stdout.bytes !== 0 ||
-        stdout.truncated ||
-        stderr.truncated ||
-        stderr.text !== `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"${browserPreflightUrl}"\n`
-      ) {
-        return yield* authSupportError("Antigravity browser suppression could not be verified.");
-      }
-    }).pipe(
-      Effect.scoped,
-      Effect.timeoutOrElse({
-        duration: "30 seconds",
-        orElse: () =>
-          Effect.fail(authSupportError("Antigravity browser suppression verification timed out.")),
-      }),
-      Effect.mapError((error) =>
-        error._tag === "AcpTransportError"
-          ? error
-          : authSupportError("Antigravity browser suppression could not be verified."),
-      ),
+    const [stdout, stderr, exitCode] = yield* Effect.all(
+      [
+        collectUint8StreamText({ stream: child.stdout, maxBytes: 4_096 }),
+        collectUint8StreamText({ stream: child.stderr, maxBytes: 4_096 }),
+        child.exitCode,
+      ],
+      { concurrency: "unbounded" },
     );
-    if (Option.isSome(fingerprint)) verifiedBrowserHelpers.set(helperExecutable, fingerprint.value);
-  }
+    if (
+      Number(exitCode) !== 0 ||
+      stdout.bytes !== 0 ||
+      stdout.truncated ||
+      stderr.truncated ||
+      stderr.text !== `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"${browserPreflightUrl}"\n`
+    ) {
+      return yield* authSupportError("Antigravity browser suppression could not be verified.");
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.timeoutOrElse({
+      duration: "30 seconds",
+      orElse: () =>
+        Effect.fail(authSupportError("Antigravity browser suppression verification timed out.")),
+    }),
+    Effect.mapError((error) =>
+      error._tag === "AcpTransportError"
+        ? error
+        : authSupportError("Antigravity browser suppression could not be verified.", error),
+    ),
+  );
 
   for (const directory of [geminiHome, acpDirectory]) {
     yield* fs
@@ -838,12 +760,8 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         );
     }
   }
-  const settingsPath = path.join(acpDirectory, "settings.json");
-  const storedSettings = yield* fs
-    .readFileString(settingsPath)
-    .pipe(Effect.orElseSucceed((): string | undefined => undefined));
   yield* fs
-    .writeFileString(settingsPath, antigravityProfileSettings(auth, storedSettings, useG1Credits))
+    .writeFileString(path.join(acpDirectory, "settings.json"), antigravityProfileSettings(auth))
     .pipe(
       Effect.mapError(() =>
         authSupportError("The Antigravity profile settings could not be written."),

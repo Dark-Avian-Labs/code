@@ -1,14 +1,15 @@
+import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
   isOrchestrationV2WorkActive,
   type OrchestrationV2TurnItem,
-  type PullRequestSummary,
-  type ThreadId,
-  type ThreadPullRequestKey,
-  type ThreadPullRequestLink,
-  type ThreadPullRequestSnapshot,
-  type ThreadPullRequestStack,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
+import type {
+  ThreadPullRequestKey,
+  ThreadPullRequestLink,
+  ThreadPullRequestSnapshot,
+  ThreadPullRequestStack,
+} from "@t3tools/contracts/threadPullRequest";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -58,13 +59,8 @@ const FAILED_READ_BACKOFF_MS = 60 * 1_000;
 
 // Where a shell starts a command, past `NAME=value` assignments and wrappers like `timeout 60`.
 // A create command anywhere else, as in `echo "gh pr create"`, is text, not a command that runs.
-// A compound header (`[[...]]`, `((...))`, `{ ...; }`) may also precede `do`/`then`/`else` without `;`.
-const COMPOUND_HEADER =
-  "(?:(?:for|if|elif|while|until|then|else|do)\\s+)?(?:!\\s+)?(?:\\[\\[(?:[^\\]]|\\](?!\\]))*\\]\\]|\\(\\((?:[^)]|\\)(?!\\)))*\\)\\)|\\{\\s[^{}]*[;&\\n]\\s*\\})";
 const COMMAND_START =
-  "(?:^|[;&|({`\\n])\\s*(?:(?:do|then|else)\\s+|" +
-  COMPOUND_HEADER +
-  "\\s*(?:do|then|else)\\s+)?(?:(?:\\w+=\\S*|env|time|nohup|timeout\\s+\\S+)\\s+)*";
+  "(?:^|[;&|({`\\n]|\\b(?:do|then|else)\\s)\\s*(?:(?:\\w+=\\S*|env|time|nohup|timeout\\s+\\S+)\\s+)*";
 const CREATE_COMMANDS = sourceControlDefinitions.definitions.flatMap(
   ({ kind, changeRequestCreateCommand: command }) =>
     command === undefined
@@ -95,7 +91,7 @@ const COMMAND_SEPARATOR = /&&|\|\||[;|\n]/u;
 const COMMAND_SEPARATORS = new RegExp(COMMAND_SEPARATOR, "gu");
 // Commands that print other change requests' URLs, so output beside them proves nothing.
 const LISTS_CHANGE_REQUESTS =
-  /\b(?:gh\s+(?:pr\s+(?:list|status)|search\s+prs|api)|gt\s+(?:pr\s+(?:list|status)|api)|glab\s+(?:mr\s+list|api))\b/u;
+  /\b(?:gh\s+(?:pr\s+(?:list|status)|search\s+prs|api)|glab\s+(?:mr\s+list|api))\b/u;
 const URL_LINE = /^[ \t]*(https?:\/\/\S+)[ \t]*$/gmu;
 
 /** The script a shell input runs, unwrapped from Codex's `sh -lc`. */
@@ -240,8 +236,8 @@ function replaceCarriedText(
 
 /** The commands a script runs, without the text it carries. */
 const shellCode = (script: string) =>
-  replaceCarriedText(script, ({ start, kind }) =>
-    kind === "escape" && script[start + 1] === "\n" ? "" : kind === "heredoc" ? "" : "''",
+  replaceCarriedText(script, ({ start, end, kind }) =>
+    kind === "escape" ? script.slice(start, end) : kind === "heredoc" ? "" : "''",
   );
 
 /**
@@ -288,9 +284,9 @@ type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "comma
  * some, such as `gh pr list`, so none are taken.
  */
 export function changeRequestsCreatedBy(input: string, output: string) {
+  if (!CREATE_COMMANDS.some(({ command }) => command.test(input))) return [];
   const script = shellScript(input);
   const code = shellCode(script);
-  if (!CREATE_COMMANDS.some(({ command }) => command.test(code))) return [];
   const creates = createCommandCount(code);
   if (creates === 0) return [];
   const otherCommands = code
@@ -535,14 +531,7 @@ export const make = Effect.gen(function* () {
   // Pause per project and host because credentials are project-specific; leave paused PRs due until reset.
   const pausedUntil = new Map<string, number>();
 
-  // Unbatched hosts spend a CLI process per read (`az` on Azure DevOps), so they read even
-  // active open pull requests on the quiet cadence.
-  const isDue = (
-    key: string,
-    entries: ReadonlyArray<LinkEntry>,
-    nowMs: number,
-    batches: boolean,
-  ): boolean => {
+  const isDue = (key: string, entries: ReadonlyArray<LinkEntry>, nowMs: number): boolean => {
     if ((failedReads.get(key)?.retryAtMs ?? 0) > nowMs) return false;
     if (requested.has(key)) return true;
     const active = entries.filter((entry) => isActiveEntry(entry, entries));
@@ -560,12 +549,10 @@ export const make = Effect.gen(function* () {
     if (active.every(isFinal)) return false;
     const open = active.filter((entry) => entry.link.snapshot?.state === "open");
     if (open.length > 0) {
-      const quiet =
-        !batches ||
-        open.every((entry) => {
-          const updatedAt = entry.link.snapshot?.updatedAt;
-          return updatedAt != null && nowMs - Date.parse(updatedAt) >= QUIET_AFTER_MS;
-        });
+      const quiet = open.every((entry) => {
+        const updatedAt = entry.link.snapshot?.updatedAt;
+        return updatedAt != null && nowMs - Date.parse(updatedAt) >= QUIET_AFTER_MS;
+      });
       return !quiet || sinceLastMs >= QUIET_SYNC_INTERVAL_MS;
     }
     return sinceLastMs >= SLOW_SYNC_INTERVAL_MS;
@@ -577,12 +564,23 @@ export const make = Effect.gen(function* () {
       Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.logWarning(message, fields);
 
   const sweep = Effect.fn("PullRequestSyncReactor.sweep")(function* (scope: "all" | "requested") {
+    if (scope === "requested" && pendingRequests.size === 0 && requested.size === 0) return;
     const threads = yield* projections.getThreadsWithPullRequests();
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
     const nowIso = DateTime.formatIso(now);
 
     const groups = new Map<string, Array<LinkEntry>>();
+    const groupsByProjectStack = new Map<string, Set<string>>();
+    const indexStackGroup = (projectId: string, stackKey: string, groupKey: string) => {
+      const composite = `${projectId}\0${stackKey}`;
+      let members = groupsByProjectStack.get(composite);
+      if (members === undefined) {
+        members = new Set();
+        groupsByProjectStack.set(composite, members);
+      }
+      members.add(groupKey);
+    };
     for (const thread of threads) {
       for (const link of visibleThreadPullRequests(thread.pullRequests ?? [])) {
         // Reads depend on the project's checkout and credentials, including their failures.
@@ -590,6 +588,9 @@ export const make = Effect.gen(function* () {
         const entries = groups.get(key) ?? [];
         entries.push({ thread, link });
         groups.set(key, entries);
+        if (link.stack !== null) {
+          indexStackGroup(thread.projectId, nativeStackKeyOf(link, link.stack), key);
+        }
       }
     }
 
@@ -759,19 +760,24 @@ export const make = Effect.gen(function* () {
         // Only flag siblings in the same project: different credentials can yield lists that never agree.
         if (fetched !== null) {
           const fetchedKey = nativeStackKeyOf(first.link, fetched);
-          for (const [siblingKey, siblingEntries] of groups) {
-            if (siblingKey === key) continue;
-            if (siblingEntries[0]!.thread.projectId !== first.thread.projectId) continue;
-            const readThisSweep = stacksReadThisSweep.get(siblingKey);
-            const stale = siblingEntries.some(({ link }) => {
-              const stack = readThisSweep === undefined ? link.stack : readThisSweep;
-              return (
-                stack !== null &&
-                nativeStackKeyOf(link, stack) === fetchedKey &&
-                !sameLayerNumbers(stack, fetched)
-              );
-            });
-            if (stale) retryStacks.add(siblingKey);
+          indexStackGroup(first.thread.projectId, fetchedKey, key);
+          const siblingKeys = groupsByProjectStack.get(`${first.thread.projectId}\0${fetchedKey}`);
+          if (siblingKeys !== undefined) {
+            for (const siblingKey of siblingKeys) {
+              if (siblingKey === key) continue;
+              const siblingEntries = groups.get(siblingKey);
+              if (siblingEntries === undefined) continue;
+              const readThisSweep = stacksReadThisSweep.get(siblingKey);
+              const stale = siblingEntries.some(({ link }) => {
+                const stack = readThisSweep === undefined ? link.stack : readThisSweep;
+                return (
+                  stack !== null &&
+                  nativeStackKeyOf(link, stack) === fetchedKey &&
+                  !sameLayerNumbers(stack, fetched)
+                );
+              });
+              if (stale) retryStacks.add(siblingKey);
+            }
           }
         }
       }
@@ -833,11 +839,10 @@ export const make = Effect.gen(function* () {
       entries: ReadonlyArray<LinkEntry>,
       pauseKey: string,
       reads: Semaphore.Semaphore,
-      batches: boolean,
     ) =>
       reads.withPermits(1)(
         Effect.suspend(() =>
-          isDue(key, entries, nowMs, batches)
+          isDue(key, entries, nowMs)
             ? Clock.currentTimeMillis.pipe(
                 Effect.flatMap((startedAtMs) =>
                   isPaused(pauseKey, startedAtMs) ? Effect.void : readGroup(key, entries, pauseKey),
@@ -853,12 +858,11 @@ export const make = Effect.gen(function* () {
     yield* Effect.forEach(
       groupsByHost,
       ([pauseKey, hostGroups]) => {
-        // A host paused or with nothing due even at the batched cadence skips the lookup. Stack
-        // retries only flag groups on the flagging group's own host, so nothing on it becomes due
-        // this sweep.
+        // A host paused or with nothing due skips the lookup. Stack retries only flag groups on
+        // the flagging group's own host, so nothing on it becomes due this sweep.
         if (
           isPaused(pauseKey, nowMs) ||
-          !hostGroups.some(([key, entries]) => isDue(key, entries, nowMs, true))
+          !hostGroups.some(([key, entries]) => isDue(key, entries, nowMs))
         ) {
           return Effect.void;
         }
@@ -867,7 +871,7 @@ export const make = Effect.gen(function* () {
             const { width, reads } = batches ? pools.batched : pools.unbatched;
             return Effect.forEach(
               hostGroups,
-              ([key, entries]) => readIfDue(key, entries, pauseKey, reads, batches),
+              ([key, entries]) => readIfDue(key, entries, pauseKey, reads),
               {
                 concurrency: width,
                 discard: true,
@@ -990,7 +994,7 @@ export const make = Effect.gen(function* () {
   const start: PullRequestSyncReactor["Service"]["start"] = Effect.fn(
     "PullRequestSyncReactor.start",
   )(function* () {
-    const events = engine.streamDomainEvents;
+    const events = engine.streamReactorEvents("withTurnItems");
     // Linking and reopening dispatch under the thread's lock, so a busy thread delays only its
     // own reactions. Refreshes queue with them, so each thread's reactions keep event order.
     const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();

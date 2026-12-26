@@ -1,9 +1,7 @@
-import { pipe } from "effect/Function";
+import * as Function from "effect/Function";
 import {
-  EMPTY_SECRET_REQUEST_DRAFT,
   secretRequestAnswerInput,
   secretRequestDisplay,
-  secretRequestDraftAtom,
   secretRequestFailureMessage,
   secretRequestInputs,
   secretRequestPrivacyLabel,
@@ -21,14 +19,12 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  AuthProvidersManageScope,
-  type EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
-  type SecretProviderId,
-  type ServerSettings,
-} from "@t3tools/contracts";
-import { useAtom, useAtomSet, useAtomValue } from "@effect/atom-react";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { SecretProviderId } from "@t3tools/contracts/secretReference";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import { useAtomValue } from "@effect/atom-react";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { T, useGT, useMessages } from "gt-react";
 import {
@@ -43,6 +39,7 @@ import {
 } from "lucide-react";
 import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
+import { textDirection } from "~/textDirection";
 
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
@@ -62,11 +59,6 @@ export function SecretRequestCard(props: {
   const { item } = props;
   const messages = useMessages();
   const display = secretRequestDisplay(item, props.visibility, messages);
-  const setDraft = useAtomSet(secretRequestDraftAtom(props.environmentId, item));
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drop the typed values once the server resolves the request, wherever it was answered
-  useEffect(() => {
-    if (display.kind === "answered") setDraft(EMPTY_SECRET_REQUEST_DRAFT);
-  }, [display.kind, setDraft]);
   if (display.kind === "answered" || display.kind === "pending-elsewhere") {
     const Icon =
       display.kind === "pending-elsewhere"
@@ -81,7 +73,7 @@ export function SecretRequestCard(props: {
         wrapLabel
         label={
           <>
-            {item.label} · {display.label}
+            <bdi dir={textDirection(item.label)}>{item.label}</bdi> · {display.label}
           </>
         }
       />
@@ -151,12 +143,11 @@ function useSecretRequestSources(environmentId: EnvironmentId) {
     : NO_SOURCES;
 }
 
-export function PendingSecretRequestForm(props: {
+function PendingSecretRequestForm(props: {
   readonly environmentId: EnvironmentId;
   readonly item: SecretRequestItem;
-  readonly embedded?: boolean;
 }) {
-  const { item, embedded = false } = props;
+  const { item } = props;
   const messages = useMessages();
   const formId = useId();
   const errorId = useId();
@@ -171,22 +162,10 @@ export function PendingSecretRequestForm(props: {
   // A reference answers one value, so a card with fields is always typed.
   const configuredSources = useSecretRequestSources(props.environmentId);
   const sources = multiple ? NO_SOURCES : configuredSources;
-  const [{ sourceId, values, reference }, setDraft] = useAtom(
-    secretRequestDraftAtom(props.environmentId, item),
-  );
-  const setSourceId = (next: SecretProviderId | null) =>
-    setDraft((current) => ({ ...current, sourceId: next }));
-  const setValues = (
-    next:
-      | Readonly<Record<string, string>>
-      | ((current: Readonly<Record<string, string>>) => Readonly<Record<string, string>>),
-  ) =>
-    setDraft((current) => ({
-      ...current,
-      values: typeof next === "function" ? next(current.values) : next,
-    }));
-  const setReference = (next: string) => setDraft((current) => ({ ...current, reference: next }));
+  const [sourceId, setSourceId] = useState<SecretProviderId | null>(null);
   const source = sources.find((candidate) => candidate.id === sourceId) ?? null;
+  const [values, setValues] = useState<Readonly<Record<string, string>>>({});
+  const [reference, setReference] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Enter and click can both submit before a render.
@@ -203,7 +182,7 @@ export function PendingSecretRequestForm(props: {
   const fill = useEffectEvent((value: string) => {
     if (inFlight.current || source !== null) return false;
     const index = inputs.findIndex(
-      (input) => input.secret && !secretRequestValue(values, input.key),
+      (input) => input.secret && !secretRequestValue(values, input.key).trim(),
     );
     const input = inputs[index];
     if (!input) return false;
@@ -246,7 +225,7 @@ export function PendingSecretRequestForm(props: {
     }
     setValues(typed);
     if (!isAtomCommandInterrupted(result)) {
-      pipe(
+      Function.pipe(
         squashAtomCommandFailure(result),
         (failure) => secretRequestFailureMessage(failure, messages),
         setError,
@@ -266,6 +245,7 @@ export function PendingSecretRequestForm(props: {
   };
 
   const reason = secretRequestReasonParts(item);
+  const labelDirection = textDirection(item.label);
   const privacyNote = secretRequestPrivacyNote(item, messages);
   const prefix = !multiple && VARIABLE_NAME.test(item.label) ? item.label : null;
   const field = (input: SecretRequestInput, index: number) => (
@@ -284,47 +264,11 @@ export function PendingSecretRequestForm(props: {
     />
   );
 
-  const privacyPopover = (
-    <>
-      <span id={privacyId} className="sr-only">
-        {privacyNote}
-      </span>
-      <Popover>
-        <PopoverTrigger
-          type="button"
-          openOnHover
-          aria-describedby={privacyId}
-          className="-mx-1 max-w-3/5"
-        >
-          <span className="flex min-h-6 cursor-pointer items-center gap-1.5 px-1 text-xs text-muted-foreground hover:text-foreground">
-            <ShieldCheckIcon className="size-3.5 shrink-0" aria-hidden />
-            <span className="truncate">{secretRequestPrivacyLabel(item, messages)}</span>
-          </span>
-        </PopoverTrigger>
-        <PopoverPopup
-          aria-label={item.label}
-          side="top"
-          align="end"
-          width="sm"
-          padding="compact"
-          touchBackdrop
-        >
-          <p className="text-sm font-medium wrap-anywhere">{item.label}</p>
-          <p className="text-xs text-muted-foreground">{privacyNote}</p>
-        </PopoverPopup>
-      </Popover>
-    </>
-  );
-
   return (
     <form
       ref={formRef}
       data-v2-item-type={item.type}
-      className={
-        embedded
-          ? "flex min-w-0 flex-col p-3"
-          : "flex min-w-0 flex-col rounded-xl border border-border/60 bg-card p-1"
-      }
+      className="flex min-w-0 flex-col rounded-xl border border-border/60 bg-card p-1"
       onSubmit={onSubmit}
       autoComplete="off"
       // On click, not pointerdown: the mousedown that follows a pointerdown
@@ -334,55 +278,63 @@ export function PendingSecretRequestForm(props: {
         if (!(event.target instanceof Element) || !event.currentTarget.contains(event.target))
           return;
         if (event.target.closest("input, button, a")) return;
-        if (window.getSelection()?.isCollapsed === false) return;
-        const empty = inputs.findIndex(
-          (input) => secretRequestValue(values, input.key).length === 0,
-        );
-        document.getElementById(inputId(Math.max(empty, 0)))?.focus();
+        const ownerDocument = event.currentTarget.ownerDocument;
+        if (ownerDocument.defaultView?.getSelection()?.isCollapsed === false) return;
+        const empty = inputs.findIndex((input) => !secretRequestValue(values, input.key).trim());
+        ownerDocument.getElementById(inputId(Math.max(empty, 0)))?.focus();
       }}
     >
-      {embedded ? null : (
-        <div className="flex min-h-9 min-w-0 items-center gap-2 px-2.5 py-1.5">
-          <KeyRoundIcon aria-hidden className="size-4 shrink-0 text-warning" />
-          {multiple ? (
-            <p className="flex-1 truncate text-sm font-medium text-foreground">{item.label}</p>
-          ) : (
-            <label
-              htmlFor={inputId(0)}
-              className="flex-1 truncate text-sm font-medium text-foreground"
-            >
+      <div className="flex min-h-9 min-w-0 items-center gap-2 px-2.5 py-1.5">
+        <KeyRoundIcon aria-hidden className="size-4 shrink-0 text-warning" />
+        {multiple ? (
+          <p dir={labelDirection} className="flex-1 truncate text-sm font-medium text-foreground">
+            {item.label}
+          </p>
+        ) : (
+          <label
+            dir={labelDirection}
+            htmlFor={inputId(0)}
+            className="flex-1 truncate text-sm font-medium text-foreground"
+          >
+            {item.label}
+          </label>
+        )}
+        <span id={privacyId} className="sr-only">
+          {privacyNote}
+        </span>
+        <Popover>
+          <PopoverTrigger
+            type="button"
+            openOnHover
+            aria-describedby={privacyId}
+            className="-mx-1 max-w-3/5"
+          >
+            <span className="flex min-h-6 cursor-pointer items-center gap-1.5 px-1 text-xs text-muted-foreground hover:text-foreground">
+              <ShieldCheckIcon className="size-3.5 shrink-0" aria-hidden />
+              <span className="truncate">{secretRequestPrivacyLabel(item, messages)}</span>
+            </span>
+          </PopoverTrigger>
+          <PopoverPopup
+            aria-label={item.label}
+            side="top"
+            align="end"
+            width="sm"
+            padding="compact"
+            touchBackdrop
+          >
+            <p dir={labelDirection} className="text-sm font-medium wrap-anywhere">
               {item.label}
-            </label>
-          )}
-          {privacyPopover}
-        </div>
-      )}
-      <div
-        className={
-          embedded
-            ? "flex min-w-0 flex-col gap-2.5"
-            : "flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-background px-2.5 pt-2 pb-2.5"
-        }
-      >
-        {embedded ? (
-          <div className="flex min-w-0 items-center justify-between gap-2">
-            {multiple ? (
-              <p className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                {item.label}
-              </p>
-            ) : (
-              <label
-                htmlFor={inputId(0)}
-                className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
-              >
-                {item.label}
-              </label>
-            )}
-            {privacyPopover}
-          </div>
-        ) : null}
+            </p>
+            <p className="text-xs text-muted-foreground">{privacyNote}</p>
+          </PopoverPopup>
+        </Popover>
+      </div>
+      <div className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-background px-2.5 pt-2 pb-2.5">
         {reason.before !== "" || reason.link !== null ? (
-          <p className="min-w-0 px-1 text-sm wrap-anywhere whitespace-pre-line text-muted-foreground">
+          <p
+            dir={textDirection(item.reason)}
+            className="min-w-0 px-1 text-sm wrap-anywhere whitespace-pre-line text-muted-foreground"
+          >
             {reason.before}
             {reason.link !== null ? (
               <HostLink href={reason.link.href} host={reason.link.host} />
@@ -541,6 +493,7 @@ function SecretRequestField(props: {
   return (
     <div className="flex min-w-0 flex-col gap-1">
       <label
+        dir={input.labelDirection}
         htmlFor={props.id}
         className="px-1 text-xs font-medium wrap-anywhere text-muted-foreground"
       >

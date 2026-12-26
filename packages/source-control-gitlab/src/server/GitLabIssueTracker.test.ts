@@ -169,24 +169,6 @@ function tracker(
 }
 
 describe("GitLabIssueTracker", () => {
-  it.effect("reads where a project's pages are from the login its remote names", () =>
-    Effect.gen(function* () {
-      const calls: string[] = [];
-      const api = yield* tracker((args, input) => {
-        calls.push(`${input.host} ${args.join(" ")}`);
-        return encode({ web_url: "https://gitlab.example.com/group/subgroup/project" });
-      });
-      expect(
-        yield* api.getScopeUrl!({
-          cwd: "/w",
-          host: "ssh.gitlab.example.com",
-          scope: "group/subgroup/project",
-        }),
-      ).toBe("https://gitlab.example.com/group/subgroup/project");
-      expect(calls).toEqual(["ssh.gitlab.example.com api projects/group%2Fsubgroup%2Fproject"]);
-    }),
-  );
-
   it.effect("joins the detail's endpoints into the neutral issue shape", () =>
     Effect.gen(function* () {
       const hosts = new Set<string | undefined>();
@@ -353,6 +335,63 @@ describe("GitLabIssueTracker", () => {
     }),
   );
 
+  it.effect("opens on the newest comments and pages back to older ones", () =>
+    Effect.gen(function* () {
+      // 100 early system notes, then 105 comments: GitLab pages by its own sort and filter.
+      const notes = [
+        ...Array.from({ length: 100 }, (_, index) => ({
+          id: index + 1,
+          body: "changed the description",
+          author: { username: "theo" },
+          created_at: `2026-01-01T00:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}Z`,
+          system: true,
+        })),
+        ...Array.from({ length: 105 }, (_, index) => ({
+          id: 1000 + index,
+          body: `Comment ${index + 1}`,
+          author: { username: "julius" },
+          system: false,
+          created_at: `2026-01-02T00:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}Z`,
+        })),
+      ];
+      const api = yield* tracker((args) => {
+        const path = args[1]!;
+        if (!path.startsWith("projects/acme%2Fweb/issues/42/notes")) {
+          return path === "graphql"
+            ? encode({ data: { currentUser: { username: "julius" }, project: null } })
+            : answer(path);
+        }
+        const params = new URLSearchParams(path.split("?")[1]);
+        const filter = params.get("activity_filter");
+        const kept = notes.filter((note) =>
+          filter === "only_comments"
+            ? note.system !== true
+            : filter === "only_activity"
+              ? note.system === true
+              : true,
+        );
+        const ordered = params.get("sort") === "desc" ? kept.toReversed() : kept;
+        const page = Number(params.get("page"));
+        const body = ordered.slice((page - 1) * 100, page * 100);
+        const next = page * 100 < ordered.length ? String(page + 1) : "";
+        return `HTTP/2 200\r\nX-Next-Page: ${next}\r\n\r\n${encode(body)}`;
+      });
+      const target = { cwd: "/w", host: "gitlab.com", scope: "acme/web", key: "42" };
+      const issue = yield* api.getIssue(target);
+      expect(issue.comments.at(-1)?.body).toBe("Comment 105");
+      expect(issue.comments).toHaveLength(100);
+      expect(issue.comments[0]?.body).toBe("Comment 6");
+      const older = yield* api.getComments({ ...target, cursor: issue.commentsCursor! });
+      expect(older.comments.map((comment) => comment.body)).toEqual([
+        "Comment 1",
+        "Comment 2",
+        "Comment 3",
+        "Comment 4",
+        "Comment 5",
+      ]);
+    }),
+  );
+
   it.effect("pages a listing by GitLab's page number and stops on a short page", () =>
     Effect.gen(function* () {
       const paths: string[] = [];
@@ -486,8 +525,9 @@ describe("GitLabIssueTracker", () => {
       });
       const target = { cwd: "/w", host: "gitlab.com", scope: "acme/web", key: "42" };
       yield* api.setState!({ ...target, state: "Closed" });
-      yield* api.setState!({ ...target, state: "open" });
-      const error = yield* Effect.flip(api.setState!({ ...target, state: "Merged" }));
+      yield* api.setState!({ ...target, state: "Open" });
+      // The category is not a state name: nothing is sent for it.
+      const error = yield* Effect.flip(api.setState!({ ...target, state: "closed" }));
       expect(error).toMatchObject({ operation: "setState", reason: "failed" });
       expect(writes).toEqual([
         ["projects/acme%2Fweb/issues/42", { state_event: "close" }],

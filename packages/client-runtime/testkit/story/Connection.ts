@@ -1,4 +1,5 @@
-import { ORCHESTRATION_PROTOCOL_VERSION, type ServerConfigStreamEvent } from "@t3tools/contracts";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
+import type { ServerConfigStreamEvent } from "@t3tools/contracts/server";
 import { expect } from "@effect/vitest";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -34,18 +35,12 @@ import {
   type PullRequestRoutingPermission,
 } from "../../src/connection/pullRequestRoutingPermissions.ts";
 import type { EnvironmentNotRegisteredError } from "../../src/connection/registry.ts";
-import { connectionRouteId, connectionRoutes, isLearned } from "../../src/connection/routes.ts";
+import { connectionRouteId, connectionRoutes } from "../../src/connection/routes.ts";
 import * as EnvironmentSupervisor from "../../src/connection/supervisor.ts";
 import * as Persistence from "../../src/platform/persistence.ts";
 import { FakeWebSocket, type FakeHost } from "../FakeHost.ts";
 import { doStep, expectStep } from "./Actors.ts";
-import {
-  awaitRef,
-  createHostStore,
-  type ClientStoryState,
-  type HostRef,
-  type StoryStep,
-} from "./Runner.ts";
+import { createHostStore, type ClientStoryState, type HostRef, type StoryStep } from "./Runner.ts";
 
 type DiscoveryPayload = Extract<
   ServerConfigStreamEvent,
@@ -176,15 +171,6 @@ export const Connection = {
     return doStep(`host ${box.environmentId} pushes discoveryUpdated`, (state) => {
       state.host(box).pushServerConfig({ version: 1, type: "discoveryUpdated", payload });
     });
-  },
-
-  awaitLearnedBearerRoute(box: HostRef): StoryStep {
-    return doStep(`await learned route for ${box.environmentId}`, (state) =>
-      awaitRef(state.registry().entries, (entries) => {
-        const entry = entries.get(box.environmentId);
-        return entry !== undefined && connectionRoutes(entry).some(isLearned);
-      }).pipe(Effect.asVoid),
-    );
   },
 
   checkHttpOrigin(box: HostRef): StoryStep {
@@ -602,7 +588,18 @@ export const Connection = {
           expect(entry.alternateRoutes ?? []).toHaveLength(expected.alternateRouteCount);
         }
         if (expected.hasLearnedBearerRoute !== undefined) {
-          expect(connectionRoutes(entry).some(isLearned)).toBe(expected.hasLearnedBearerRoute);
+          const routes = [
+            { target: entry.target, profile: entry.profile },
+            ...(entry.alternateRoutes ?? []),
+          ];
+          expect(
+            routes.some(
+              (r) =>
+                Option.isSome(r.profile) &&
+                r.profile.value._tag === "BearerConnectionProfile" &&
+                r.profile.value.learned === true,
+            ),
+          ).toBe(expected.hasLearnedBearerRoute);
         }
         if (expected.prRoutingPermission !== undefined) {
           const { service } = yield* withPrPermissions(state, box);

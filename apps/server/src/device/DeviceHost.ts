@@ -7,7 +7,7 @@ import type {
   DevicePlatform,
   DevicePlatformAvailability,
   DeviceSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/device";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -42,11 +42,8 @@ export class AgentDeviceStartError extends Schema.TaggedError<AgentDeviceStartEr
       "daemon_lock_not_directory",
       "daemon_registration_unproven",
       "daemon_retirement_unconfirmed",
-      "state_dir_unsafe",
       "command_failed",
     ]),
-    /** The folder above the state directory that agent-device refused. */
-    refusedFolder: Schema.optional(Schema.String),
     cause: Schema.Defect(),
   },
 ) {
@@ -59,15 +56,11 @@ export class AgentDeviceStartError extends Schema.TaggedError<AgentDeviceStartEr
           ? "Daemon registration ownership could not be verified."
           : this.reason === "daemon_retirement_unconfirmed"
             ? "Daemon replacement could not be confirmed."
-            : this.reason === "state_dir_unsafe"
-              ? `AgentDevice will not keep its state under ${this.refusedFolder ?? this.stateDir}: every folder above ${this.stateDir} must be a real directory you own that only you can write.`
-              : "The AgentDevice startup command failed.";
+            : "The AgentDevice startup command failed.";
     const recovery =
       this.reason === "command_failed"
         ? `Inspect daemon diagnostics in ${this.stateDir}.`
-        : this.reason === "state_dir_unsafe"
-          ? "Make that folder writable only by you (for example `chmod go-w <folder>`), or start DAL Code with a base directory only you can write."
-          : `Inspect daemon.lock and daemon diagnostics in ${this.stateDir}. Stop older clients and daemons with their original CLI before manually repairing retained state.`;
+        : `Inspect daemon.lock and daemon diagnostics in ${this.stateDir}. Stop older clients and daemons with their original CLI before manually repairing retained state.`;
     return `Agent tools failed to start${exit}. ${detail} ${recovery}`;
   }
 }
@@ -121,8 +114,6 @@ export interface DeviceOperations {
       readonly androidDiscoveryIncomplete?: boolean;
       /** Platforms that could not be listed; their last known devices stay listed. */
       readonly incompletePlatforms?: ReadonlyArray<DevicePlatform>;
-      /** Platforms listed only in part; their last known devices missing from this list stay listed. */
-      readonly partialPlatforms?: ReadonlyArray<DevicePlatform>;
     },
     DeviceOperationError
   >;
@@ -154,6 +145,11 @@ export interface DeviceOperations {
    * limits), so a session on a device the host stops listing is dropped.
    */
   readonly endsDevices?: boolean;
+  /**
+   * Platforms whose device ids never change and whose `boot` and `attach` act on the live device
+   * whatever the last listing said, so opening a listed device needs no new listing.
+   */
+  readonly fixedIdPlatforms?: ReadonlyArray<DevicePlatform>;
 }
 
 export interface DeviceHostReady {

@@ -89,8 +89,18 @@ function downloadThemeFile(filename: string, contents: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
-function ThemeVariantTooltip({ label, children }: { label: string; children: ReactElement }) {
-  return <SharedTooltipTrigger render={children} label={label} />;
+function ThemeVariantTooltip({
+  label,
+  children,
+  holdPositionOnExit = false,
+}: {
+  label: string;
+  children: ReactElement;
+  holdPositionOnExit?: boolean;
+}) {
+  return (
+    <SharedTooltipTrigger render={children} label={label} holdPositionOnExit={holdPositionOnExit} />
+  );
 }
 
 function ThemeLibraryCard({
@@ -238,7 +248,9 @@ function ThemeLibraryCard({
                         className="pointer-events-none absolute bottom-0 left-1/2 inline-flex max-w-24 -translate-x-1/2 items-center gap-1 text-2xs font-medium text-foreground"
                         style={{ marginLeft: rootOffsetX }}
                       >
-                        <span className="truncate">{selected.option.label}</span>
+                        <span dir="auto" className="truncate">
+                          {selected.option.label}
+                        </span>
                         {options.length > 1 ? (
                           <span className="shrink-0 rounded-full bg-muted px-1 text-3xs text-muted-foreground">
                             +{options.length - 1}
@@ -254,6 +266,7 @@ function ThemeLibraryCard({
                             return (
                               <ThemeVariantTooltip
                                 key={option.label}
+                                holdPositionOnExit
                                 label={
                                   mode === "light"
                                     ? gt`Use ${{ label: option.label }} for light mode`
@@ -1007,7 +1020,10 @@ export function ThemeLibrary({
                         </span>
                       ))}
                     </span>
-                    <p className="max-w-full truncate text-center text-base font-medium text-foreground sm:text-sm">
+                    <p
+                      dir="auto"
+                      className="max-w-full truncate text-center text-base font-medium text-foreground sm:text-sm"
+                    >
                       {customTheme.label}
                     </p>
                   </label>

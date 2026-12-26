@@ -3,9 +3,8 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { T3CHAT_LINK_REQUEST_TTL_SECONDS } from "@t3tools/contracts/relay";
 import { type M, msg, useMessages } from "gt-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import {
   createManagedRelayT3ChatLinkRequestCommand,
@@ -43,32 +42,15 @@ export function useT3ChatLink() {
   const unlinkCommand = useAtomCommand(unlinkManagedRelayT3ChatCommand, { reportFailure: false });
   const [pending, setPending] = useState<"link" | "unlink" | null>(null);
   // Kept so a blocked popup still leaves the user a link to open.
-  const [linkRequest, setLinkRequest] = useState<{
-    readonly url: string;
-    readonly expiresAtMillis: number;
-  } | null>(null);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drops the link when the relay's token expires
-  useEffect(() => {
-    if (!linkRequest) return;
-    const timer = setTimeout(
-      () => setLinkRequest(null),
-      Math.max(0, linkRequest.expiresAtMillis - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [linkRequest]);
+  const [linkUrl, setLinkUrl] = useState<string | null>(null);
 
   const link = async () => {
     const accountId = linkState.accountId;
     if (!accountId || pending) return;
     setPending("link");
-    const requestedAtMillis = Date.now();
     const result = await createLinkRequest({ accountId });
     if (result._tag === "Success") {
-      setLinkRequest({
-        url: result.value,
-        expiresAtMillis: requestedAtMillis + T3CHAT_LINK_REQUEST_TTL_SECONDS * 1_000,
-      });
+      setLinkUrl(result.value);
       await readLocalApi()
         ?.shell.openExternal(result.value)
         .catch(() => undefined);
@@ -84,7 +66,7 @@ export function useT3ChatLink() {
     setPending("unlink");
     const result = await unlinkCommand({ accountId });
     if (result._tag === "Success") {
-      setLinkRequest(null);
+      setLinkUrl(null);
       linkState.refresh();
     } else if (!isAtomCommandInterrupted(result)) {
       reportFailure(m(msg("Could not unlink T3 Chat")), squashAtomCommandFailure(result), m);
@@ -92,10 +74,5 @@ export function useT3ChatLink() {
     setPending(null);
   };
 
-  /** Refresh fallback for timers a sleeping or throttled tab delayed. */
-  const forgetExpiredLink = () => {
-    if (linkRequest && Date.now() >= linkRequest.expiresAtMillis) setLinkRequest(null);
-  };
-
-  return { linkState, pending, linkUrl: linkRequest?.url ?? null, link, unlink, forgetExpiredLink };
+  return { linkState, pending, linkUrl, link, unlink };
 }

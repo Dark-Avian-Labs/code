@@ -1,4 +1,4 @@
-import type { ServerProviderSkill } from "@t3tools/contracts";
+import type { ServerProviderSkill } from "@t3tools/contracts/server";
 import { compareEntryNames, resolveEntryType } from "@t3tools/shared/directoryEntries";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -83,17 +83,15 @@ const decodePluginManifest = Schema.decodeUnknownOption(
     }),
   ),
 );
-export const AntigravityPluginPreferences = Schema.fromJsonString(
-  Schema.Struct({
-    plugins: Schema.optional(
-      Schema.Record(
-        Schema.String,
-        Schema.Struct({ enabled: Schema.optional(Schema.NullOr(Schema.Boolean)) }),
+const decodePluginPreferences = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      plugins: Schema.optional(
+        Schema.Record(Schema.String, Schema.Struct({ enabled: Schema.optional(Schema.Boolean) })),
       ),
-    ),
-  }),
+    }),
+  ),
 );
-const decodePluginPreferences = Schema.decodeUnknownOption(AntigravityPluginPreferences);
 
 export class AntigravitySkillsProbeError extends Schema.TaggedError<AntigravitySkillsProbeError>()(
   "AntigravitySkillsProbeError",
@@ -533,7 +531,7 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
   /** The skill paths a plugin's manifest adds to its skills/ folder, or undefined when agy skips the plugin. */
   const readPluginSkillPaths = Effect.fn("readAntigravityPluginSkillPaths")(function* (
     pluginDirectory: string,
-    enabled: boolean | null | undefined,
+    enabled: boolean | undefined,
   ): Effect.fn.Return<
     ReadonlyArray<string> | undefined,
     AntigravitySkillsProbeError,

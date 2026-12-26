@@ -1,33 +1,32 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
-  DEFAULT_SERVER_SETTINGS,
   ManagedPolicyLimits,
   ManagedProviderInstance,
   ManagedProviderLimits,
   ManagedUpdatesPolicy,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/managedPolicy";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS, ServerSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
 
 import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 import * as ManagedPolicy from "./ManagedPolicy.ts";
-import {
-  disallowedDriverReason,
-  makeManagedProviders,
-  providerHostEnvironment,
-} from "./managedProviders.ts";
+import { disallowedDriverReason, providerHostEnvironment } from "./managedProviders.ts";
 import { listManageableSettings } from "./managedSettings.ts";
 
-it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
+const layerPolicy = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer);
+
+it.layer(layerPolicy)("ManagedPolicy.load", (it) => {
   const loadFrom = (contents: string | undefined) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -55,16 +54,19 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           settings: {
             "storageCleanup.logsAfterDays": { value: 30, locked: true },
             defaultRuntimeMode: { value: "approval-required", locked: false },
-            // Removed since; locked off, it carries over as the limit.
+            // Removed since; locked off, they carry over as limits.
             linkedEnvironmentsEnabled: { value: false, locked: true },
+            mcpGatewayEnabled: { value: false, locked: true },
+            // Removed since; locked off, it carries over as a locked empty list.
+            simlockDeviceHostsEnabled: { value: false, locked: true },
           },
         }),
       );
       assert.deepEqual(policy.summary, {
         organization: "Example Corp",
         supportUrl: "https://it.example/t3",
-        lockedSettings: ["storageCleanup.logsAfterDays"],
-        limits: { linkedEnvironments: false },
+        lockedSettings: ["storageCleanup.logsAfterDays", "simlockDeviceHosts"],
+        limits: { linkedEnvironments: false, mcpGateway: false },
       });
     }),
   );
@@ -277,65 +279,6 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
     }),
   );
 
-  it.effect("clears disallowed speech cleanup model selections under allowedDrivers", () =>
-    Effect.gen(function* () {
-      const policy = yield* loadFrom(
-        JSON.stringify({
-          schemaVersion: 1,
-          organization: "Example Corp",
-          limits: { providers: { allowedDrivers: ["codex"] } },
-        }),
-      );
-      const allowed = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" };
-      assert.isNull(
-        policy.providers.applyLimits({
-          ...DEFAULT_SERVER_SETTINGS,
-          speechPostProcessingModelSelection: {
-            instanceId: ProviderInstanceId.make("claudeAgent"),
-            model: "claude-haiku-4-5",
-          },
-        }).speechPostProcessingModelSelection,
-      );
-      assert.deepEqual(
-        policy.providers.applyLimits({
-          ...DEFAULT_SERVER_SETTINGS,
-          speechPostProcessingModelSelection: allowed,
-        }).speechPostProcessingModelSelection,
-        allowed,
-      );
-    }),
-  );
-
-  it.each(["linux", "win32"] as const)(
-    "checks stored names in a locked environment on %s",
-    (platform) => {
-      const settingsWith = (name: string) => ({
-        ...DEFAULT_SERVER_SETTINGS,
-        providerInstances: {
-          claudeAgent: {
-            driver: ProviderDriverKind.make("claudeAgent"),
-            environment: [{ name, value: "1", sensitive: false }],
-          },
-        },
-      });
-      const policy = makeManagedProviders({}, "auto-accept-edits", platform);
-      if (policy._tag !== "Valid") assert.fail(policy.reason);
-      const current = settingsWith("DEBUG");
-      const locked = { _tag: "Locked", path: "providerInstances.claudeAgent.environment" } as const;
-      const allowed = { _tag: "Allowed", settings: current } as const;
-
-      assert.deepEqual(
-        policy.providers.vetWrite(current, settingsWith("CLAUDE_CODE_USE_BEDROCK")),
-        locked,
-      );
-      assert.deepEqual(policy.providers.vetWrite(current, current), allowed);
-      assert.deepEqual(
-        policy.providers.vetWrite(current, settingsWith("debug")),
-        platform === "win32" ? allowed : locked,
-      );
-    },
-  );
-
   it.effect(
     "locks a variable in every spelling on Windows only, and drops a Codex launch override",
     () =>
@@ -518,6 +461,35 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
         "Example Corp's policy does not allow the Grok Build provider.",
       );
       assert.isUndefined(disallowedDriverReason(policy.summary, ProviderDriverKind.make("codex")));
+    }),
+  );
+
+  it.effect("clears disallowed speech cleanup model selections under allowedDrivers", () =>
+    Effect.gen(function* () {
+      const policy = yield* loadFrom(
+        JSON.stringify({
+          schemaVersion: 1,
+          organization: "Example Corp",
+          limits: { providers: { allowedDrivers: ["codex"] } },
+        }),
+      );
+      const allowed = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" };
+      assert.isNull(
+        policy.providers.applyLimits({
+          ...DEFAULT_SERVER_SETTINGS,
+          speechPostProcessingModelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-haiku-4-5",
+          },
+        }).speechPostProcessingModelSelection,
+      );
+      assert.deepEqual(
+        policy.providers.applyLimits({
+          ...DEFAULT_SERVER_SETTINGS,
+          speechPostProcessingModelSelection: allowed,
+        }).speechPostProcessingModelSelection,
+        allowed,
+      );
     }),
   );
 

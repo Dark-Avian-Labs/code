@@ -15,11 +15,8 @@ import {
   type PreviewStreamViewport,
   previewStreamHostSetupMessage,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
-import type {
-  EnvironmentId,
-  PreviewStreamHostSetup,
-  PreviewViewportSetting,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PreviewStreamHostSetup, PreviewViewportSetting } from "@t3tools/contracts/preview";
 import {
   type ClipboardEvent,
   type FormEvent,
@@ -48,7 +45,6 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { cn } from "~/lib/utils";
 import { refreshPreviewStreamAccess, usePreviewStreamAccess } from "~/state/previewStream";
 import { observeResize } from "~/lib/observeResize";
-import { useOwnerWindow } from "~/lib/ownerWindow";
 
 export interface ServerBrowserHandle {
   readonly navigate: (url: string) => void;
@@ -80,21 +76,12 @@ const WHEEL_LINE_PX = 16;
 // The server answers a new viewer with a still within seconds, so silence means Chromium is not painting.
 const NO_FRAME_TIMEOUT_MS = 10_000;
 
-const documentVisibilitySubscribers = new WeakMap<
-  Document,
-  (onStoreChange: () => void) => () => void
->();
-const subscribeDocumentVisibility = (doc: Document) => {
-  let subscribe = documentVisibilitySubscribers.get(doc);
-  if (!subscribe) {
-    subscribe = (onStoreChange: () => void) => {
-      doc.addEventListener("visibilitychange", onStoreChange);
-      return () => doc.removeEventListener("visibilitychange", onStoreChange);
-    };
-    documentVisibilitySubscribers.set(doc, subscribe);
-  }
-  return subscribe;
+const subscribeDocumentVisibility = (onStoreChange: () => void) => {
+  if (typeof document === "undefined") return () => {};
+  document.addEventListener("visibilitychange", onStoreChange);
+  return () => document.removeEventListener("visibilitychange", onStoreChange);
 };
+const getDocumentHidden = () => typeof document !== "undefined" && document.hidden;
 const getServerDocumentHidden = () => false;
 
 type MouseInput = Extract<PreviewStreamInput, { type: "mouse" }>;
@@ -112,6 +99,7 @@ interface TouchGesture {
   readonly startY: number;
   lastX: number;
   lastY: number;
+  readonly startedInPage: boolean;
   panning: boolean;
 }
 
@@ -209,11 +197,11 @@ export function ServerBrowserSurface(props: {
   readonly tabId: string;
   readonly visible: boolean;
   readonly followSize?: boolean;
-  readonly interactive?: boolean;
   readonly controlPosition?: "top" | "bottom";
   readonly onFirstFrame?: () => void;
   readonly onNoFrames?: () => void;
   readonly onViewport?: (viewport: PreviewStreamViewport) => void;
+  readonly onControlBarHeight?: (height: number) => void;
   readonly onControl?: (control: PreviewStreamControl | null) => void;
   readonly onPopup?: (tabId: string) => void;
   readonly className?: string;
@@ -226,11 +214,11 @@ export function ServerBrowserSurface(props: {
     tabId,
     visible,
     followSize = true,
-    interactive = true,
     controlPosition = "top",
     onFirstFrame,
     onNoFrames,
     onViewport,
+    onControlBarHeight,
     onControl,
     onPopup,
     className,
@@ -239,9 +227,8 @@ export function ServerBrowserSurface(props: {
   } = props;
   const gt = useGT();
   const resolve = useMessages();
-  const view = useOwnerWindow();
-  const ownerDocument = view.document;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const controlBarRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const keySentRef = useRef(false);
   const clientRef = useRef<PreviewStreamClient | null>(null);
@@ -282,8 +269,8 @@ export function ServerBrowserSurface(props: {
   const connectedRef = useRef(false);
   const noFrameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const documentHidden = useSyncExternalStore(
-    subscribeDocumentVisibility(ownerDocument),
-    () => ownerDocument.hidden,
+    subscribeDocumentVisibility,
+    getDocumentHidden,
     getServerDocumentHidden,
   );
   const access = usePreviewStreamAccess(environmentId, { retry: visible && !accessDenied });
@@ -324,6 +311,7 @@ export function ServerBrowserSurface(props: {
   const viewportChanged = useEffectEvent((viewport: PreviewStreamViewport) =>
     onViewport?.(viewport),
   );
+  const controlBarResized = useEffectEvent((height: number) => onControlBarHeight?.(height));
   const controlChanged = useEffectEvent((next: PreviewStreamControl | null) => onControl?.(next));
   const popupOpened = useEffectEvent((popupTabId: string) => onPopup?.(popupTabId));
   // A ref, not state: a new cap goes to the open stream, since reconnecting drops control.
@@ -337,7 +325,7 @@ export function ServerBrowserSurface(props: {
   };
 
   const clearInput = () => {
-    if (inputFrameRef.current !== null) view.cancelAnimationFrame(inputFrameRef.current);
+    if (inputFrameRef.current !== null) cancelAnimationFrame(inputFrameRef.current);
     inputFrameRef.current = null;
     pendingMoveRef.current = pendingWheelRef.current = null;
     mouseButtonsRef.current = 0;
@@ -352,7 +340,7 @@ export function ServerBrowserSurface(props: {
   };
 
   const flushInput = () => {
-    if (inputFrameRef.current !== null) view.cancelAnimationFrame(inputFrameRef.current);
+    if (inputFrameRef.current !== null) cancelAnimationFrame(inputFrameRef.current);
     inputFrameRef.current = null;
     const move = pendingMoveRef.current;
     const wheel = pendingWheelRef.current;
@@ -400,8 +388,7 @@ export function ServerBrowserSurface(props: {
   };
 
   const scheduleFlush = () => {
-    if (inputFrameRef.current === null)
-      inputFrameRef.current = view.requestAnimationFrame(flushInput);
+    if (inputFrameRef.current === null) inputFrameRef.current = requestAnimationFrame(flushInput);
   };
 
   const queueWheel = (point: PagePoint, deltaX: number, deltaY: number, modifiers: number) => {
@@ -454,7 +441,7 @@ export function ServerBrowserSurface(props: {
 
   const focusInput = () => inputRef.current?.focus({ preventScroll: true });
   const focusAuthUsername = useStableCallback((field: HTMLInputElement | null) => {
-    if (field && ownerDocument.activeElement === inputRef.current) {
+    if (field && document.activeElement === inputRef.current) {
       field.focus({ preventScroll: true });
     }
   });
@@ -483,7 +470,7 @@ export function ServerBrowserSurface(props: {
       capTimer = null;
       const size = sizeRef.current;
       if (!size) return;
-      const ratio = view.devicePixelRatio || 1;
+      const ratio = window.devicePixelRatio || 1;
       const width = Math.max(1, Math.round(size.width * ratio));
       const height = Math.max(1, Math.round(size.height * ratio));
       const current = capRef.current;
@@ -525,7 +512,16 @@ export function ServerBrowserSurface(props: {
       if (timer !== null) clearTimeout(timer);
       if (capTimer !== null) clearTimeout(capTimer);
     };
-  }, [followSize, view]);
+  }, [followSize]);
+
+  // The bar has no button until the stream reports control, so its height before that is not final.
+  const measuresControlBar = onControlBarHeight !== undefined && control !== null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes the control bar's rendered height for an owner that sizes itself around the page
+  useEffect(() => {
+    const bar = controlBarRef.current;
+    if (!bar || !measuresControlBar) return;
+    return observeResize(bar, () => controlBarResized(bar.getBoundingClientRect().height));
+  }, [measuresControlBar]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the preview stream client and paints its frames onto the canvas while visible
   useEffect(() => {
@@ -557,8 +553,7 @@ export function ServerBrowserSurface(props: {
         tabId,
         maxWidth: cap.width,
         maxHeight: cap.height,
-        paused: ownerDocument.hidden,
-        ...(interactive ? {} : { interactive: false }),
+        paused: getDocumentHidden(),
       },
       {
         onFrame: (jpeg) => {
@@ -627,7 +622,7 @@ export function ServerBrowserSurface(props: {
         onConnectedChange: (connected) => {
           connectedRef.current = connected;
           if (connected) {
-            syncNoFrameTimer(ownerDocument.hidden);
+            syncNoFrameTimer(getDocumentHidden());
             return;
           }
           syncNoFrameTimer(true);
@@ -674,8 +669,6 @@ export function ServerBrowserSurface(props: {
     environmentId,
     followSize,
     hostSetup,
-    interactive,
-    ownerDocument,
     tabId,
     threadId,
     unavailable,
@@ -716,9 +709,9 @@ export function ServerBrowserSurface(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the pending input animation frame when the component unmounts
   useEffect(
     () => () => {
-      if (inputFrameRef.current !== null) view.cancelAnimationFrame(inputFrameRef.current);
+      if (inputFrameRef.current !== null) cancelAnimationFrame(inputFrameRef.current);
     },
-    [view],
+    [],
   );
 
   const handlePointer = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -742,6 +735,7 @@ export function ServerBrowserSurface(props: {
           startY: clientY,
           lastX: clientX,
           lastY: clientY,
+          startedInPage: point !== null,
           panning: false,
         };
         const last = lastProbeRef.current;
@@ -763,12 +757,9 @@ export function ServerBrowserSurface(props: {
         return;
       }
       if (!touch || touch.pointerId !== pointerId) return;
+      const moved = Math.hypot(clientX - touch.startX, clientY - touch.startY) >= TAP_SLOP_PX;
       if (type === "pointermove") {
-        if (
-          !touch.panning &&
-          Math.hypot(clientX - touch.startX, clientY - touch.startY) < TAP_SLOP_PX
-        )
-          return;
+        if (!touch.panning && !moved) return;
         touch.panning = true;
         if (point)
           queueWheel(
@@ -783,7 +774,8 @@ export function ServerBrowserSurface(props: {
       }
       touchRef.current = null;
       const probe = probeRef.current;
-      if (touch.panning) {
+      // A release can land past the slop with no pointermove before it.
+      if (touch.panning || moved || !touch.startedInPage) {
         probeRef.current = null;
         return;
       }
@@ -964,10 +956,9 @@ export function ServerBrowserSurface(props: {
 
   const handleInput = (event: FormEvent<HTMLTextAreaElement>) => {
     const native = event.nativeEvent;
-    if ("isComposing" in native && native.isComposing) return;
+    if (native instanceof InputEvent && native.isComposing) return;
     const textarea = event.currentTarget;
-    const inputType =
-      "inputType" in native && typeof native.inputType === "string" ? native.inputType : "";
+    const inputType = native instanceof InputEvent ? native.inputType : "";
     if (keySentRef.current) keySentRef.current = false;
     else if (inputType === "deleteContentBackward") sendKeyPress(BACKSPACE);
     else if (inputType === "deleteContentForward") sendKeyPress(DELETE);
@@ -985,6 +976,7 @@ export function ServerBrowserSurface(props: {
       onMouseUp={handleMouseUp}
     >
       <div
+        ref={controlBarRef}
         className={cn(
           "visible relative z-20 flex shrink-0 items-center justify-between gap-2 border-border bg-background px-2 py-1",
           controlPosition === "bottom" ? "order-last border-t" : "border-b",

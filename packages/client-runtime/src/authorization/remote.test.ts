@@ -5,17 +5,17 @@ import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { EnvironmentAuthInvalidError } from "@t3tools/contracts";
+import { EnvironmentAuthInvalidError } from "@t3tools/contracts/environmentHttp";
 import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 import {
   bootstrapRemoteBearerSession,
   exchangeRemoteDpopAccessToken,
   issueRemoteDpopWebSocketTicket,
   issueRemoteWebSocketTicket,
+  resolveDirectBearerWebSocketConnection,
   resolveRemoteDpopWebSocketConnectionUrl,
   resolveRemoteWebSocketConnectionUrl,
 } from "./remote.ts";
-import { ConnectionBlockedError } from "../connection/model.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RpcHttp from "../rpc/http.ts";
@@ -109,14 +109,14 @@ describe("remote environment authorization", () => {
       yield* issueRemoteDpopWebSocketTicket({
         httpBaseUrl: "https://remote.example.com/",
         accessToken: token.access_token,
-        dpopProof: Effect.succeed("resource-proof"),
+        dpopProof: "resource-proof",
       }).pipe(provideRemoteHttp(fetch.fetchFn));
 
       expectFetchCall(fetch.calls, 1, {
         url: "https://remote.example.com/oauth/token",
         method: "POST",
         headers: { dpop: "token-proof", "content-type": "application/x-www-form-urlencoded" },
-        body: "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=one-time-credential&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_label=DAL+Code+Mobile&client_device_type=mobile&client_os=iOS",
+        body: "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=one-time-credential&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_label=T3+Code+Mobile&client_device_type=mobile&client_os=iOS",
       });
       expectFetchCall(fetch.calls, 2, {
         url: "https://remote.example.com/api/auth/websocket-ticket",
@@ -334,93 +334,38 @@ describe("remote environment authorization", () => {
     }),
   );
 
-  it.effect("hedges a hung DPoP ticket request with a fresh proof", () =>
+  it.effect("keeps analytics out of the handshake when consent is missing or withdrawn", () =>
     Effect.gen(function* () {
-      const attempts: Array<{
-        readonly headers: HeadersInit | undefined;
-        readonly resolve: (response: Response) => void;
-      }> = [];
-      const fetchFn = ((_input, init) =>
-        new Promise<Response>((resolve) => {
-          attempts.push({ headers: init?.headers, resolve });
-        })) satisfies typeof fetch;
-      let proofCount = 0;
-      const fiber = yield* resolveRemoteDpopWebSocketConnectionUrl({
+      let enabled = false;
+      let reads = 0;
+      const connect = resolveDirectBearerWebSocketConnection({
         wsBaseUrl: "wss://remote.example.com/",
-        httpBaseUrl: "https://remote.example.com/",
-        accessToken: "dpop-access-token",
-        createProof: () => Effect.succeed(`proof-${++proofCount}`),
-      }).pipe(provideRemoteHttp(fetchFn), Effect.forkChild({ startImmediately: true }));
-
-      yield* TestClock.adjust(Duration.millis(1_999));
-      expect(attempts).toHaveLength(1);
-      yield* TestClock.adjust(Duration.millis(1));
-      expect(attempts).toHaveLength(2);
-      expect(attempts[1]?.headers).toEqual(expect.objectContaining({ dpop: "proof-2" }));
-
-      attempts[1]?.resolve(
-        Response.json({ ticket: "ws-ticket", expiresAt: "2026-05-01T12:05:00.000Z" }),
+        bearerToken: "bearer-token",
+        clientMetadata: { label: "Test", surface: "mobile", deviceType: "mobile" },
+        connectionMethod: "direct",
+      }).pipe(
+        Effect.provideService(ClientCapabilities.CloudSession, {
+          identity: Effect.succeedSome({ accountId: "user_connect" }),
+          clerkToken: Effect.succeed("clerk-token"),
+        }),
+        Effect.provideService(ClientCapabilities.AnalyticsDevice, {
+          enabled: () => enabled,
+          id: Effect.gen(function* () {
+            reads++;
+            enabled = false;
+            return yield* Effect.succeedSome("device-1");
+          }),
+        }),
       );
-      const url = new URL(yield* Fiber.join(fiber));
-      expect(url.searchParams.get("wsTicket")).toBe("ws-ticket");
-      expect(url.searchParams.get("dpop")).toBe("proof-3");
-    }),
-  );
-
-  it.effect("keeps a DPoP signer failure instead of reporting a fetch error", () =>
-    Effect.gen(function* () {
-      let fetches = 0;
-      const fetchFn = (() => {
-        fetches += 1;
-        return Promise.resolve(Response.json({}));
-      }) satisfies typeof fetch;
-      const blocked = new ConnectionBlockedError({
-        reason: "configuration",
-        detail: "Could not create the websocket authorization proof",
-      });
-      const error = yield* resolveRemoteDpopWebSocketConnectionUrl({
-        wsBaseUrl: "wss://remote.example.com/",
-        httpBaseUrl: "https://remote.example.com/",
-        accessToken: "dpop-access-token",
-        createProof: () => Effect.fail(blocked),
-      }).pipe(provideRemoteHttp(fetchFn), Effect.flip);
-
-      expect(error).toBe(blocked);
-      expect(fetches).toBe(0);
-    }),
-  );
-
-  it.effect("falls back to the bare ticket path from a hedged attempt while the first hangs", () =>
-    Effect.gen(function* () {
-      const attempts: Array<{
-        readonly url: string;
-        readonly resolve: (response: Response) => void;
-      }> = [];
-      const fetchFn = ((input) =>
-        new Promise<Response>((resolve) => {
-          attempts.push({ url: String(input), resolve });
-        })) satisfies typeof fetch;
-      const fiber = yield* resolveRemoteDpopWebSocketConnectionUrl({
-        wsBaseUrl: "wss://remote.example.com/",
-        httpBaseUrl: "https://remote.example.com/",
-        accessToken: "dpop-access-token",
-        createProof: () => Effect.succeed("proof"),
-      }).pipe(provideRemoteHttp(fetchFn), Effect.forkChild({ startImmediately: true }));
-
-      yield* TestClock.adjust(Duration.seconds(2));
-      expect(attempts).toHaveLength(2);
-      attempts[1]?.resolve(Response.json({ message: "Not Found" }, { status: 404 }));
-      yield* TestClock.adjust(Duration.millis(1));
-      expect(attempts.map((attempt) => attempt.url)).toEqual([
-        "https://remote.example.com/api/auth/websocket-ticket/rpc",
-        "https://remote.example.com/api/auth/websocket-ticket/rpc",
-        "https://remote.example.com/api/auth/websocket-ticket",
-      ]);
-      attempts[2]?.resolve(
-        Response.json({ ticket: "old-ticket", expiresAt: "2026-05-01T12:05:00.000Z" }),
-      );
-      const url = new URL(yield* Fiber.join(fiber));
-      expect(url.searchParams.get("wsTicket")).toBe("old-ticket");
+      const expected = {
+        socketUrl: "wss://remote.example.com/ws",
+        socketHeaders: { authorization: "Bearer bearer-token" },
+      };
+      expect(yield* connect).toEqual(expected);
+      expect(reads).toBe(0);
+      enabled = true;
+      expect(yield* connect).toEqual(expected);
+      expect(reads).toBe(1);
     }),
   );
 });

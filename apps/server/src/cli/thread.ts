@@ -1,30 +1,32 @@
-import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import {
-  ModelSelection,
+  NonBlankString,
   NonNegativeInt,
+  ProjectId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadPullRequest,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitResult,
-  ProjectId,
-  ProjectTrackedFolders,
-  RunId,
-  RuntimeRequestId,
-  ThreadId,
-  TrimmedNonEmptyString,
   type OrchestratorMcpThreadDetail,
-  type OrchestratorMcpThreadListItem,
+  type OrchestratorMcpThreadListRow,
   type OrchestratorMcpThreadRun,
   type OrchestratorMcpThreadStatus,
   type OrchestratorMcpThreadTimelineItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProjectTrackedFolders } from "@t3tools/contracts/project";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -36,9 +38,11 @@ import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
-import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
+import * as Argument from "effect/cli/Argument";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as GlobalFlag from "effect/cli/GlobalFlag";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts";
@@ -63,7 +67,6 @@ const TERMINAL_RUN_STATUSES = new Set<OrchestratorMcpThreadRun["status"]>([
   "rolled_back",
 ]);
 const READ_PAGE_LIMIT = 100;
-const RUN_LOOKUP_LIMIT = 50;
 const READ_ITEM_MAX_CHARS = 20_000;
 const TITLE_MAX_CHARS = 80;
 
@@ -74,17 +77,6 @@ export class ThreadServerNotRunningError extends Schema.TaggedError<ThreadServer
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
     return `No running DAL Code server uses ${this.baseDir}. Start DAL Code, then retry.`;
-  }
-}
-
-/** The CLI signs in by writing a short-lived session into this directory's database. */
-export class ThreadStateNotWritableError extends Schema.TaggedError<ThreadStateNotWritableError>()(
-  "ThreadStateNotWritableError",
-  { stateDir: Schema.String, cause: Schema.Defect() },
-) {
-  override readonly [Runtime.errorReported] = false;
-  override get message(): string {
-    return `This command needs write access to ${this.stateDir}, where it signs in to the running DAL Code server. In a sandbox with a read-only home, ask for approval to run it outside the sandbox.`;
   }
 }
 
@@ -166,7 +158,6 @@ export class ThreadRunEndedError extends Schema.TaggedError<ThreadRunEndedError>
 
 const ThreadCliError = Schema.Union([
   ThreadServerNotRunningError,
-  ThreadStateNotWritableError,
   ThreadServerUnreachableError,
   ThreadToolFailedError,
   ThreadToolMissingError,
@@ -293,38 +284,29 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
     readonly clientLabel?: string;
   },
   run: (tools: ThreadTools) => Effect.Effect<A, E, R>,
-  clientSession?: {
-    readonly access: "full-access" | "read-only";
-    readonly ttl: Duration.Duration;
-  },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
   const minimumLogLevel = flags.json ? "Error" : config.logLevel;
-  const fileSystem = yield* FileSystem.FileSystem;
-  yield* fileSystem
-    .access(config.stateDir, { writable: true })
-    .pipe(
-      Effect.mapError(
-        (cause) => new ThreadStateNotWritableError({ stateDir: config.stateDir, cause }),
-      ),
-    );
+  const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath).pipe(
+    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
+  );
+  if (Option.isNone(runtimeState)) {
+    return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+  }
+  const origin = runtimeState.value.origin;
+  // Loads the database code, which help and a stopped server never need.
+  const EnvironmentAuth = yield* Effect.promise(() => import("../auth/EnvironmentAuth.ts"));
   return yield* Effect.gen(function* () {
-    const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
-    if (Option.isNone(runtimeState)) {
-      return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
-    }
-    const origin = runtimeState.value.origin;
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const issued = yield* Effect.acquireRelease(
       environmentAuth.issueMcpClientSession({
         label: flags.clientLabel ?? "t3 thread cli",
         // The CLI runs as the machine's owner. New threads still start at
         // the project's default mode, never at this ceiling by default.
-        access: clientSession?.access ?? "full-access",
+        access: "full-access",
         peerLink: false,
         client: { deviceType: "bot" },
-        ...(clientSession === undefined ? {} : { ttl: clientSession.ttl }),
       }),
       (session) =>
         environmentAuth.revokeSession(session.sessionId).pipe(Effect.ignore({ log: true })),
@@ -370,7 +352,7 @@ const ThreadPullRequestPage = Schema.Struct({
 
 /** Thread results preview at most 5 open pull requests; --json prints every linked one. */
 const withAllPullRequests = Effect.fn("cli.thread.withAllPullRequests")(function* <
-  T extends Pick<OrchestratorMcpThreadListItem, "threadId" | "pullRequests" | "pullRequestCount">,
+  T extends Pick<OrchestratorMcpThreadListRow, "threadId" | "pullRequests" | "pullRequestCount">,
 >(tools: ThreadTools, thread: T) {
   const preview = thread.pullRequests ?? [];
   if ((thread.pullRequestCount ?? 0) <= preview.length) return thread;
@@ -473,9 +455,13 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
       Effect.orElseSucceed(() => value),
     );
   const resolvedTarget = yield* resolveExisting(requestedPath);
-  // An unknown id would otherwise resolve as a not-yet-created path under the cwd's project.
-  if (resolvedTarget === undefined && PROJECT_ID_PATTERN.test(identifier)) {
-    return yield* new ThreadProjectNotFoundError({ identifier });
+  // A shell can leave a trailing CR on an id read from a CRLF file. Respect literal
+  // paths first, but never treat a padded id as a new file in the cwd's project.
+  const trimmedId = identifier.trim();
+  if (resolvedTarget === undefined && PROJECT_ID_PATTERN.test(trimmedId)) {
+    const project = projects.find((project) => project.id === trimmedId);
+    if (project !== undefined) return project;
+    return yield* new ThreadProjectNotFoundError({ identifier: trimmedId });
   }
   const target = resolvedTarget ?? requestedPath;
   const roots = yield* Effect.forEach(projects, (project) =>
@@ -506,9 +492,30 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
       );
   };
 
-  const containingMatch = containingRoots(target, requestedPath)[0];
-  if (resolvedTarget !== undefined && containingMatch !== undefined) return containingMatch.project;
   const projectNotFound = () => new ThreadProjectNotFoundError({ identifier });
+  const selectProject = Effect.fnUntraced(function* (matches: typeof roots) {
+    const [first, second] = matches;
+    if (first === undefined) return yield* projectNotFound();
+    // A Windows registration can keep different casing from the path returned by realPath.
+    const sameRoot = (value: string) => path.relative(first.root, value) === "";
+    if (!second || !sameRoot(second.root) || contains(first.project.workspaceRoot, requestedPath)) {
+      return first.project;
+    }
+    // An unregistered symlink can lead into a folder registered under several names.
+    // Prefer the physical path if registered, never the first alias in list order.
+    const tied = matches.filter(({ root }) => sameRoot(root));
+    const physical = tied.find(({ project }) => sameRoot(project.workspaceRoot));
+    if (physical) return physical.project;
+    const names = tied.map(({ project }) => `${project.title} (${project.id})`);
+    return yield* new ThreadUsageError({
+      detail: `'${identifier}' matches several projects: ${names.join(", ")}. Pass a project id instead.`,
+    });
+  });
+  const containing = containingRoots(target, requestedPath);
+  if (resolvedTarget !== undefined && containing.length > 0) {
+    return yield* selectProject(containing);
+  }
+  const containingMatch = containing[0];
   const statIfExists = (value: string) =>
     fileSystem.stat(value).pipe(
       Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
@@ -531,8 +538,8 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
     gitDirectory = yield* realPath(existing);
     checkoutTarget = path.join(gitDirectory, path.relative(existing, target));
     if (info.type === "File") gitDirectory = path.dirname(gitDirectory);
-    const canonical = containingRoots(checkoutTarget, requestedPath)[0];
-    if (canonical !== undefined) {
+    const canonical = containingRoots(checkoutTarget, requestedPath);
+    if (canonical[0] !== undefined) {
       // A registration whose own root is absent only matches by spelling; keep it unless the
       // canonical match is closer.
       const depth = (root: string, candidate: string) => {
@@ -540,9 +547,9 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
         return relative === "" ? 0 : relative.split(path.sep).length;
       };
       return containingMatch?.absent &&
-        depth(containingMatch.root, target) <= depth(canonical.root, checkoutTarget)
+        depth(containingMatch.root, target) <= depth(canonical[0].root, checkoutTarget)
         ? containingMatch.project
-        : canonical.project;
+        : yield* selectProject(canonical);
     }
   }
   if (containingMatch?.absent) return containingMatch.project;
@@ -607,53 +614,32 @@ export const resolveProject = Effect.fn("cli.thread.resolveProject")(function* (
   return match;
 });
 
-/**
- * The newest item on a view that `match` accepts, read in forward windows
- * widening back from the end. An item updated before `since`, and every lower
- * position, was created before it, so the read stops there instead of paging
- * a history that can hold tens of thousands of items.
- */
-const findLatestItem = Effect.fn("cli.thread.findLatestItem")(function* (
+/** Every item on a timeline view, oldest first. */
+const readTimeline = Effect.fn("cli.thread.readTimeline")(function* (
   tools: ThreadTools,
-  thread: Pick<OrchestratorMcpThreadDetail, "threadId" | "itemCount">,
+  threadId: ThreadId,
   view: "messages" | "activity",
-  since: string | undefined,
-  match: (item: OrchestratorMcpThreadTimelineItem) => boolean,
 ) {
-  const cutoff = since === undefined ? undefined : Date.parse(since);
-  // The newest window has no upper bound, so items added since `itemCount` are seen.
-  let end = Number.POSITIVE_INFINITY;
-  let start = thread.itemCount;
-  let span = READ_PAGE_LIMIT;
-  while (end > 0) {
-    start = Math.max(0, start - span);
-    const window: Array<OrchestratorMcpThreadTimelineItem> = [];
-    let afterPosition = start - 1;
-    let page: OrchestratorMcpThreadReadResult;
-    do {
-      page = yield* tools.call(
-        "t3_thread_read",
-        {
-          threadId: thread.threadId,
-          view,
-          limit: READ_PAGE_LIMIT,
-          maxCharsPerItem: READ_ITEM_MAX_CHARS,
-          runLimit: 1,
-          afterPosition,
-        },
-        OrchestratorMcpThreadReadResult,
-      );
-      window.push(...page.items.filter((item) => item.position < end));
-      afterPosition = page.nextPosition ?? Number.POSITIVE_INFINITY;
-    } while (page.hasMore && afterPosition < end - 1);
-    for (const item of window.toSorted((left, right) => right.position - left.position)) {
-      if (match(item)) return item;
-      if (cutoff !== undefined && Date.parse(item.updatedAt) < cutoff) return undefined;
-    }
-    end = start;
-    span *= 2;
-  }
-  return undefined;
+  const items: Array<OrchestratorMcpThreadTimelineItem> = [];
+  let afterPosition: number | null = -1;
+  let page: OrchestratorMcpThreadReadResult;
+  do {
+    page = yield* tools.call(
+      "t3_thread_read",
+      {
+        threadId,
+        view,
+        limit: READ_PAGE_LIMIT,
+        maxCharsPerItem: READ_ITEM_MAX_CHARS,
+        runLimit: 1,
+        afterPosition,
+      },
+      OrchestratorMcpThreadReadResult,
+    );
+    items.push(...page.items);
+    afterPosition = page.nextPosition;
+  } while (page.hasMore && afterPosition !== null);
+  return { thread: page.thread, items };
 });
 
 // After a reconnect, the provider's withdrawn draft can sort after the reply that replaced it.
@@ -756,16 +742,12 @@ const runResultText = Effect.fn("cli.thread.runResultText")(function* (
   runId: RunId,
   type: "assistant_message" | "error",
 ) {
-  const { thread, recentRuns } = yield* tools.call(
-    "t3_thread_read",
-    { threadId, limit: 1, runLimit: RUN_LOOKUP_LIMIT },
-    OrchestratorMcpThreadReadResult,
-  );
-  const item = yield* findLatestItem(
+  const { items } = yield* readTimeline(
     tools,
-    thread,
+    threadId,
     type === "assistant_message" ? "messages" : "activity",
-    recentRuns.find((run) => run.runId === runId)?.requestedAt,
+  );
+  const item = items.findLast(
     (candidate) =>
       candidate.runId === runId && candidate.type === type && !isWithdrawnReply(candidate),
   );
@@ -773,7 +755,7 @@ const runResultText = Effect.fn("cli.thread.runResultText")(function* (
 });
 
 /** The latest run's last error once it ended without completing, else null. */
-export const latestRunError = Effect.fn("cli.thread.latestRunError")(function* (
+const latestRunError = Effect.fn("cli.thread.latestRunError")(function* (
   tools: ThreadTools,
   thread: Pick<OrchestratorMcpThreadDetail, "threadId" | "status" | "latestRunId">,
 ) {
@@ -819,24 +801,20 @@ const runsAfter = Effect.fn("cli.thread.runsAfter")(function* (
   threadId: ThreadId,
   runId: RunId,
 ) {
-  const { thread, recentRuns } = yield* tools.call(
+  const { recentRuns } = yield* tools.call(
     "t3_thread_read",
-    { threadId, limit: 1, runLimit: RUN_LOOKUP_LIMIT },
+    { threadId, limit: 1, runLimit: 50 },
     OrchestratorMcpThreadReadResult,
   );
   const own = recentRuns.find((run) => run.runId === runId);
   if (own === undefined) return { later: [], sent: true };
   const later = recentRuns.filter((run) => run.ordinal > own.ordinal);
   if (later.length === 0) return { later, sent: false };
-  // A later run's message was written after this run was requested.
-  const message = yield* findLatestItem(
-    tools,
-    thread,
-    "messages",
-    own.requestedAt,
+  const { items } = yield* readTimeline(tools, threadId, "messages");
+  const sent = items.some(
     (item) => item.type === "user_message" && later.some((run) => run.runId === item.runId),
   );
-  return { later, sent: message !== undefined };
+  return { later, sent };
 });
 
 /**
@@ -993,20 +971,7 @@ const titleFromMessage = (message: string) => {
       .split(/[\r\n\u2028\u2029]/, 1)[0]
       ?.trim() ?? "";
   if (firstLine.length <= TITLE_MAX_CHARS) return firstLine;
-  const kept: string[] = [];
-  let length = 0;
-  let next = "";
-  for (const { segment } of graphemeSegmenter().segment(firstLine)) {
-    if (length + segment.length > TITLE_MAX_CHARS - 1) {
-      next = segment;
-      break;
-    }
-    kept.push(segment);
-    length += segment.length;
-  }
-  // Some marks, such as Myanmar vowel signs, start their own grapheme; never cut one off its letter.
-  while (kept.length > 0 && /^\p{M}/u.test(next)) next = kept.pop() ?? "";
-  return `${kept.join("").trimEnd()}…`;
+  return `${graphemePrefix(firstLine, TITLE_MAX_CHARS - 1).trimEnd()}…`;
 };
 
 /** A title read off a `/compact` message was not chosen, so the next real message names the thread. */
@@ -1019,22 +984,32 @@ const launchTitle = (title: Option.Option<string>, message: string) =>
     }),
   });
 
-const launchWorkspaceStrategy = (input: {
+const launchWorkspaceStrategy = Effect.fnUntraced(function* (input: {
+  readonly local: boolean;
   readonly worktree: Option.Option<string>;
   readonly branch: Option.Option<string>;
-}) =>
-  Option.match(input.worktree, {
-    onNone: () =>
-      Option.isSome(input.branch)
-        ? Effect.fail(new ThreadUsageError({ detail: "--branch needs --worktree <base-ref>." }))
-        : Effect.void,
-    onSome: (baseRef) =>
-      Effect.succeed({
-        type: "worktree" as const,
-        baseRef,
-        ...Option.match(input.branch, { onNone: () => ({}), onSome: (branch) => ({ branch }) }),
-      }),
-  });
+}) {
+  if (input.local) {
+    if (Option.isSome(input.worktree) || Option.isSome(input.branch)) {
+      return yield* new ThreadUsageError({
+        detail: "--local can't be combined with --worktree or --branch.",
+      });
+    }
+    return { type: "root" as const };
+  }
+  if (Option.isNone(input.worktree)) {
+    if (Option.isSome(input.branch)) {
+      return yield* new ThreadUsageError({ detail: "--branch needs --worktree <base-ref>." });
+    }
+    // The server applies the project's default for new threads.
+    return undefined;
+  }
+  return {
+    type: "worktree" as const,
+    baseRef: input.worktree.value,
+    ...Option.match(input.branch, { onNone: () => ({}), onSome: (branch) => ({ branch }) }),
+  };
+});
 
 /**
  * Options are model specific, so they need an explicit model. `true` and
@@ -1134,6 +1109,7 @@ const decodeThreadId = (value: string) =>
 const threadListCommand = Command.make("list", {
   ...projectLocationFlags,
   project: Flag.String("project").pipe(
+    Flag.withSchema(NonBlankString),
     Flag.withDescription("Project id or a path inside the project. Defaults to this directory."),
     Flag.withDefault("."),
   ),
@@ -1145,7 +1121,7 @@ const threadListCommand = Command.make("list", {
       flags,
       Effect.fn("cli.thread.list")(function* (tools) {
         const project = yield* resolveProject(tools, flags.project);
-        const threads: Array<OrchestratorMcpThreadListItem> = [];
+        const threads: Array<OrchestratorMcpThreadListRow> = [];
         let cursor: number | null = 0;
         while (cursor !== null) {
           const page: OrchestratorMcpThreadListResult = yield* tools.call(
@@ -1168,7 +1144,6 @@ const threadListCommand = Command.make("list", {
           yield* Console.log(`${thread.threadId}  ${status.padEnd(11)}  ${thread.title}`);
         }
       }),
-      { access: "read-only", ttl: Duration.minutes(2) },
     ).pipe(reportThreadErrors),
   ),
 );
@@ -1176,6 +1151,7 @@ const threadListCommand = Command.make("list", {
 const threadStartCommand = Command.make("start", {
   ...projectLocationFlags,
   project: Argument.String("project").pipe(
+    Argument.withSchema(NonBlankString),
     Argument.withDescription("Project id or a path inside the project, such as ."),
   ),
   message: messageArgument,
@@ -1204,6 +1180,10 @@ const threadStartCommand = Command.make("start", {
   branch: Flag.String("branch").pipe(
     Flag.withDescription("Branch name for the new worktree."),
     Flag.optional,
+  ),
+  local: Flag.Boolean("local").pipe(
+    Flag.withDescription("Run in the project folder, even when new threads default to a worktree."),
+    Flag.withDefault(false),
   ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
@@ -1271,8 +1251,8 @@ const PendingQuestions = Schema.Struct({
 const PendingRequestAnswered = Schema.Struct({ sequence: NonNegativeInt });
 
 /**
- * A fixed choice or checkbox named by the message, or the original text when custom answers
- * are allowed. A checkbox must be sent as a list so ACP forms don't treat it as "Other".
+ * Resolve a named option before falling back to custom text. A checkbox must be sent
+ * as a list so ACP forms don't treat it as "Other".
  */
 function messageAnswer(
   question: (typeof PendingQuestions.Type)["questions"][number],
@@ -1280,7 +1260,7 @@ function messageAnswer(
 ) {
   if (question.multiSelect === true && (question.minSelections ?? 1) > 1) return null;
   const allowsCustomAnswer = question.allowCustomAnswer !== false;
-  if (allowsCustomAnswer && question.multiSelect !== true) return message;
+  if (question.options.length === 0) return allowsCustomAnswer ? message : null;
   const options = question.options.map(({ label, value }) => ({ label, value: value ?? label }));
   // Provider values are exact: two options can differ only in whitespace.
   const exact = options.some(({ value }) => value === message);
@@ -1307,6 +1287,7 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
   tools: ThreadTools,
   threadId: ThreadId,
   message: string,
+  fresh: boolean,
 ) {
   const { requestIds } = yield* tools.call(
     "t3_pending_request",
@@ -1315,6 +1296,11 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
   );
   const [requestId, ...others] = requestIds;
   if (requestId === undefined) return null;
+  if (fresh) {
+    return yield* new ThreadUsageError({
+      detail: `Thread ${threadId} is waiting on a question, so --fresh can't start a new session. Answer the question first (send without --fresh, or in DAL Code).`,
+    });
+  }
   if (others.length > 0) {
     return yield* new ThreadUsageError({
       detail: `Thread ${threadId} is waiting on ${requestIds.length} questions. Answer them in DAL Code.`,
@@ -1348,6 +1334,12 @@ const threadSendCommand = Command.make("send", {
   ...projectLocationFlags,
   thread: threadArgument,
   message: messageArgument,
+  fresh: Flag.Boolean("fresh").pipe(
+    Flag.withDescription(
+      "Start a new provider session without the thread's earlier context, like /clear in the composer.",
+    ),
+    Flag.withDefault(false),
+  ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
   json: jsonFlag,
@@ -1365,7 +1357,7 @@ const threadSendCommand = Command.make("send", {
         Effect.fn("cli.thread.send")(function* (tools) {
           // Work already running when this is sent is not this message's to wait for.
           const followWakes = flags.wait ? yield* threadIsIdle(tools, threadId) : false;
-          const requestId = yield* answerPendingQuestion(tools, threadId, message);
+          const requestId = yield* answerPendingQuestion(tools, threadId, message, flags.fresh);
           if (requestId !== null) {
             if (flags.wait) {
               const { thread } = yield* tools.call(
@@ -1384,7 +1376,13 @@ const threadSendCommand = Command.make("send", {
           }
           const sent = yield* tools.call(
             "t3_thread_send",
-            { threadId, message, mode: "queue", ...output },
+            {
+              threadId,
+              message,
+              mode: "queue",
+              ...(flags.fresh ? { freshContext: true } : {}),
+              ...output,
+            },
             OrchestratorMcpThreadSendResult,
           );
           if (flags.wait) {
@@ -1470,7 +1468,6 @@ const threadShowCommand = Command.make("show", {
             yield* Console.log(`\n[${entry.role}]\n${entry.text}`);
           }
         }),
-        { access: "read-only", ttl: Duration.minutes(2) },
       );
     }).pipe(reportThreadErrors),
   ),
@@ -1528,6 +1525,38 @@ const threadConfigureCommand = Command.make("configure", {
   ),
 );
 
+const ThreadOrganized = Schema.Union([
+  Schema.Struct({ sequence: NonNegativeInt }),
+  Schema.Struct({ settlesWhenTurnEnds: Schema.Literal(true) }),
+]);
+
+const makeSettlementCommand = (action: "settle" | "unsettle") =>
+  Command.make(action, {
+    ...projectLocationFlags,
+    thread: threadArgument,
+    json: jsonFlag,
+  }).pipe(
+    Command.withDescription(
+      action === "settle"
+        ? "Settle a thread so it leaves the active list. A new message brings it back."
+        : "Bring a settled thread back to the active list.",
+    ),
+    Command.withHandler((flags) =>
+      Effect.gen(function* () {
+        const threadId = yield* decodeThreadId(flags.thread);
+        yield* withThreadTools(
+          flags,
+          Effect.fn("cli.thread.organize")(function* (tools) {
+            yield* tools.call("t3_thread_organize", { threadId, action }, ThreadOrganized);
+            yield* flags.json
+              ? printJson({ threadId, settled: action === "settle" })
+              : Console.log(action === "settle" ? "Settled." : "Unsettled.");
+          }),
+        );
+      }).pipe(reportThreadErrors),
+    ),
+  );
+
 export const threadCommand = Command.make("thread").pipe(
   Command.withDescription("Start, message, and read threads on the running server."),
   Command.withSubcommands([
@@ -1536,5 +1565,7 @@ export const threadCommand = Command.make("thread").pipe(
     threadSendCommand,
     threadShowCommand,
     threadConfigureCommand,
+    makeSettlementCommand("settle"),
+    makeSettlementCommand("unsettle"),
   ]),
 );

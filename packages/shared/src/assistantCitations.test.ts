@@ -1,13 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
-import { EnvironmentId, MessageId, ThreadId, type AssistantCitation } from "@t3tools/contracts";
+import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  assistantCitationLabel,
   assistantCitationsToPlainText,
   collectAssistantCitations,
   expandAssistantCitationsForProvider,
   formatAssistantCitationHref,
   parseAssistantCitationHref,
-  renderAssistantCitationsAsText,
   serializeAssistantCitation,
   withAssistantCitationComment,
 } from "./assistantCitations.ts";
@@ -45,12 +44,6 @@ function readProviderContext(expanded: string): unknown {
 }
 
 describe("assistant citation references", () => {
-  it("never cuts a long label inside a flag or joined emoji", () => {
-    const label = (text: string) => assistantCitationLabel({ ...citation, text });
-    expect(label(`${"a".repeat(62)}🇯🇵 tail`)).toBe(`${"a".repeat(62)}…`);
-    expect(label(`${"a".repeat(60)}👩‍👧 tail`)).toBe(`${"a".repeat(60)}…`);
-  });
-
   it("preserves legacy v1 link bytes without adding a comment", () => {
     expect(parseAssistantCitationHref(legacyHref)).toStrictEqual(legacyCitation);
     expect(formatAssistantCitationHref(legacyCitation)).toBe(legacyHref);
@@ -94,7 +87,6 @@ describe("assistant citation references", () => {
       expect(collectAssistantCitations(prompt)).toEqual([]);
       expect(assistantCitationsToPlainText(prompt)).toBe(prompt);
       expect(expandAssistantCitationsForProvider(prompt)).toBe(prompt);
-      expect(renderAssistantCitationsAsText(prompt)).toBe(prompt);
     },
   );
 

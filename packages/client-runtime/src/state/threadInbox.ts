@@ -14,6 +14,7 @@ type WorkingThreadInput = Pick<
   | "hasPendingApprovals"
   | "hasPendingUserInput"
   | "pendingSubagentRequest"
+  | "pendingGuestMessageCount"
   | "interactionMode"
   | "latestRun"
   | "runtime"
@@ -21,6 +22,12 @@ type WorkingThreadInput = Pick<
 >;
 
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
+  if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
+  return isThreadRunWorking(thread);
+}
+
+/** Like `isThreadWorking`, but a pending guest request does not pause the run itself. */
+export function isThreadRunWorking(thread: WorkingThreadInput): boolean {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
   if (thread.pendingSubagentRequest != null) return false;
   if (thread.remoteWorking) return true;
@@ -193,9 +200,9 @@ type ThreadKeyInput = Pick<EnvironmentThreadShell, "environmentId" | "id">;
 /**
  * How long a thread that stopped working keeps reading as working. An orchestrator
  * run can end moments before its continuation starts, so clients wait this long
- * before treating the thread as done. Completion alerts wait the same time.
+ * before treating the thread as done.
  */
-export const WORKING_EXIT_GRACE_MS = 700;
+const WORKING_EXIT_GRACE_MS = 2_000;
 
 /**
  * A run that ended this long ago has no continuation about to start, so its thread gets no

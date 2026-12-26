@@ -1,4 +1,5 @@
-import type { ClaudeSettings, ProviderRuntimeModeLimitReason } from "@t3tools/contracts";
+import type { ProviderRuntimeModeLimitReason } from "@t3tools/contracts/server";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { resolveSettings as resolveClaudeSettings } from "@anthropic-ai/claude-agent-sdk";
 import * as Effect from "effect/Effect";
@@ -6,10 +7,8 @@ import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import {
-  ClaudeAgentSdkQueryRunnerError,
-  readClaudeLaunchArgSettings,
-} from "./ClaudeAdapterSupport.ts";
+import { readClaudeLaunchArgSettings } from "../../provider/Drivers/ClaudeSkills.ts";
+import { ClaudeAgentSdkQueryRunnerError } from "./ClaudeAdapterSupport.ts";
 
 export interface ClaudeBypassAvailability {
   readonly bypassDisabled: boolean;
@@ -94,21 +93,16 @@ export const resolveClaudeModeAvailability = Effect.fn("ClaudeAdapter.resolveMod
   }) {
     const { fileSystem, path, homePath, customHome, cwd } = input;
     const resolveSettings = input.resolveSettings ?? resolveClaudeSettings;
-    const readBypassSettings = (filePath: string, emptyIsUnset = false) =>
+    const readBypassSettings = (filePath: string) =>
       fileSystem.readFileString(filePath).pipe(
-        Effect.flatMap((text) =>
-          emptyIsUnset && text.trim() === ""
-            ? Effect.succeed({} as typeof ClaudeBypassSettings.Type)
-            : decodeClaudeBypassSettings(text),
-        ),
+        Effect.flatMap(decodeClaudeBypassSettings),
         Effect.catchReason("PlatformError", "NotFound", () =>
           Effect.succeed({} as typeof ClaudeBypassSettings.Type),
         ),
       );
     // resolveSettings does not initialize remote-cache eligibility in the SDK host.
     // Keep the payload intact so the SDK also honors managedSourcesBehavior.
-    // Claude CLI truncates remote-settings.json before rewriting it; empty is not a policy.
-    const remote = yield* readBypassSettings(path.join(homePath, "remote-settings.json"), true);
+    const remote = yield* readBypassSettings(path.join(homePath, "remote-settings.json"));
     const home = customHome ? yield* readBypassSettings(path.join(homePath, "settings.json")) : {};
     const resolved = yield* Effect.tryPromise({
       try: () =>

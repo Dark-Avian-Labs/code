@@ -158,13 +158,6 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
       expect(installed.pathSetup).toEqual({ file: "~/.zshrc", added: false });
       expect(yield* fs.readLink(link)).toBe(path.join(home, ".t3", "bin", "t3"));
       expect((yield* command.install).installedPath).toBe(link);
-      if ((yield* HostProcess.Platform) !== "win32") {
-        // Install repairs a launcher that lost its execute bits (e.g. restored from a backup).
-        const launcher = path.join(home, ".t3", "bin", "t3");
-        yield* fs.chmod(launcher, 0o644);
-        yield* command.install;
-        expect((yield* fs.stat(launcher)).mode & 0o111).not.toBe(0);
-      }
 
       // Add to PATH appends one line, once, and keeps a final line with no newline intact.
       const zshrc = path.join(home, ".zshrc");
@@ -355,10 +348,7 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         const distroPath = `${aliasDir}:${linuxHome}/.local/bin:/usr/bin:/bin`;
         const distroEnv = { HOME: linuxHome, PATH: distroPath, WSL_DISTRO_NAME: "Ubuntu" };
         for (const profile of [".profile", ".zprofile"]) {
-          yield* fs.writeFileString(
-            path.join(linuxHome, profile),
-            "echo 'Welcome to Ubuntu'\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
-          );
+          yield* fs.writeFileString(path.join(linuxHome, profile), "echo 'Welcome to Ubuntu'\n");
         }
         // Stands in for wsl.exe: the script runs in a real shell, and nothing else may be spawned.
         const real = yield* ChildProcessSpawner.ChildProcessSpawner;

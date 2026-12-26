@@ -1,17 +1,10 @@
-import type {
-  DesktopPreviewAuthChallenge,
-  DesktopPreviewColorScheme,
-  DesktopPreviewDialog,
-  PreviewViewportSetting,
-  ScopedThreadRef,
-} from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { DesktopPreviewColorScheme } from "@t3tools/contracts/ipc";
+import type { PreviewViewportSetting } from "@t3tools/contracts/preview";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { previewBridge } from "~/components/preview/previewBridge";
-import { Button } from "~/components/ui/button";
-import { Input } from "~/components/ui/input";
+import { guestRequests, previewBridge } from "~/components/preview/previewBridge";
 import {
   preventThumbButtonFocus,
   takeThumbButtonNavigation,
@@ -22,6 +15,7 @@ import { useClientSettingsHydrated } from "~/hooks/useSettings";
 import { useViewportSize } from "~/hooks/useViewportSize";
 import { cn } from "~/lib/utils";
 
+import { leaveBrowserSurface } from "./browserSurfaceFocus";
 import {
   browserSurfaceElementId,
   resolveBrowserSurfacePanelRect,
@@ -100,6 +94,10 @@ export function HostedBrowserWebview(props: {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<ElectronWebview | null>(null);
   const crashRecoveryRef = useRef<WebviewCrashRecoveryState>(INITIAL_WEBVIEW_CRASH_RECOVERY_STATE);
+  /** Page of a destroyed guest, until another one registers. */
+  const lostUrlRef = useRef<string | null>(null);
+  /** A config reload keeps the element and its guest, so this outlives the effect below. */
+  const registeredWebviewRef = useRef<ElectronWebview | null>(null);
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
   const presentation = useBrowserSurfaceStore(
     useShallow((state) => {
@@ -120,10 +118,7 @@ export function HostedBrowserWebview(props: {
   );
   const recordingActive = useActiveBrowserRecordingTabIds().has(runtimeTabId);
   usePreviewBridge({ threadRef, tabId, runtimeTabId, serverDriven });
-  const desktopState = useThreadPreviewState(threadRef).desktopByTabId[tabId];
-  const viewerSize = desktopState?.viewerSize ?? null;
-  const authChallenge = desktopState?.authChallenge;
-  const pageDialog = desktopState?.dialog;
+  const viewerSize = useThreadPreviewState(threadRef).desktopByTabId[tabId]?.viewerSize ?? null;
 
   const serverColorScheme = serverRendering?.colorScheme;
   const serverZoomFactor = serverRendering?.zoomFactor;
@@ -160,9 +155,9 @@ export function HostedBrowserWebview(props: {
   const [recoverySrc, setRecoverySrc] = useState(initialSrc);
   const active = presentation.visible && presentation.rect !== null;
   const shown = active || pictureInPicture;
-  const reportedShown = useEffectEvent(() => shown);
+  const reportedShown = useEffectEvent(() => serverDriven && shown);
   const remountCrashedWebview = useEffectEvent(() => {
-    setRecoverySrc(initialUrl ?? initialSrc);
+    setRecoverySrc(lostUrlRef.current ?? initialUrl ?? initialSrc);
     setWebviewGeneration((generation) => generation + 1);
   });
 
@@ -177,7 +172,7 @@ export function HostedBrowserWebview(props: {
     if (!clientSettingsHydrated || !webview || !config || !bridge) return;
     let disposed = false;
     let recoveryTimeout: ReturnType<typeof setTimeout> | null = null;
-    let registeredWebContentsId: number | null = null;
+    let guestId: number | null = null;
     const register = () => {
       const lease = tabLeaseRef.current;
       if (!lease) return;
@@ -188,8 +183,8 @@ export function HostedBrowserWebview(props: {
           if (disposed || webviewRef.current !== webview) return;
           const webContentsId = webview.getWebContentsId();
           if (Number.isInteger(webContentsId) && webContentsId > 0) {
+            guestId = webContentsId;
             await bridge.registerWebview(runtimeTabId, webContentsId);
-            registeredWebContentsId = webContentsId;
             withDesktopTab(runtimeTabId, () => bridge.setShown(runtimeTabId, reportedShown()));
           }
         } catch {}
@@ -202,7 +197,8 @@ export function HostedBrowserWebview(props: {
       crashRecoveryRef.current = recovery.state;
       recoveryTimeout = setTimeout(() => {
         recoveryTimeout = null;
-        if (!disposed) remountCrashedWebview();
+        // A config reload restarts this effect but keeps the dead element, so it must not cancel this.
+        if (webviewRef.current === webview) remountCrashedWebview();
       }, recovery.delayMs);
     };
     // Guest clicks never reach this document, so replay a pointerdown to dismiss host popups.
@@ -218,26 +214,49 @@ export function HostedBrowserWebview(props: {
         dismissHostPopups();
       }
     };
+    // A guest that dies before the desktop registers it gets no state event.
+    const guestDestroyed = () => {
+      if (registeredWebviewRef.current === webview) return;
+      lostUrlRef.current = lostUrlRef.current ?? webview.src;
+      recoverGuest();
+    };
     // The desktop clears a destroyed guest's id; nothing reattaches this element, so remount it.
     const unsubscribeState = bridge.onStateChange((changedTabId, state) => {
-      if (changedTabId !== runtimeTabId || registeredWebContentsId === null) return;
-      if (state.webContentsId !== null) return;
-      registeredWebContentsId = null;
+      if (changedTabId !== runtimeTabId) return;
+      if (state.webContentsId !== null) {
+        // The reply to registerWebview can arrive after the guest is gone; these events are in order.
+        if (state.webContentsId !== guestId) return;
+        registeredWebviewRef.current = webview;
+        lostUrlRef.current = null;
+        return;
+      }
+      if (registeredWebviewRef.current !== webview) return;
+      registeredWebviewRef.current = null;
+      lostUrlRef.current = state.navStatus.kind === "Idle" ? "about:blank" : state.navStatus.url;
       recoverGuest();
+    });
+    guestRequests.set(runtimeTabId, (url) => {
+      if (lostUrlRef.current === null) return false;
+      if (url !== undefined) lostUrlRef.current = url;
+      crashRecoveryRef.current = INITIAL_WEBVIEW_CRASH_RECOVERY_STATE;
+      remountCrashedWebview();
+      return true;
     });
     webview.addEventListener("did-attach", register);
     webview.addEventListener("dom-ready", register);
     webview.addEventListener("render-process-gone", recoverGuest);
+    webview.addEventListener("destroyed", guestDestroyed);
     webview.addEventListener("focus", dismissHostPopups);
     webview.addEventListener("ipc-message", guestPointerDown);
     register();
     return () => {
       disposed = true;
-      if (recoveryTimeout !== null) clearTimeout(recoveryTimeout);
       unsubscribeState();
+      guestRequests.delete(runtimeTabId);
       webview.removeEventListener("did-attach", register);
       webview.removeEventListener("dom-ready", register);
       webview.removeEventListener("render-process-gone", recoverGuest);
+      webview.removeEventListener("destroyed", guestDestroyed);
       webview.removeEventListener("focus", dismissHostPopups);
       webview.removeEventListener("ipc-message", guestPointerDown);
     };
@@ -338,10 +357,12 @@ export function HostedBrowserWebview(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Report the mounted webview's visibility to the desktop host.
   useEffect(() => {
     const bridge = window.desktopBridge?.preview;
-    if (!clientSettingsHydrated || !bridge) return;
+    if (!clientSettingsHydrated || !bridge || !serverDriven) return;
     withDesktopTab(runtimeTabId, () => bridge.setShown(runtimeTabId, shown));
+    // Registration can already have reported the new visibility before the old effect cleans up.
+    if (!shown) return;
     return () => withDesktopTab(runtimeTabId, () => bridge.setShown(runtimeTabId, false));
-  }, [clientSettingsHydrated, runtimeTabId, shown]);
+  }, [clientSettingsHydrated, runtimeTabId, serverDriven, shown]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a guest outside the panel, hidden or in picture-in-picture, enters the host's top layer on HTML fullscreen and covers the app, so the host exits it
   useEffect(() => {
@@ -417,8 +438,8 @@ export function HostedBrowserWebview(props: {
       onMouseUp={(event) => takeThumbButtonNavigation(event, navigateThumb)}
       data-preview-rendering={renderingActive ? "active" : "suspended"}
       data-preview-viewport={runtimeTabId}
-      data-workspace-placeholder={`[data-browser-surface-slot="${CSS.escape(runtimeTabId)}"]`}
     >
+      {active ? <BrowserSurfaceGuard tabId={runtimeTabId} edge={-1} /> : null}
       <div className="relative" style={{ width: layout.canvasWidth, height: layout.canvasHeight }}>
         {deviceToolbarVisible && effectiveViewport._tag !== "fill" ? (
           <BrowserDeviceToolbar
@@ -469,7 +490,7 @@ export function HostedBrowserWebview(props: {
             }
             aria-hidden={active ? undefined : true}
             className={cn(
-              "absolute top-0 left-0 flex overflow-hidden bg-background",
+              "absolute top-0 left-0 flex overflow-hidden bg-white",
               active && !layout.fillsPanel && "ring-1 ring-border/70 shadow-sm",
             )}
             style={{
@@ -503,97 +524,22 @@ export function HostedBrowserWebview(props: {
           </>
         ) : null}
       </div>
-      {active && pageDialog ? (
-        <DesktopPageDialog
-          key={pageDialog.id}
-          dialog={pageDialog}
-          answer={(accept) => void previewBridge?.answerDialog(runtimeTabId, pageDialog.id, accept)}
-        />
-      ) : null}
-      {active && authChallenge ? (
-        <DesktopAuthPrompt
-          key={authChallenge.id}
-          challenge={authChallenge}
-          respond={(credentials) =>
-            void previewBridge?.respondToAuth(runtimeTabId, authChallenge.id, credentials)
-          }
-        />
-      ) : null}
+      {active ? <BrowserSurfaceGuard tabId={runtimeTabId} edge={1} /> : null}
     </div>
   );
 }
 
-/** The desktop counterpart of the server browser's HTTP sign-in card. */
-function DesktopAuthPrompt(props: {
-  readonly challenge: DesktopPreviewAuthChallenge;
-  readonly respond: (
-    credentials: { readonly username: string; readonly password: string } | null,
-  ) => void;
-}) {
-  const gt = useGT();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
+/** Invisible tab stop at one edge of a page, where focus crosses between it and its slot. */
+function BrowserSurfaceGuard({ tabId, edge }: { readonly tabId: string; readonly edge: 1 | -1 }) {
   return (
-    <form
-      className="absolute inset-x-2 top-2 z-50 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg"
-      role="dialog"
-      aria-label={gt`Browser dialog`}
-      onSubmit={(event) => {
-        event.preventDefault();
-        props.respond({ username, password });
-      }}
-    >
-      <p className="break-words text-sm">{props.challenge.message}</p>
-      <Input
-        autoFocus
-        aria-label={gt`Username`}
-        placeholder={gt`Username`}
-        autoComplete="off"
-        value={username}
-        onChange={(event) => setUsername(event.target.value)}
-      />
-      <Input
-        aria-label={gt`Password`}
-        placeholder={gt`Password`}
-        type="password"
-        autoComplete="off"
-        value={password}
-        onChange={(event) => setPassword(event.target.value)}
-      />
-      <div className="flex justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" onClick={() => props.respond(null)}>
-          <T>Dismiss</T>
-        </Button>
-        <Button type="submit" size="sm">
-          <T>Accept</T>
-        </Button>
-      </div>
-    </form>
-  );
-}
-
-function DesktopPageDialog(props: {
-  readonly dialog: DesktopPreviewDialog;
-  readonly answer: (accept: boolean) => void;
-}) {
-  const gt = useGT();
-  return (
-    <div
-      className="absolute inset-x-2 top-2 z-50 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg"
-      role="dialog"
-      aria-label={gt`Browser dialog`}
-    >
-      <p className="break-words text-sm">{props.dialog.message}</p>
-      <div className="flex justify-end gap-2">
-        {props.dialog.type === "alert" ? null : (
-          <Button type="button" variant="outline" size="sm" onClick={() => props.answer(false)}>
-            <T>Dismiss</T>
-          </Button>
-        )}
-        <Button type="button" size="sm" onClick={() => props.answer(true)}>
-          <T>Accept</T>
-        </Button>
-      </div>
-    </div>
+    <span
+      aria-hidden
+      tabIndex={0}
+      className="pointer-events-none fixed top-0 left-0 size-px opacity-0"
+      onFocus={(event) => leaveBrowserSurface(event, tabId, edge)}
+      // The guest takes focus a frame late; focus recovery would read that as lost focus.
+      onBlur={(event) => event.stopPropagation()}
+      data-browser-surface-guard=""
+    />
   );
 }

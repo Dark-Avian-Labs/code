@@ -80,7 +80,6 @@ const ShortString = BoundedString(COMPOSER_CONTEXT_SHORT_STRING_MAX_CHARS);
 const NullableShortString = Schema.NullOr(ShortString);
 const PageUrl = BoundedString(COMPOSER_CONTEXT_PAGE_URL_MAX_CHARS);
 const PageTitle = Schema.NullOr(BoundedString(COMPOSER_CONTEXT_PAGE_TITLE_MAX_CHARS));
-const isJson = Schema.is(Schema.Json);
 
 export const PullRequestContextMetadata = Schema.Struct({
   number: PositiveInt,
@@ -110,7 +109,7 @@ export const ImageContextRecord = Schema.Struct({
   ...recordBase,
   kind: Schema.Literal("image"),
   ...attachmentBinding,
-  source: Schema.optionalKey(SnapShotSource.check(Schema.makeFilter(isJson))),
+  source: Schema.optional(SnapShotSource),
 });
 export type ImageContextRecord = typeof ImageContextRecord.Type;
 
@@ -255,21 +254,23 @@ export const ResponseContextRecord = Schema.Struct({
   ...recordBase,
   kind: Schema.Literal("response"),
   /** Where the response is and how it starts, as the reader saw it. */
-  citation: AssistantCitation.check(Schema.makeFilter(isJson)),
+  citation: AssistantCitation,
   itemId: TurnItemId,
   /** The subagents whose results that response reported on. */
-  subagents: Schema.optionalKey(
+  subagents: Schema.optional(
     Schema.Array(
       Schema.Struct({
         threadId: ThreadId,
         title: ContextLabel,
         /** Set when the subagent's thread lives on a linked environment. */
-        environmentId: Schema.optionalKey(EnvironmentId),
+        environmentId: Schema.optional(EnvironmentId),
       }),
     ).check(Schema.isMaxLength(20)),
   ),
 });
 export type ResponseContextRecord = typeof ResponseContextRecord.Type;
+
+const isJson = Schema.is(Schema.Json);
 
 /** Excludes known discriminators so malformed known records fail their own schema. */
 export const UnknownContextRecord = Schema.Struct({

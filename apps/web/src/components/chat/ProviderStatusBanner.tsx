@@ -1,10 +1,9 @@
-import {
-  AuthProvidersManageScope,
-  type EnvironmentId,
-  isManagedDriverAllowed,
-  type ProviderInstanceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { isProviderCheckPending } from "@t3tools/client-runtime/state/provider-instance-display";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
@@ -112,6 +111,7 @@ export function hasProviderSetup(status: ServerProvider): boolean {
  * installed, or sign in a signed-out one. Null for every other state, which keeps its usual banner.
  */
 export function welcomeSetupFor(status: ServerProvider): "install" | "signIn" | null {
+  if (isProviderCheckPending(status)) return null;
   if (!status.installed) return status.setup?.canInstall === true ? "install" : null;
   return status.auth.status === "unauthenticated" && status.setup?.canAuthenticate === true
     ? "signIn"
@@ -277,17 +277,13 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
         <AlertTitle>{title}</AlertTitle>
         <AlertDescription>
           <div className="flex flex-col gap-2">
-            {isUnauthenticated ? (
-              <div className="whitespace-pre-wrap break-words">{message}</div>
-            ) : (
-              <SharedTooltipTrigger
-                render={<div className="line-clamp-3" />}
-                label={message}
-                className="whitespace-pre-wrap"
-              >
-                {message}
-              </SharedTooltipTrigger>
-            )}
+            <SharedTooltipTrigger
+              render={<div className="line-clamp-3" />}
+              label={message}
+              className="whitespace-pre-wrap"
+            >
+              {message}
+            </SharedTooltipTrigger>
             <div className="flex flex-wrap items-center justify-end gap-3">
               {onOpenProviderSetup && hasProviderSetup(status) ? (
                 <InlineButton onClick={() => onOpenProviderSetup(status.instanceId)}>

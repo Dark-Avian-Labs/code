@@ -3,13 +3,13 @@ import {
   scopedThreadKey,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, RunId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 
 import { useClosedViewStore } from "./closedViewStore";
-import { useDiffPanelStore } from "./diffPanelStore";
-import { resolveStorage } from "./lib/storage";
+import { createTabMergedStorage } from "./lib/storage";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
@@ -291,11 +291,7 @@ interface RightPanelStoreState {
   /** Agent-driven activation. Not a user action, so it does not move keyboard focus. */
   revealSurface: (ref: ScopedThreadRef, surfaceId: string) => void;
   closeSurface: (ref: ScopedThreadRef, surfaceId: string) => void;
-  closeSurfaces: (
-    ref: ScopedThreadRef,
-    surfaceIds: readonly string[],
-    canActivateFallback?: (surface: RightPanelSurface) => boolean,
-  ) => void;
+  closeSurfaces: (ref: ScopedThreadRef, surfaceIds: readonly string[]) => void;
   closeOtherSurfaces: (ref: ScopedThreadRef, surfaceId: string) => void;
   closeSurfacesToRight: (ref: ScopedThreadRef, surfaceId: string) => void;
   closeAllSurfaces: (ref: ScopedThreadRef) => void;
@@ -531,24 +527,13 @@ const upsertSurface = (
   activeSurfaceId: activate ? surface.id : current.activeSurfaceId,
 });
 
-const withoutMaximizedOnClose = (
-  current: ThreadRightPanelState,
-  next: ThreadRightPanelState,
-): ThreadRightPanelState => {
-  if (!current.isOpen || next.isOpen || next.maximized === undefined) return next;
-  const { maximized: _maximized, ...rest } = next;
-  return rest;
-};
-
 const updateThreadStateMap = (
   byThreadKey: Record<string, ThreadRightPanelState>,
   threadKey: string,
   updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
 ): Record<string, ThreadRightPanelState> => {
   const current = byThreadKey[threadKey] ?? EMPTY_THREAD_STATE;
-  const updated = updater(current);
-  // Maximized lasts while the panel stays open; however it closes, it reopens split.
-  const next = withoutMaximizedOnClose(current, updated);
+  const next = updater(current);
   if (
     !next.isOpen &&
     next.activeSurfaceId === null &&
@@ -642,6 +627,49 @@ export function rightPanelHostRef(ref: ScopedThreadRef): ScopedThreadRef {
   return panelHosts.get(scopedThreadKey(ref)) ?? ref;
 }
 
+// A thread shown without its side panel, as in a workflow run, has it on its own page.
+const panelPages = new Map<string, () => void>();
+let panelPagesShown = 0;
+let openingInPlace = false;
+let openedPanelPage: (() => void) | undefined;
+
+/**
+ * Sends the user to the page with `ref`'s panel, through `show`, when they open something in that
+ * panel, until the returned cleanup runs.
+ */
+export function showPanelOnPage(ref: ScopedThreadRef, show: () => void): () => void {
+  const threadKey = scopedThreadKey(ref);
+  panelPages.set(threadKey, show);
+  panelPagesShown += 1;
+  return () => {
+    if (panelPages.get(threadKey) === show) panelPages.delete(threadKey);
+  };
+}
+
+/** Runs a panel open that leaves the user where they are: not their click, or it navigates itself. */
+export function openPanelInPlace<T>(open: () => T): T {
+  const outer = openingInPlace;
+  openingInPlace = true;
+  try {
+    return open();
+  } finally {
+    openingInPlace = outer;
+  }
+}
+
+/**
+ * Call when the user starts a panel open that has to wait, and finish it through the result. If a
+ * workflow run began showing a thread meanwhile, the open started on the page the user left, so it
+ * stays in place.
+ */
+export function startPanelOpen(): (open: () => void) => void {
+  const startedAt = panelPagesShown;
+  return (open) => {
+    if (startedAt === panelPagesShown) open();
+    else openPanelInPlace(open);
+  };
+}
+
 const userAction = (
   state: RightPanelStoreState,
   guestKey: string,
@@ -678,6 +706,14 @@ const userActionOnThread = (
     };
   });
   const nextThread = updated.byThreadKey[threadKey] ?? EMPTY_THREAD_STATE;
+  if (
+    !openingInPlace &&
+    !closesView &&
+    nextThread.isOpen &&
+    updated.byThreadKey[threadKey] !== state.byThreadKey[threadKey]
+  ) {
+    openedPanelPage = panelPages.get(threadKey);
+  }
   const threadPanelVisibilityByThreadKey =
     nextThread.isOpen && !closesView
       ? updateThreadPanelVisibilityMap(
@@ -708,26 +744,20 @@ const userActionOnThread = (
 const withoutSurfaces = (
   current: ThreadRightPanelState,
   closing: ReadonlySet<string>,
-  canActivateFallback?: (surface: RightPanelSurface) => boolean,
 ): ThreadRightPanelState => {
   const surfaces = current.surfaces.filter((surface) => !closing.has(surface.id));
   if (surfaces.length === current.surfaces.length) return current;
   let activeSurfaceId = current.activeSurfaceId;
-  let isOpen = current.isOpen && surfaces.length > 0;
   if (activeSurfaceId !== null && closing.has(activeSurfaceId)) {
     const activeIndex = current.surfaces.findIndex((surface) => surface.id === activeSurfaceId);
-    const eligible = (surface: RightPanelSurface) =>
-      !closing.has(surface.id) && (canActivateFallback?.(surface) ?? true);
-    const fallback =
-      current.surfaces.slice(activeIndex + 1).find(eligible) ??
-      current.surfaces.slice(0, activeIndex).findLast(eligible);
-    // Keep a retained selection for reopening after its environment becomes available.
-    activeSurfaceId = fallback?.id ?? surfaces[0]?.id ?? null;
-    isOpen = isOpen && fallback !== undefined;
+    const fallbackIndex = current.surfaces
+      .slice(0, activeIndex)
+      .filter((surface) => !closing.has(surface.id)).length;
+    activeSurfaceId = surfaces[Math.min(fallbackIndex, surfaces.length - 1)]?.id ?? null;
   }
   return {
     ...current,
-    isOpen,
+    isOpen: surfaces.length > 0 && current.isOpen,
     surfaces,
     activeSurfaceId,
   };
@@ -1021,8 +1051,12 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
   return { byThreadKey, threadPanelVisibilityByThreadKey };
 }
 
-// One counter for every file tab, so a reopened tab never reuses a request a viewer already handled.
+// One counter for file tabs and the file dialog: viewers remember handled requests across remounts.
 let lastFileRevealRequestId = 0;
+
+export function nextFileRevealRequestId(): number {
+  return ++lastFileRevealRequestId;
+}
 
 function subagentsKeyIds(key: string | undefined): string[] {
   if (!key) return [];
@@ -1043,6 +1077,8 @@ function mergeSubagentsKeys(seenKey: string | undefined, nextKey: string): strin
   );
   return [...merged].sort().join(",");
 }
+
+const rightPanelStorage = createTabMergedStorage();
 
 export const useRightPanelStore = create<RightPanelStoreState>()(
   persist(
@@ -1138,9 +1174,6 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             proactivePullRequestsKey: offerKey,
           }));
         });
-        if (opened && request.kind === "diff") {
-          useDiffPanelStore.getState().selectTurn(ref, request.turnId);
-        }
         return opened;
       },
       open: (ref, kind) =>
@@ -1359,7 +1392,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             const surface = fileSurface(
               relativePath,
               normalizeRevealLine(line),
-              ++lastFileRevealRequestId,
+              nextFileRevealRequestId(),
               preview ? "preview" : "kept",
             );
             const previewIndex = preview
@@ -1513,12 +1546,10 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           automaticUpdate(state, scopedThreadKey(ref), (current) => activated(current, surfaceId)),
         ),
       closeSurface: (ref, surfaceId) => get().closeSurfaces(ref, [surfaceId]),
-      closeSurfaces: (ref, surfaceIds, canActivateFallback) => {
+      closeSurfaces: (ref, surfaceIds) => {
         const closing = new Set(surfaceIds);
         set((state) =>
-          closeAction(state, scopedThreadKey(ref), (current) =>
-            withoutSurfaces(current, closing, canActivateFallback),
-          ),
+          closeAction(state, scopedThreadKey(ref), (current) => withoutSurfaces(current, closing)),
         );
       },
       closeOtherSurfaces: (ref, surfaceId) =>
@@ -1762,9 +1793,10 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 : { ...visibility, popoverOpen: !visibility.popoverOpen },
           ),
         })),
-      removeThread: (ref) =>
+      removeThread: (ref) => {
+        const threadKey = scopedThreadKey(ref);
+        rightPanelStorage.forget(threadKey);
         set((state) => {
-          const threadKey = scopedThreadKey(ref);
           if (
             !(threadKey in state.byThreadKey) &&
             !(threadKey in state.threadPanelVisibilityByThreadKey) &&
@@ -1790,14 +1822,13 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             closeRevisionByThreadKey,
             terminalObservationsByThreadKey,
           };
-        }),
+        });
+      },
     }),
     {
       name: RIGHT_PANEL_STORAGE_KEY,
       version: RIGHT_PANEL_STORAGE_VERSION,
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
-      ),
+      storage: rightPanelStorage,
       partialize: (state) => ({
         byThreadKey: Object.fromEntries(
           Object.entries(state.byThreadKey).flatMap(([threadKey, threadState]) =>
@@ -1861,6 +1892,13 @@ useRightPanelStore.subscribe((next, previous) => {
       useClosedViewStore.getState().remember({ kind: "panel-tab", threadRef, surface });
     }
   }
+});
+
+// Navigates once the open is stored, so the page it leads to reads the new panel.
+useRightPanelStore.subscribe(() => {
+  const show = openedPanelPage;
+  openedPanelPage = undefined;
+  show?.();
 });
 
 function isConversationSurface(surface: RightPanelSurface) {

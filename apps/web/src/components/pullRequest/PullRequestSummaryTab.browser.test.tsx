@@ -1,9 +1,7 @@
-import {
-  DEFAULT_CLIENT_SETTINGS,
-  SourceControlProviderKind,
-  type ClientSettings,
-} from "@t3tools/contracts";
-import { EnvironmentId, ProjectId, type PullRequestDetailView } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { PullRequestDetailView } from "@t3tools/contracts/pullRequest";
+import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts/settings";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -202,24 +200,4 @@ it("shows placeholders, not zero reviewers and comments, until activity loads", 
   await screen.rerender(tab(detail));
   expect(screen.container.innerText).toContain("Comments (0)");
   expect(screen.container.innerText).toContain("None");
-});
-
-it("says when the applied labels could not all be read instead of showing them as the whole set", async () => {
-  setup();
-  const notice = "Some labels couldn't be loaded";
-  await using screen = await renderUi(tab(detail));
-  expect(screen.container.innerText).not.toContain(notice);
-
-  await screen.rerender(tab({ ...detail, labelsIncomplete: true }));
-  expect(screen.container.innerText).toContain(notice);
-
-  await screen.rerender(
-    tab({
-      ...detail,
-      labels: [{ name: "bug", color: null }],
-      labelsIncomplete: true,
-    }),
-  );
-  expect(screen.container.innerText).toContain("bug");
-  expect(screen.container.innerText).toContain(notice);
 });

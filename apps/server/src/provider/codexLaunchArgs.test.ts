@@ -1,6 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 
-import { CodexSettings } from "@t3tools/contracts";
+import { CodexSettings } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { describe, it } from "vite-plus/test";
 
@@ -56,8 +56,6 @@ describe("codexAppServerArgs", () => {
       "app-server",
       "-c",
       "thread_unload_delay_secs=0",
-      "-c",
-      "plugins.codex-app-tools@openai-bundled.enabled=false",
       ...row.expected,
     ]);
   });

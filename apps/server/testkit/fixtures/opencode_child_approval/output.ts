@@ -1,5 +1,5 @@
 import { assert } from "@effect/vitest";
-import type { ProviderReplayTranscript } from "@t3tools/contracts";
+import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
 
 import type { OrchestratorV2ScenarioResult } from "../../OrchestratorScenario.ts";
 import {
@@ -33,8 +33,6 @@ export function assertOpenCodeChildApprovalOutput(
   assert.lengthOf(requests, 1);
   assert.equal(requests[0]?.kind, "command");
   assert.equal(requests[0]?.status, "resolved");
-  assert.equal(requests[0]?.decision, "accept");
-  assert.equal(projection.nodes.find((node) => node.id === approval.nodeId)?.status, "completed");
 
   assert.lengthOf(projection.subagents, 1);
   assert.equal(projection.subagents[0]?.status, "completed");

@@ -1,4 +1,5 @@
-import { EnvironmentId, ProjectId, type AgentSessionProjectCandidate } from "@t3tools/contracts";
+import type { AgentSessionProjectCandidate } from "@t3tools/contracts/agentSessions";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -122,19 +123,6 @@ describe("resolveOnboardingProjectId", () => {
     expect(isNewOnboardingProject(projects)(localEnvironmentId, candidate("c:/work/repo"))).toBe(
       false,
     );
-  });
-
-  it("prefers a project re-added at the root over the scan's stale match", () => {
-    const projects = [
-      { id: localProjectId, environmentId: localEnvironmentId, workspaceRoot: "/projects/repo" },
-    ];
-    expect(
-      resolveOnboardingProjectId(
-        projects,
-        localEnvironmentId,
-        candidate("/projects/repo", { projectId: ProjectId.make("removed-project") }),
-      ),
-    ).toBe(localProjectId);
   });
 
   it("does not reuse a project from another environment", () => {

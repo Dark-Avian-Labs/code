@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { MessageId } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import { MessageId } from "@t3tools/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import {
   codexFeedbackNotice,
@@ -58,26 +57,5 @@ describe("submitCodexFeedback", () => {
       feedbackId: "codex-thread-1",
     });
     expect(codexFeedbackNotice(states.at(-1)!)?.description).toContain("codex-thread-1");
-  });
-
-  it("settles an unexpectedly rejected upload as a visible failure", async () => {
-    const states: CodexFeedbackSubmission[] = [];
-    const defect = new Error("Upload rejected.");
-
-    const result = await submitCodexFeedback({
-      submission,
-      clearDraft: () => undefined,
-      onUpdate: (state) => states.push(state),
-      upload: () => Promise.reject(defect),
-    });
-
-    expect(AsyncResult.isFailure(result)).toBe(true);
-    if (!AsyncResult.isFailure(result)) throw new Error("Expected the rejected upload to fail");
-    expect(Cause.squash(result.cause)).toBe(defect);
-    expect(states.at(-1)).toEqual({
-      ...submission,
-      status: "failed",
-      errorMessage: "Upload rejected.",
-    });
   });
 });

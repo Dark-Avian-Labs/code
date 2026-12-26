@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
-import { type DesktopBridge, type DesktopUpdateState } from "@t3tools/contracts";
+import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts/ipc";
 import { desktopDownloadPage } from "@t3tools/shared/cliRelease";
 import * as Schema from "effect/Schema";
 import { ArrowUpCircleIcon, TriangleAlertIcon } from "lucide-react";
@@ -9,6 +9,7 @@ import { getMessages, msg, T, useGT, useMessages } from "gt-react";
 import { type ComponentProps, type ReactNode, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { requestConfirmDialog } from "../../confirmDialog";
 import { isElectron } from "../../env";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
@@ -19,7 +20,6 @@ import { usePrimaryManagedPolicy } from "../../state/managedPolicy";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   canCheckForUpdate,
-  getDesktopUpdateNotAppliedRetryVersion,
   getArm64IntelBuildWarningDescription,
   getDesktopUpdateActionError,
   getDesktopUpdateButtonTooltip,
@@ -68,6 +68,13 @@ type SidebarUpdatePopoverChangeDetails = Parameters<
 >[1];
 type SidebarUpdatePopoverHandle = ReturnType<typeof PopoverCreateHandle>;
 
+function shouldUseSidebarUpdateReleaseNotesPopover(
+  showUpdateDetails: boolean,
+  state: DesktopUpdateState | null,
+): boolean {
+  return showUpdateDetails && (state?.releaseNotes.length ?? 0) > 0;
+}
+
 function handleSidebarUpdateReleaseNotesPopoverOpenChange(
   _open: boolean,
   details: Pick<SidebarUpdatePopoverChangeDetails, "reason" | "cancel">,
@@ -91,17 +98,14 @@ function resolveSidebarUpdatePresentation({
   run,
   isDownloading,
   showCheckIcon,
-  hasNotAppliedUpdate,
 }: {
   readonly action: ReturnType<typeof resolveDesktopUpdateButtonAction>;
   readonly showsEverything: boolean;
   readonly run: UpdateEverythingRun | null;
   readonly isDownloading: boolean;
   readonly showCheckIcon: boolean;
-  readonly hasNotAppliedUpdate: boolean;
 }) {
   const showUpdateDetails = action !== "none" || showsEverything || run !== null || isDownloading;
-  const flagsNotAppliedUpdate = hasNotAppliedUpdate && !showUpdateDetails;
   const iconStatus: DesktopUpdateStatusIconState = showCheckIcon
     ? "checking"
     : isDownloading
@@ -114,15 +118,14 @@ function resolveSidebarUpdatePresentation({
           ? "everything"
           : action === "install"
             ? "downloaded"
-            : action === "download" || flagsNotAppliedUpdate
+            : action === "download"
               ? "available"
               : "idle";
 
   return {
     iconStatus,
     showUpdateDetails,
-    flagsNotAppliedUpdate,
-    showUpdateIconState: (showUpdateDetails || flagsNotAppliedUpdate) && !showCheckIcon,
+    showUpdateIconState: showUpdateDetails && !showCheckIcon,
   } as const;
 }
 
@@ -213,9 +216,17 @@ export async function confirmAndInstallLocalUpdate(
   if (!version) return;
   const m = await getMessages();
   try {
-    const confirmed = await ensureLocalApi().dialogs.confirm(
+    const confirmed = await requestConfirmDialog(
       getDesktopUpdateInstallConfirmationMessage(state, m),
-      { initialFocus: "confirm" },
+      {
+        initialFocus: "confirm",
+        details:
+          state.releaseNotes.length > 0 ? (
+            <section aria-label={m(msg("Update release notes"))} className="border-t pt-3">
+              <SidebarUpdateReleaseNotes embedded shell={bridge} state={state} />
+            </section>
+          ) : null,
+      },
     );
     if (!confirmed) return;
   } catch (error) {
@@ -324,7 +335,10 @@ function SidebarUpdateControl() {
   );
   const checkProviderUpdates = useCheckProviderUpdates();
   const providerCheckFailed = useAtomValue(providerUpdateCheckFailedAtom);
-  const runsEverything = everything.hasUpdates && !isDownloading;
+  // With nothing else to update, the button still opens the dialog that says why a server is behind.
+  const showsRefusalOnly =
+    everything.hasRefusedServer && !everything.hasUpdates && action === "none";
+  const runsEverything = (everything.hasUpdates || showsRefusalOnly) && !isDownloading;
   // A local update alone still confirms through the dialog when it would leave servers behind.
   const confirmsEverything =
     runsEverything ||
@@ -338,21 +352,21 @@ function SidebarUpdateControl() {
     isChecking: updateStatus === "checking" || isCheckingProviders,
     prefersReducedMotion,
   });
-  const { iconStatus, showUpdateDetails, flagsNotAppliedUpdate, showUpdateIconState } =
-    resolveSidebarUpdatePresentation({
-      action,
-      showsEverything: runsEverything,
-      run,
-      isDownloading,
-      showCheckIcon,
-      hasNotAppliedUpdate: getDesktopUpdateNotAppliedRetryVersion(state) !== null,
-    });
+  const { iconStatus, showUpdateDetails, showUpdateIconState } = resolveSidebarUpdatePresentation({
+    action,
+    showsEverything: runsEverything,
+    run,
+    isDownloading,
+    showCheckIcon,
+  });
   const idleTooltip =
     !showUpdateDetails && !showCheckIcon
       ? getDesktopUpdateIdleTooltip(state, updatesDenial, messages)
       : null;
   const tooltip = runsEverything
-    ? everything.summary
+    ? showsRefusalOnly
+      ? gt`Update available`
+      : everything.summary
     : showUpdateDetails
       ? state
         ? getDesktopUpdateButtonTooltip(state, messages)
@@ -368,11 +382,8 @@ function SidebarUpdateControl() {
         ? isDesktopUpdateButtonDisabled(state)
         : !canCheckForUpdate(state);
   const isInteractionDisabled = disabled || isActionPending || isRunningEverything;
-  const releaseNotes =
-    showUpdateDetails && state?.releaseNotes.length ? (
-      <SidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} />
-    ) : null;
-  const showReleaseNotesPopover = !isRunningEverything && releaseNotes !== null;
+  const showReleaseNotesPopover =
+    !isRunningEverything && shouldUseSidebarUpdateReleaseNotesPopover(showUpdateDetails, state);
 
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
   const [releaseNotesTriggerFocusVisible, setReleaseNotesTriggerFocusVisible] = useState(false);
@@ -389,6 +400,8 @@ function SidebarUpdateControl() {
     if (isInteractionDisabled) return;
 
     if (confirmsEverything) {
+      // A screen reader's press can move focus to the dialog without Base UI closing the popover.
+      setReleaseNotesOpen(false);
       setIsConfirmingEverything(true);
       // Machines that still cache an older latest version add their rows while the dialog is open.
       setProviderCheck("dialog");
@@ -414,6 +427,7 @@ function SidebarUpdateControl() {
     }
 
     if (action === "install") {
+      setReleaseNotesOpen(false);
       void confirmAndInstallLocalUpdate(bridge, state).finally(() => setIsActionPending(false));
       return;
     }
@@ -527,8 +541,7 @@ function SidebarUpdateControl() {
     getDesktopUpdateDisabledReason(state, updatesDenial, messages) === null;
 
   let control: ReactNode = null;
-  // The relaunch after a failed install has no offer to show, so the button stays to retry it.
-  if (canRetryUpdateCheck || flagsNotAppliedUpdate || showUpdateDetails || showCheckIcon) {
+  if (canRetryUpdateCheck || showUpdateDetails || showCheckIcon) {
     const statusIcon = (
       <DesktopUpdateStatusIcon
         key={showCheckIcon ? checkAnimationKey : iconStatus}
@@ -555,7 +568,6 @@ function SidebarUpdateControl() {
             run={run}
             current={everything.machines}
             local={local}
-            releaseNotes={local?.status === "downloading" ? releaseNotes : null}
             icon={statusIcon}
             {...(run.localVersion === null &&
             action === "install" &&
@@ -685,7 +697,7 @@ function SidebarUpdateControl() {
                 </TooltipPopup>
               ) : null}
             </Tooltip>
-            {showReleaseNotesPopover ? (
+            {showReleaseNotesPopover && state ? (
               <PopoverPopup
                 align="center"
                 aria-label={gt`Update release notes`}
@@ -702,7 +714,7 @@ function SidebarUpdateControl() {
                 side="top"
                 tooltipStyle
               >
-                {releaseNotes}
+                <SidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} />
               </PopoverPopup>
             ) : null}
           </Popover>

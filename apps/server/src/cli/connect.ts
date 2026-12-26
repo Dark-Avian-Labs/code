@@ -1,13 +1,14 @@
+import { AuthRelayReadScope, AuthRelayWriteScope } from "@t3tools/contracts/auth";
 import {
-  AuthRelayReadScope,
-  AuthRelayWriteScope,
   type EnvironmentConnectReachability,
   EnvironmentHttpApi,
   formatConnectReachable,
-  type RelayClientInstallProgressEvent,
-  type RelayClientInstallProgressStage,
-} from "@t3tools/contracts";
-import { RelayEnvironmentLinkChallengeResponse, RelayOkResponse } from "@t3tools/contracts/relay";
+} from "@t3tools/contracts/environmentHttp";
+import type {
+  RelayClientInstallProgressEvent,
+  RelayClientInstallProgressStage,
+} from "@t3tools/contracts/relayClient";
+import { RelayOkResponse } from "@t3tools/contracts/relay";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
@@ -25,10 +26,14 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as References from "effect/References";
-import * as Schema from "effect/Schema";
-import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as GlobalFlag from "effect/cli/GlobalFlag";
+import * as Prompt from "effect/cli/Prompt";
 import * as CliError from "effect/cli/CliError";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -41,7 +46,6 @@ import * as CliTokenManager from "../cloud/CliTokenManager.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as HostEnrollment from "../cloud/HostEnrollment.ts";
 import { formatReachabilityFailure, PUBLICATION_WAIT } from "../cloud/ConnectReachability.ts";
-import { linkChallengeUserId } from "../cloud/linkChecks.ts";
 import { filterRelayResponse } from "../cloud/relayResponse.ts";
 import {
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
@@ -107,90 +111,7 @@ function formatDeviceAuthorizationPrompt(
   ].join("\n");
 }
 
-export class CloudCliAccountMismatchError extends Schema.TaggedError<CloudCliAccountMismatchError>()(
-  "CloudCliAccountMismatchError",
-  { unlinkCommand: Schema.String, logoutCommand: Schema.String },
-) {
-  override get message(): string {
-    return [
-      "T3 Connect is signed in to a different account than the one this environment is linked to, so the server cannot start its tunnel.",
-      `Run \`${this.unlinkCommand}\` to drop the old link, or \`${this.logoutCommand}\` and sign in again with the linked account.`,
-    ].join("\n");
-  }
-}
-
-// Only a link challenge names the token's account (`sub`); requesting one changes nothing on the relay.
-const cliTokenAccountDiffersFromLink = Effect.fn("cloud.cli.account_differs_from_link")(
-  function* (accessToken: string) {
-    const secrets = yield* ServerSecretStore.ServerSecretStore;
-    const [linkedUserId, revoked] = yield* Effect.all([
-      secrets.get(CLOUD_LINKED_USER_ID),
-      secrets.get(CLOUD_LINK_REVOKED),
-    ]);
-    // A revoked link is replaced by the next link, whatever its account.
-    if (Option.isNone(linkedUserId) || Option.isSome(revoked)) {
-      return false;
-    }
-    const relayUrl = yield* relayUrlConfig;
-    const httpClient = yield* HttpClient.HttpClient;
-    const tokenUserId = yield* HttpClientRequest.post(
-      `${relayUrl}/v1/client/environment-link-challenges`,
-    ).pipe(
-      HttpClientRequest.bearerToken(accessToken),
-      HttpClientRequest.bodyJson({
-        notificationsEnabled: true,
-        liveActivitiesEnabled: true,
-        managedTunnelsEnabled: true,
-      }),
-      Effect.flatMap(httpClient.execute),
-      Effect.flatMap(filterRelayResponse),
-      Effect.flatMap(HttpClientResponse.schemaBodyJson(RelayEnvironmentLinkChallengeResponse)),
-      withRelayClientTracing,
-      Effect.map(({ challenge }) => linkChallengeUserId(challenge)),
-    );
-    return tokenUserId !== null && tokenUserId !== bytesToString(linkedUserId.value);
-  },
-  // An unreachable relay must not block sign-in; the server still refuses the relink.
-  (effect) => effect.pipe(Effect.orElseSucceed(() => false)),
-);
-
-const requireCliAccountMatchesLink = Effect.fn("cloud.cli.require_account_matches_link")(function* (
-  accessToken: string,
-  baseDir: Option.Option<string>,
-) {
-  if (yield* cliTokenAccountDiffersFromLink(accessToken)) {
-    return yield* new CloudCliAccountMismatchError({
-      unlinkCommand: yield* resolveHostCliHint("connect unlink", baseDir),
-      logoutCommand: yield* resolveHostCliHint("connect logout", baseDir),
-    });
-  }
-});
-
-/** For `t3 connect` on a machine that already wants a link, which signs nothing in. */
-export const requireExistingCliAccountMatchesLink = Effect.fn(
-  "cloud.cli.require_existing_account_matches_link",
-)(function* (baseDir: Option.Option<string>) {
-  // A link made in an app recovers with its relay credential; only a CLI link relinks with the token.
-  if (!(yield* CliState.readCliDesiredCloudLink)) {
-    return;
-  }
-  const tokens = yield* CliTokenManager.CloudCliTokenManager;
-  const token = yield* tokens.getExisting.pipe(Effect.orElseSucceed(() => Option.none()));
-  if (Option.isSome(token)) {
-    yield* requireCliAccountMatchesLink(token.value.accessToken, baseDir);
-  }
-});
-
 const authorizeCli = Effect.fn("cloud.cli.authorize")(function* (options: {
-  readonly headless: boolean;
-  readonly baseDir?: Option.Option<string>;
-}) {
-  const token = yield* authorizedCliToken(options);
-  yield* requireCliAccountMatchesLink(token.accessToken, options.baseDir ?? Option.none());
-  return token.identity ?? null;
-});
-
-const authorizedCliToken = Effect.fn("cloud.cli.authorized_token")(function* (options: {
   readonly headless: boolean;
 }) {
   const tokens = yield* CliTokenManager.CloudCliTokenManager;
@@ -202,7 +123,7 @@ const authorizedCliToken = Effect.fn("cloud.cli.authorized_token")(function* (op
   if (!useOutOfBandOAuth) {
     const authorization = yield* tokens.get;
     if (authorization._tag === "Authorized") {
-      return authorization.token;
+      return authorization.token.identity ?? null;
     }
   }
   const existing = yield* tokens.getExisting.pipe(
@@ -212,9 +133,9 @@ const authorizedCliToken = Effect.fn("cloud.cli.authorized_token")(function* (op
     }),
   );
   if (Option.isSome(existing)) {
-    return existing.value;
+    return existing.value.identity ?? null;
   }
-  const { token } = yield* CliTokenManager.deviceAuthorizationLogin(
+  const { token, identity } = yield* CliTokenManager.deviceAuthorizationLogin(
     showDeviceAuthorizationPrompt,
   ).pipe(
     Effect.mapError((cause) =>
@@ -224,7 +145,7 @@ const authorizedCliToken = Effect.fn("cloud.cli.authorized_token")(function* (op
     ),
   );
   yield* tokens.store(token);
-  return token;
+  return identity;
 });
 
 function bytesToString(value: Uint8Array): string {
@@ -677,7 +598,6 @@ const linkEnvironmentForConnect = Effect.fn("cloud.cli.link_environment")(functi
   readonly publishOnly?: boolean;
   /** For `t3 up`, where the user already chose T3 Connect: install it quietly, without asking. */
   readonly installRelayClient?: boolean;
-  readonly baseDir?: Option.Option<string>;
 }) {
   const publishOnly = options.publishOnly ?? false;
   if (!publishOnly) {
@@ -706,14 +626,10 @@ const linkEnvironmentForConnect = Effect.fn("cloud.cli.link_environment")(functi
   if (yield* CliState.dropRevokedCloudLink) {
     yield* Console.log("Replacing the link T3 Connect revoked.");
   }
-  const secrets = yield* ServerSecretStore.ServerSecretStore;
-  const publishOn = stringToBytes("true");
-  // A managed link defaults publishing on, like desktop onboarding, but keeps an explicit opt-out.
-  yield* publishOnly
-    ? secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, publishOn)
-    : secrets
-        .create(PUBLISH_AGENT_ACTIVITY_SECRET, publishOn)
-        .pipe(Effect.catchIf(ServerSecretStore.isSecretAlreadyExistsError, () => Effect.void));
+  if (publishOnly) {
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, stringToBytes("true"));
+  }
   return { identity } as const;
 });
 export { linkEnvironmentForConnect };

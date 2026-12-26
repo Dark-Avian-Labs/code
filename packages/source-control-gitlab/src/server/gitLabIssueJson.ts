@@ -19,8 +19,8 @@ import type {
   IssueLinkedPullRequest,
   IssueState,
   IssueTemplate,
-  PullRequestState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
+import type { PullRequestState } from "@t3tools/contracts/pullRequest";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import type { TrackerIssueSummary } from "@t3tools/source-control-core/server/IssueTracker";
 
@@ -112,7 +112,6 @@ const RawTemplateEntrySchema = Schema.Struct({
 
 const RawTemplateSchema = Schema.Struct({ content: Schema.optional(Schema.NullOr(Schema.String)) });
 
-const decodeProject = decodeJsonResult(Schema.Struct({ web_url: Schema.String }));
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeIssue = decodeJsonResult(RawIssueSchema);
 const decodeIssueList = decodeJsonResult(Schema.Array(RawIssueSchema));
@@ -221,10 +220,6 @@ export function decodeUserIdsJson(
   );
 }
 
-export function decodeProjectUrlJson(raw: string): Result.Result<string, DecodeFailure> {
-  return Result.map(decodeProject(raw), (project) => project.web_url);
-}
-
 export function decodeCreatedIssueJson(
   raw: string,
 ): Result.Result<{ readonly number: number; readonly url: string }, DecodeFailure> {
@@ -243,16 +238,12 @@ function toSystemEvent(
   const text = body.trim();
   if (text === "closed") return { kind: "closed", detail: null };
   if (text === "reopened") return { kind: "reopened", detail: null };
-  if (text.startsWith("assigned to ")) {
+  const assigned = text.startsWith("assigned to ");
+  if (assigned || text.startsWith("unassigned ")) {
+    const list = text.slice(assigned ? "assigned to ".length : "unassigned ".length);
     return {
-      kind: "assigned",
-      detail: trimmed(text.slice("assigned to ".length).replace(/^@/, "")),
-    };
-  }
-  if (text.startsWith("unassigned ")) {
-    return {
-      kind: "unassigned",
-      detail: trimmed(text.slice("unassigned ".length).replace(/^@/, "")),
+      kind: assigned ? "assigned" : "unassigned",
+      detail: trimmed(list.replace(/(^|\s)@/g, "$1")),
     };
   }
   if (text.startsWith("mentioned in ")) {
@@ -527,14 +518,15 @@ export function decodeTemplateJson(
 /**
  * Awards on every note of the issue, shaped like the merge request query so its decoder answers
  * for both: `mergeRequest` is an alias for the issue field. GitLab's `Issue` type has no
- * `awardEmoji`, so the issue's own awards are read from REST `award_emoji` instead.
+ * `awardEmoji`, so the issue's own awards are read from REST `award_emoji` instead. Notes page
+ * backwards, like REST's newest-first pages, with `pageInfo` aliased to read as a forward page.
  */
 export const ISSUE_AWARD_EMOJI_GRAPHQL_QUERY = `query($fullPath: ID!, $iid: String!, $cursor: String) {
   currentUser { username }
   project(fullPath: $fullPath) {
     mergeRequest: issue(iid: $iid) {
-      notes(first: ${PAGE_SIZE}, after: $cursor) {
-        pageInfo { hasNextPage endCursor }
+      notes(filter: ONLY_COMMENTS, last: ${PAGE_SIZE}, before: $cursor) {
+        pageInfo { hasNextPage: hasPreviousPage endCursor: startCursor }
         nodes { id awardEmoji { nodes { name user { username } } } }
       }
     }

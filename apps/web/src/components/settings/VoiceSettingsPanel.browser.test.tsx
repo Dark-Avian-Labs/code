@@ -4,11 +4,8 @@ import {
   RelayConnectionTarget,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
-import {
-  EnvironmentId,
-  type EnvironmentSpeechModel,
-  type EnvironmentSpeechStatus,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentSpeechModel, EnvironmentSpeechStatus } from "@t3tools/contracts/speech";
 import { useState } from "react";
 import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
 import { expect, it, vi } from "vite-plus/test";
@@ -17,7 +14,6 @@ import { render } from "../../../test/render";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { readBrowserClientSettings } from "../../clientPersistenceStorage";
 import { chooseRecordingMicrophone } from "../../speech/browserMicrophones";
-import { chooseAudioDestination } from "../../speech/voiceConsent";
 import {
   useEnvironmentSpeechInput,
   useVoiceTranscriptionDestination,
@@ -520,125 +516,100 @@ it("treats a silent model test as a quiet note, not an error to retry", async ()
   );
 });
 
-it.each([{ tier: "cpu", legacy: false }] as const)(
-  "loads relay models using the server tier $tier (legacy: $legacy)",
-  async ({ tier, legacy }) => {
-    const target = new RelayConnectionTarget({
-      environmentId: EnvironmentId.make("voice-relay"),
-      label: "MacBook Pro",
-    });
-    const prepared = {
-      environmentId: target.environmentId,
-      label: target.label,
-      httpBaseUrl: window.location.origin,
-      socketUrl: "ws://localhost",
-      httpAuthorization: {
-        _tag: "Dpop" as const,
-        accessToken: "stale-access-token",
-        expiresAtEpochMs: 4_102_444_800_000,
-      },
-      target,
-    };
-    const model = {
-      id: "gpu",
-      name: "GPU pick",
-      description: "",
-      size: 100,
-      languages: ["en"],
-      benchmark: {
-        accuracy: { en: { grade: "A", errorPercent: 4 } },
-        secondsPer30s: { cpu: 20, accelerated: 1 },
-      },
-      accuracy: 1,
-      speed: 1,
-      recommended: false,
-      supportsStreaming: false,
-      supportsTranslation: false,
-      supportsLanguageDetection: false,
-      active: false,
-      state: "downloadable",
-    } satisfies EnvironmentSpeechModel;
-    const status = {
-      supported: true,
-      state: "missing-model",
-      modelId: model.id,
-      model: model.name,
-      size: model.size,
-      supportsStreaming: false,
-      supportsTranslation: false,
-      acceleration: "auto",
-      benchmarkTier: tier,
-      modelUnloadTimeout: "never",
-      gpuDevices: [{ id: "remote-gpu", name: "Remote GPU" }],
-    } satisfies EnvironmentSpeechStatus;
-    const cpuModel = {
-      ...model,
-      id: "cpu",
-      name: "CPU pick",
-      benchmark: {
-        accuracy: { en: { grade: "B+", errorPercent: 6 } },
-        secondsPer30s: { cpu: 1, accelerated: 8 },
-      },
-    };
-    const { benchmarkTier: _tier, ...legacyStatus } = status;
-    const models = [model, cpuModel];
-    const authorizations: Array<string | null> = [];
-    const fetch = globalThis.fetch;
-    using _network = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const url = new URL(input instanceof Request ? input.url : input, window.location.href);
-      if (url.pathname === "/api/voice/status") {
-        authorizations.push(new Headers(init?.headers).get("authorization"));
-        return Promise.resolve(
-          Response.json(legacy ? { ...legacyStatus, acceleration: "cpu", gpuDevices: [] } : status),
-        );
-      }
-      if (url.pathname === "/api/voice/models")
-        return Promise.resolve(
-          Response.json({
-            models: legacy
-              ? models.map(({ benchmark, ...entry }) => ({
-                  ...entry,
-                  benchmark: {
-                    accuracy: benchmark.accuracy,
-                    secondsPer30s: benchmark.secondsPer30s.accelerated,
-                  },
-                }))
-              : models,
-          }),
-        );
-      return fetch(input, init);
-    });
-    using notify = vi.spyOn(toastManager, "add").mockReturnValue("test");
-    // Restored even when an assertion fails, unlike `withImplementation`.
-    using _destination = vi.mocked(useVoiceTranscriptionDestination).mockImplementation(() => ({
-      environmentId: target.environmentId,
-      label: target.label,
-      grantId: "test",
-      prepared,
-    }));
-    await using screen = await render(
-      <SettingsScopeProvider search={{}} onChange={() => {}}>
-        <VoiceSettingsPanel />
-      </SettingsScopeProvider>,
-    );
-    await vi.waitFor(() => expect(authorizations.length + notify.mock.calls.length).not.toBe(0));
-    expect(notify).not.toHaveBeenCalled();
-    expect(authorizations).toEqual(["DPoP relay-access-token"]);
-    await userEvent.click(screen.getByRole("button", { name: "Advanced", exact: true }));
-    const region = screen.getByRole("region", { name: "Transcription models" });
-    await vi.waitFor(() => expect(region.element().textContent).toContain("CPU pick"));
-    if (legacy) {
-      expect(region.element().textContent).toContain("update server for this benchmark");
-      expect(region.element().textContent).not.toContain("Recommended");
-    } else {
-      const winner = tier === "cpu" ? "CPU pick" : "GPU pick";
-      await vi.waitFor(() =>
-        expect(region.element().firstElementChild?.textContent).toContain(winner + "Recommended"),
-      );
-      expect(region.element().textContent).toContain("Speed: 1 s / 30 s");
+it("loads relay models using the server tier", async () => {
+  const target = new RelayConnectionTarget({
+    environmentId: EnvironmentId.make("voice-relay"),
+    label: "MacBook Pro",
+  });
+  const prepared = {
+    environmentId: target.environmentId,
+    label: target.label,
+    httpBaseUrl: window.location.origin,
+    socketUrl: "ws://localhost",
+    httpAuthorization: {
+      _tag: "Dpop" as const,
+      accessToken: "stale-access-token",
+      expiresAtEpochMs: 4_102_444_800_000,
+    },
+    target,
+  };
+  const model = {
+    id: "gpu",
+    name: "GPU pick",
+    description: "",
+    size: 100,
+    languages: ["en"],
+    benchmark: {
+      accuracy: { en: { grade: "A", errorPercent: 4 } },
+      secondsPer30s: { cpu: 20, accelerated: 1 },
+    },
+    accuracy: 1,
+    speed: 1,
+    recommended: false,
+    supportsStreaming: false,
+    supportsTranslation: false,
+    supportsLanguageDetection: false,
+    active: false,
+    state: "downloadable",
+  } satisfies EnvironmentSpeechModel;
+  const status = {
+    supported: true,
+    state: "missing-model",
+    modelId: model.id,
+    model: model.name,
+    size: model.size,
+    supportsStreaming: false,
+    supportsTranslation: false,
+    acceleration: "auto",
+    benchmarkTier: "cpu",
+    modelUnloadTimeout: "never",
+    gpuDevices: [{ id: "remote-gpu", name: "Remote GPU" }],
+  } satisfies EnvironmentSpeechStatus;
+  const cpuModel = {
+    ...model,
+    id: "cpu",
+    name: "CPU pick",
+    benchmark: {
+      accuracy: { en: { grade: "B+", errorPercent: 6 } },
+      secondsPer30s: { cpu: 1, accelerated: 8 },
+    },
+  };
+  const authorizations: Array<string | null> = [];
+  const fetch = globalThis.fetch;
+  using _network = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, window.location.href);
+    if (url.pathname === "/api/voice/status") {
+      authorizations.push(new Headers(init?.headers).get("authorization"));
+      return Promise.resolve(Response.json(status));
     }
-  },
-);
+    if (url.pathname === "/api/voice/models")
+      return Promise.resolve(Response.json({ models: [model, cpuModel] }));
+    return fetch(input, init);
+  });
+  using notify = vi.spyOn(toastManager, "add").mockReturnValue("test");
+  // Restored even when an assertion fails, unlike `withImplementation`.
+  using _destination = vi.mocked(useVoiceTranscriptionDestination).mockImplementation(() => ({
+    environmentId: target.environmentId,
+    label: target.label,
+    grantId: "test",
+    prepared,
+  }));
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  await vi.waitFor(() => expect(authorizations.length + notify.mock.calls.length).not.toBe(0));
+  expect(notify).not.toHaveBeenCalled();
+  expect(authorizations).toEqual(["DPoP relay-access-token"]);
+  await userEvent.click(screen.getByRole("button", { name: "Advanced", exact: true }));
+  const region = screen.getByRole("region", { name: "Transcription models" });
+  await vi.waitFor(() => expect(region.element().textContent).toContain("CPU pick"));
+  await vi.waitFor(() =>
+    expect(region.element().firstElementChild?.textContent).toContain("CPU pickRecommended"),
+  );
+  expect(region.element().textContent).toContain("Speed: 1 s / 30 s");
+});
 
 it("keeps punctuation in a saved dictionary term and its alias", async () => {
   const previous = getClientSettings();
@@ -731,22 +702,18 @@ it("keeps device-only voice preferences read-only while a project is selected", 
     expect(locator.element().closest("[inert]")).not.toBeNull();
 });
 
-it("does not offer silence filtering for OpenRouter, which uploads the recording as it is", async () => {
-  __setClientSettingsForTests(getClientSettings());
-  using cleanup = new DisposableStack();
-  cleanup.defer(() => chooseAudioDestination(null));
-  chooseAudioDestination({
-    kind: "cloud",
-    environmentId: EnvironmentId.make("missing"),
-    provider: "openrouter",
-    model: "acme/transcribe-1",
+it("keeps Refresh microphones live while a project is selected", async () => {
+  using _scope = vi.mocked(useOptionalSettingsScope).mockImplementation(() => {
+    const context = useSettingsScope();
+    return { ...context, scope: { ...context.scope, kind: "project" } as typeof context.scope };
   });
   await using screen = await render(
     <SettingsScopeProvider search={{}} onChange={() => {}}>
       <VoiceSettingsPanel />
     </SettingsScopeProvider>,
   );
-  await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
-  await expect.element(screen.getByRole("switch", { name: "Silence filtering" })).toBeDisabled();
-  await expect.element(screen.getByText("Not available with OpenRouter.")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Advanced", exact: true }));
+  const refresh = screen.getByRole("button", { name: "Refresh microphones" });
+  await expect.element(refresh).toBeInTheDocument();
+  expect(refresh.element().closest("[inert]")).toBeNull();
 });

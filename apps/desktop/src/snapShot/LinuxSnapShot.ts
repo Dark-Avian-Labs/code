@@ -70,7 +70,6 @@ export type LinuxCaptureBackend =
 export type LinuxWindowSnapshot = {
   readonly png: Buffer;
   readonly window?: LinuxWindowMetadata;
-  readonly verifyWindow?: (signal?: AbortSignal) => Promise<boolean>;
   readonly feedback?: LinuxCaptureFeedback;
 };
 

@@ -8,7 +8,13 @@ import { reportAtomCommandResult, settlePromise } from "../state/runtime.ts";
 export interface CloudAccountSource {
   readonly addListener: (
     listener: (resources: {
-      readonly client?: { readonly id?: string | null | undefined } | null | undefined;
+      readonly client?:
+        | {
+            readonly id?: string | null | undefined;
+            readonly signedInSessions?: ReadonlyArray<unknown> | undefined;
+          }
+        | null
+        | undefined;
       readonly user?: { readonly id: string } | null | undefined;
     }) => void,
   ) => () => void;
@@ -21,7 +27,7 @@ export interface CloudAccountSource {
  * "client_DUMMY_ID" placeholder. Only a real /v1/client response has an id.
  */
 const PLACEHOLDER_CLIENT_IDS = new Set(["client_init", "client_DUMMY_ID"]);
-const isClientFromClerkApi = (
+export const isClientFromClerkApi = (
   client: { readonly id?: string | null | undefined } | null | undefined,
 ) => Boolean(client?.id) && !PLACEHOLDER_CLIENT_IDS.has(client?.id ?? "");
 
@@ -125,8 +131,6 @@ export function createCloudAccountService<S extends CloudAccountSource>(
   // Bumped on every account change so a superseded activation never applies.
   let generation = 0;
   let tail: Promise<void> = Promise.resolve();
-  // Previous account whose cleanup failed; queued work reads it after earlier attempts settle.
-  let owedCleanup: { readonly accountId: string; readonly wasActive: boolean } | null = null;
 
   const enqueue = (label: string, operation: () => Promise<void>) => {
     const run = tail.then(operation, operation);
@@ -155,16 +159,8 @@ export function createCloudAccountService<S extends CloudAccountSource>(
     if (step.switchFromAccountId !== null) handlers.deactivate();
     enqueue("cloud account activation", async () => {
       try {
-        const from =
-          owedCleanup ??
-          (step.switchFromAccountId === null
-            ? null
-            : { accountId: step.switchFromAccountId, wasActive });
-        // Returning to the account that owes cleanup skips the never-active one in between.
-        if (from && from.accountId !== step.accountId) {
-          owedCleanup = from;
-          await handlers.cleanUp({ source, ...from });
-          owedCleanup = null;
+        if (step.switchFromAccountId !== null) {
+          await handlers.cleanUp({ source, accountId: step.switchFromAccountId, wasActive });
         }
         if (!isCurrent()) return;
         await handlers.prepare?.({ source, accountId: step.accountId, isCurrent });
@@ -173,7 +169,6 @@ export function createCloudAccountService<S extends CloudAccountSource>(
         throw error;
       }
       if (!isCurrent()) return;
-      owedCleanup = null;
       state = { _tag: "Active", accountId: step.accountId };
       handlers.activate({
         source,
@@ -199,13 +194,9 @@ export function createCloudAccountService<S extends CloudAccountSource>(
       state = { _tag: "SignedOut" };
       if (step.isAccountTransition) handlers.onSignOutTransition?.();
       handlers.deactivate();
-      enqueue("cloud account cleanup", async () => {
-        await handlers.cleanUp({
-          source,
-          ...(owedCleanup ?? { accountId: step.previousAccountId, wasActive }),
-        });
-        owedCleanup = null;
-      });
+      enqueue("cloud account cleanup", () =>
+        handlers.cleanUp({ source, accountId: step.previousAccountId, wasActive }),
+      );
       return;
     }
 
@@ -233,10 +224,11 @@ export function createCloudAccountService<S extends CloudAccountSource>(
           const next = resources.user?.id ?? null;
           // An unreachable Clerk API at launch looks signed out; stay unobserved
           // until Clerk confirms it, so saved environments survive offline starts.
+          // A client that loads later emits before one of its sessions is selected.
           if (
             next === null &&
             state._tag === "Unobserved" &&
-            !isClientFromClerkApi(resources.client)
+            (!isClientFromClerkApi(resources.client) || resources.client?.signedInSessions?.length)
           ) {
             return;
           }

@@ -3,36 +3,38 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import type { ThreadToolOverrides } from "@t3tools/contracts/agentTools";
 import {
   CommandId,
-  TASK_FOLDER_DEFAULT_REPOSITORIES_MAX,
-  WORKTREE_SETUP_STAGE_ORDER,
-  type ChatAttachment,
-  type MessageId,
-  type ModelSelection,
-  type OrchestrationV2Actor,
-  type OrchestrationV2CreationSource,
-  type OrchestrationV2DelegatedFrom,
-  type OrchestrationV2WorkflowOrigin,
-  type OrchestrationV2LinkOrigin,
-  type OrchestrationV2LinkedSender,
-  type OrchestrationV2ProviderThreadNativeMetadata,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadLaunchInput,
-  type ProviderDriverKind,
-  type ProviderInteractionMode,
-  type ThreadGroup,
-  type ThreadToolOverrides,
   ProjectId,
-  type RunId,
-  type RuntimeMode,
-  type ScheduledTaskId,
-  type GitCommandError,
-  type GitManagerServiceError,
-  TaskFolderError,
-  type TaskFolder,
   ThreadId,
-} from "@t3tools/contracts";
+  type MessageId,
+  type RunId,
+  type ScheduledTaskId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { GitCommandError } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2Actor,
+  OrchestrationV2CreationSource,
+  OrchestrationV2DelegatedFrom,
+  OrchestrationV2WorkflowOrigin,
+  OrchestrationV2LinkOrigin,
+  OrchestrationV2LinkedSender,
+  OrchestrationV2ThreadReference,
+  OrchestrationV2ProviderThreadNativeMetadata,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadLaunchInput,
+  ThreadGroup,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
+  TASK_FOLDER_DEFAULT_REPOSITORIES_MAX,
+  TaskFolderError,
+} from "@t3tools/contracts/workspaceFolders";
+import { WORKTREE_SETUP_STAGE_ORDER } from "@t3tools/contracts/worktreeSetup";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -46,11 +48,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
+  branchNameFromTitle,
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
   formatGeneratedBranchName,
@@ -78,6 +82,7 @@ import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -105,7 +110,9 @@ export interface ThreadLaunchInitialMessage {
   readonly linkedSender?: OrchestrationV2LinkedSender;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+  readonly context?:
+    | import("@t3tools/contracts/composerContext").OrchestrationMessageContext
+    | undefined;
   /** Ask the first run for a result as data matching this JSON Schema. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
 }
@@ -143,6 +150,8 @@ export interface ThreadLaunchInput {
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
+  /** The thread whose agent asked for this launch. */
+  readonly launchedFrom?: OrchestrationV2ThreadReference;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
 }
@@ -165,7 +174,6 @@ export interface ThreadLaunchPreparationInput {
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly runId: RunId;
-  readonly workLocally?: boolean | undefined;
 }
 
 export interface ThreadLaunchResult {
@@ -351,15 +359,6 @@ function failureDetail(error: unknown): string {
 const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
-  const untrackedSetup: Pick<
-    WorktreeSetupTracker.WorktreeSetupTracker["Service"],
-    "update" | "stageStatus" | "markUncancellable" | "finish"
-  > = {
-    update: () => Effect.void,
-    stageStatus: () => Effect.void,
-    markUncancellable: () => Effect.void,
-    finish: () => Effect.succeed(null),
-  };
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
@@ -382,28 +381,6 @@ const make = Effect.gen(function* () {
     strategy.type === "root" && strategy.branch === undefined
       ? git.currentBranch(workspaceRoot).pipe(Effect.orElseSucceed(() => null))
       : Effect.succeed(strategy.branch ?? null);
-  /**
-   * A subagent works where its parent does: in its task folder's worktree of the repository the
-   * parent's folder is in (a Scratch thread's own repository), not the plain copy around it.
-   */
-  const parentRepositoryWorktree = Effect.fn("ThreadLaunchService.parentRepositoryWorktree")(
-    function* (threadId: ThreadId, taskFolder: TaskFolder) {
-      const lineage = (yield* threads.getThreadShell(threadId))?.lineage;
-      if (lineage?.relationshipToParent !== "subagent" || lineage.parentThreadId === null)
-        return undefined;
-      const parentCheckout = (yield* threads.getThreadShell(lineage.parentThreadId))?.worktreePath;
-      if (parentCheckout === undefined || parentCheckout === null) return undefined;
-      const repository = taskFolder.repositories.find((candidate) =>
-        isWithinRoot(path, path.resolve(parentCheckout), path.resolve(candidate.repositoryPath)),
-      );
-      if (repository === undefined) return undefined;
-      const mapped = path.join(
-        repository.worktreePath,
-        path.relative(path.resolve(repository.repositoryPath), path.resolve(parentCheckout)),
-      );
-      return (yield* fileSystem.exists(mapped)) ? mapped : repository.worktreePath;
-    },
-  );
   const preparationScope = yield* Scope.make("sequential");
   const scheduledLaunches = yield* Ref.make<ReadonlySet<CommandId>>(new Set());
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
@@ -456,12 +433,9 @@ const make = Effect.gen(function* () {
       ? { askedByAgent: { threadId: message?.senderThreadId } }
       : {};
 
-  const recordRunNotice = Effect.fn("ThreadLaunchService.recordRunNotice")(
-    function* (
-      threadId: ThreadId,
-      runId: RunId,
-      notice: { readonly signal: string; readonly title: string; readonly message: string },
-    ) {
+  const recordBranchRenameFailure = Effect.fn("ThreadLaunchService.recordBranchRenameFailure")(
+    function* (threadId: ThreadId, runId: RunId, branch: string, cause: Cause.Cause<unknown>) {
+      const error = Cause.squash(cause);
       const now = yield* DateTime.now;
       yield* eventSink.write({
         events: [
@@ -472,7 +446,7 @@ const make = Effect.gen(function* () {
             runId,
             occurredAt: now,
             payload: {
-              id: ids.derive.runSignalTurnItem({ runId, signal: notice.signal }),
+              id: ids.derive.runSignalTurnItem({ runId, signal: "branch-rename" }),
               threadId,
               runId,
               nodeId: null,
@@ -483,33 +457,21 @@ const make = Effect.gen(function* () {
               // EventSink allocates the real position, after the run's existing items.
               ordinal: 0,
               status: "completed",
-              title: notice.title,
+              title: "Branch not renamed",
               startedAt: now,
               completedAt: now,
               updatedAt: now,
               type: "system_notice",
-              message: notice.message,
+              message: `Could not rename the worktree branch, so it stays ${branch}. ${error instanceof Error ? error.message : String(error)}`,
             },
           },
         ],
       });
     },
-    Effect.catchCause((cause) => Effect.logWarning("Could not record a run notice", { cause })),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not record the branch rename failure", { cause }),
+    ),
   );
-
-  const recordBranchRenameFailure = (
-    threadId: ThreadId,
-    runId: RunId,
-    branch: string,
-    cause: Cause.Cause<unknown>,
-  ) => {
-    const error = Cause.squash(cause);
-    return recordRunNotice(threadId, runId, {
-      signal: "branch-rename",
-      title: "Branch not renamed",
-      message: `Could not rename the worktree branch, so it stays ${branch}. ${error instanceof Error ? error.message : String(error)}`,
-    });
-  };
 
   const readReceipt = (input: ThreadLaunchInput, commandId: CommandId) =>
     receipts
@@ -753,10 +715,10 @@ const make = Effect.gen(function* () {
 
     const reused = input.reusedWorktree;
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
-    const trackedSetup: typeof untrackedSetup = tracked ? setupTracker : untrackedSetup;
     let createdWorktreePath: string | null = null;
     let createdBranch: string | null = null;
     let createdTaskFolder: string | null = null;
+    let launchRepositories: ReadonlySet<string> | undefined;
     let setupTerminalId: string | null = null;
     let workspaceRecorded = false;
     let workspaceReleased = false;
@@ -790,6 +752,26 @@ const make = Effect.gen(function* () {
             yield* serverSettings.getSettings,
             input.projectId,
           ).settings;
+          // The agent waits for this name, so a title that somebody chose for the work gives it
+          // without a model. One that only repeats the start of the prompt was not chosen.
+          if (settings.branchNamingMode === "static") {
+            const { thread } = yield* threads.getThreadRecords(threadId, []);
+            const name =
+              (thread.titleRenamed === true ||
+                thread.lineage.relationshipToParent === "subagent") &&
+              !message.text.trimStart().startsWith(thread.title.replace(/\.{3}$/, ""))
+                ? branchNameFromTitle(thread.title)
+                : null;
+            if (name !== null) {
+              return {
+                branch: formatGeneratedBranchName(name, {
+                  mode: "static",
+                  prefix: settings.branchNamePrefix,
+                  instructions: "",
+                }),
+              };
+            }
+          }
           const modelSelection =
             settings.sourceControlWriterModelSelection === null
               ? settings.textGenerationModelSelection
@@ -798,27 +780,20 @@ const make = Effect.gen(function* () {
                   yield* providerRegistry.getProviders,
                   input.projectId,
                 );
-          return yield* textGeneration
-            .generateBranchName({
-              naming: {
-                mode: settings.branchNamingMode,
-                prefix: settings.branchNamePrefix,
-                instructions: settings.branchNameInstructions,
-              },
-              cwd,
-              message: message.text,
-              attachments: message.attachments,
-              ...(message.context ? { context: message.context } : {}),
-              modelSelection,
-              projectId: input.projectId,
-              responseTimeout: BRANCH_NAME_TIMEOUT,
-            })
-            .pipe(
-              Effect.map((result) => ({
-                branch: result.branch,
-                exactName: settings.branchNamingMode === "custom",
-              })),
-            );
+          return yield* textGeneration.generateBranchName({
+            naming: {
+              mode: settings.branchNamingMode,
+              prefix: settings.branchNamePrefix,
+              instructions: settings.branchNameInstructions,
+            },
+            cwd,
+            message: message.text,
+            attachments: message.attachments,
+            ...(message.context ? { context: message.context } : {}),
+            modelSelection,
+            projectId: input.projectId,
+            responseTimeout: BRANCH_NAME_TIMEOUT,
+          });
         },
       );
 
@@ -886,7 +861,6 @@ const make = Effect.gen(function* () {
         const requestedBaseRef = input.workspaceStrategy.baseRef;
         let startRef = requestedBaseRef;
         let baseRefName = requestedBaseRef;
-        let baseBranchName: string | undefined;
         const remote =
           input.workspaceStrategy.startFromOrigin === true && projectIsRepository
             ? yield* git
@@ -899,6 +873,14 @@ const make = Effect.gen(function* () {
         const shouldFetch = remote !== null;
         yield* setupTracker.stageStatus(threadId, "fetch", shouldFetch ? "running" : "skipped");
         let fetchedBase = false;
+        // Closed once the worktree exists: the setup script this waits for can run for minutes.
+        const checkoutScope = yield* Scope.fork(yield* Effect.scope);
+        const preparedCheckout =
+          remote !== null && taskPlan === null
+            ? yield* git
+                .prepareWorktreeCheckout(project.workspaceRoot, requestedBaseRef)
+                .pipe(Scope.provide(checkoutScope))
+            : undefined;
         if (remote !== null) {
           const remoteBase = yield* git
             .fetchWorktreeBaseCommit({
@@ -910,7 +892,6 @@ const make = Effect.gen(function* () {
           if (remoteBase !== null) {
             startRef = remoteBase.commitSha;
             baseRefName = `refs/remotes/${remoteBase.remoteRefName}`;
-            baseBranchName = remote.branchName;
             fetchedBase = true;
           }
         }
@@ -940,31 +921,13 @@ const make = Effect.gen(function* () {
           if (fallback !== null) {
             startRef = fallback.startRef;
             baseRefName = fallback.baseRefName;
-            baseBranchName = undefined;
             yield* setupTracker.update(threadId, (snapshot) => ({
               ...snapshot,
               baseRef: fallback.baseRefName,
             }));
           }
         }
-        const unborn = !projectIsRepository
-          ? null
-          : yield* Effect.gen(function* () {
-              const cwd = project.workspaceRoot;
-              if (yield* git.hasCommit({ cwd, refName: "HEAD" })) return null;
-              // Only the unborn branch itself has nothing to check out; Git resolves any other base.
-              const current = yield* git.currentBranch(cwd);
-              if (startRef !== "HEAD" && startRef !== current) return null;
-              if (yield* git.hasCommit({ cwd, refName: startRef })) return null;
-              return { branch: current };
-            }).pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
-        if (unborn !== null) {
-          // A branch with no commits has nothing to check out; run in the project folder.
-          branch = unborn.branch;
-          yield* setupTracker.update(threadId, (snapshot) => ({ ...snapshot, branch }));
-          yield* setupTracker.stageStatus(threadId, "checkout", "skipped");
-          yield* setupTracker.stageStatus(threadId, "submodules", "skipped");
-        } else if (
+        if (
           branch !== null &&
           projectIsRepository &&
           (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
@@ -986,133 +949,136 @@ const make = Effect.gen(function* () {
             }
           }
         }
-        if (unborn === null) {
-          yield* setupTracker.stageStatus(threadId, "checkout", "running");
-          // Set when a repository the project only contains could not get its worktree.
-          let leftOutDetail: string | undefined;
-          let submoduleProgressReportedAt = Number.NEGATIVE_INFINITY;
-          const progress: GitVcsDriver.CreateWorktreeProgress = {
-            onWorktreeClaimed: (path) =>
-              Effect.sync(() => {
-                createdWorktreePath = path;
-                // A task folder has already claimed the name its repositories share.
-                createdBranch ??= branch;
-              }),
-            onCheckoutProgress: (progress) =>
-              setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
-            onSubmodulesStarted: () =>
-              setupTracker
-                .stageStatus(threadId, "checkout", "done")
-                .pipe(Effect.andThen(setupTracker.stageStatus(threadId, "submodules", "running"))),
-            onSubmodulesDisabled: ({ source }) =>
-              setupTracker.stageStatus(threadId, "submodules", "skipped", `disabled in ${source}`),
-            onSubmoduleLine: (line) => {
-              // Paths may contain quotes; git closes the path with "': ".
-              const submodulePath = /^\s*Submodule path '(.+)': /.exec(line)?.[1];
-              if (submodulePath !== undefined) {
-                return setupTracker.stage(threadId, "submodules", { detail: submodulePath });
-              }
-              if (parseGitCloneProgressLine(line) === null) return Effect.void;
-              // Git redraws on every percent; hold the websocket to one update a second.
-              return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-                if (now - submoduleProgressReportedAt < 1000) return Effect.void;
-                submoduleProgressReportedAt = now;
-                return setupTracker.stage(threadId, "submodules", {
-                  detail: line.trim().replace(/\s+/g, " "),
-                });
+        yield* setupTracker.stageStatus(threadId, "checkout", "running");
+        // Set when a repository the project only contains could not get its worktree.
+        let leftOutDetail: string | undefined;
+        let submoduleProgressReportedAt = Number.NEGATIVE_INFINITY;
+        const progress: GitVcsDriver.CreateWorktreeProgress = {
+          onWorktreeClaimed: (path) =>
+            Effect.sync(() => {
+              createdWorktreePath = path;
+              // A task folder has already claimed the name its repositories share.
+              createdBranch ??= branch;
+            }),
+          onCheckoutProgress: (progress) =>
+            setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
+          onSubmodulesStarted: () =>
+            setupTracker
+              .stageStatus(threadId, "checkout", "done")
+              .pipe(Effect.andThen(setupTracker.stageStatus(threadId, "submodules", "running"))),
+          onSubmodulesDisabled: ({ source }) =>
+            setupTracker.stageStatus(threadId, "submodules", "skipped", `disabled in ${source}`),
+          onSubmoduleLine: (line) => {
+            // Paths may contain quotes; git closes the path with "': ".
+            const submodulePath = /^\s*Submodule path '(.+)': /.exec(line)?.[1];
+            if (submodulePath !== undefined) {
+              return setupTracker.stage(threadId, "submodules", { detail: submodulePath });
+            }
+            if (parseGitCloneProgressLine(line) === null) return Effect.void;
+            // Git redraws on every percent; hold the websocket to one update a second.
+            return Effect.flatMap(Clock.currentTimeMillis, (now) => {
+              if (now - submoduleProgressReportedAt < 1000) return Effect.void;
+              submoduleProgressReportedAt = now;
+              return setupTracker.stage(threadId, "submodules", {
+                detail: line.trim().replace(/\s+/g, " "),
               });
-            },
-            onSubmodulesFinished: ({ ok, detail }) =>
-              setupTracker.stageStatus(
-                threadId,
-                "submodules",
-                ok ? "done" : "warning",
-                ok ? undefined : (detail ?? "submodule checkout failed"),
-              ),
-          };
-          const worktree =
-            taskPlan === null
-              ? (yield* git
-                  .createWorktree(
-                    {
-                      cwd: project.workspaceRoot,
-                      refName: startRef,
-                      newRefName: branch!,
-                      baseRefName,
-                      path: null,
-                    },
-                    { progress, ...(baseBranchName === undefined ? {} : { baseBranchName }) },
-                  )
-                  .pipe(
-                    Effect.catchIf(
-                      (error) => error.reason === "ref_not_found",
-                      (cause) =>
-                        Effect.fail(
-                          new ThreadLaunchBaseRefError({
-                            projectId: project.id,
-                            projectTitle: project.title,
-                            workspaceRoot: project.workspaceRoot,
-                            baseRef: requestedBaseRef,
-                            cause,
-                          }),
-                        ),
-                    ),
-                    Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                  )).worktree
-              : yield* taskFolders
-                  .create({
-                    plan: taskPlan,
-                    branch: branch!,
-                    projectStart: { refName: startRef, baseRefName },
-                    baseBranch: input.workspaceStrategy.baseRef,
-                    startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
-                    projectCommands: projectCommandsNow,
-                    projectProgress: progress,
-                    onClaimed: (taskFolder, claimedBranch) =>
-                      Effect.sync(() => {
-                        createdTaskFolder = taskFolder.root;
-                        createdWorktreePath = taskFolder.projectPath;
-                        createdBranch = claimedBranch;
-                      }),
-                    onRepository: ({ name, done, total }) =>
-                      setupTracker.stage(threadId, "checkout", {
-                        detail: `${name} (${done} of ${total})`,
-                      }),
-                  })
-                  .pipe(
-                    Effect.flatMap((created) =>
-                      parentRepositoryWorktree(threadId, created.taskFolder).pipe(
-                        Effect.map((working) => {
-                          leftOutDetail = TaskFolders.leftOutRepositoriesDetail(
-                            created.skippedRepositories,
-                          );
-                          return {
-                            path: working ?? created.taskFolder.projectPath,
-                            refName: created.branch,
-                          };
+            });
+          },
+          onSubmodulesFinished: ({ ok, detail }) =>
+            setupTracker.stageStatus(
+              threadId,
+              "submodules",
+              ok ? "done" : "warning",
+              ok ? undefined : (detail ?? "submodule checkout failed"),
+            ),
+        };
+        const worktree =
+          taskPlan === null
+            ? (yield* git
+                .createWorktree(
+                  {
+                    cwd: project.workspaceRoot,
+                    refName: startRef,
+                    newRefName: branch!,
+                    baseRefName,
+                    path: null,
+                  },
+                  { progress, preparedCheckout },
+                )
+                .pipe(
+                  Effect.catchIf(
+                    (error) => error.reason === "ref_not_found",
+                    (cause) =>
+                      Effect.fail(
+                        new ThreadLaunchBaseRefError({
+                          projectId: project.id,
+                          projectTitle: project.title,
+                          workspaceRoot: project.workspaceRoot,
+                          baseRef: requestedBaseRef,
+                          cause,
                         }),
                       ),
-                    ),
-                    Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                  );
-          worktreePath = worktree.path;
-          branch = worktree.refName;
-          createdWorktreePath = worktreePath;
-          createdBranch = branch;
-          yield* setupTracker.update(threadId, (snapshot) => ({
-            ...snapshot,
-            worktreePath,
-            branch,
-            stages: snapshot.stages.map((stage) =>
-              stage.id === "submodules" && stage.status === "pending"
-                ? { ...stage, status: "skipped", detail: "none" }
-                : stage,
-            ),
-          }));
-          yield* leftOutDetail === undefined
-            ? setupTracker.stageStatus(threadId, "checkout", "done")
-            : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
-        }
+                  ),
+                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
+                )).worktree
+            : yield* taskFolders
+                .create({
+                  plan: taskPlan,
+                  branch: branch!,
+                  projectStart: { refName: startRef, baseRefName },
+                  baseBranch: input.workspaceStrategy.baseRef,
+                  startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
+                  projectCommands: projectCommandsNow,
+                  projectProgress: progress,
+                  onClaimed: (taskFolder, claimedBranch) =>
+                    Effect.sync(() => {
+                      createdTaskFolder = taskFolder.root;
+                      createdWorktreePath = taskFolder.projectPath;
+                      createdBranch = claimedBranch;
+                    }),
+                  onRepository: ({ name, done, total }) =>
+                    setupTracker.stage(threadId, "checkout", {
+                      detail: `${name} (${done} of ${total})`,
+                    }),
+                })
+                .pipe(
+                  Effect.map((created) => {
+                    // A repository added later can check out a branch the user already had.
+                    launchRepositories = new Set([
+                      created.taskFolder.projectRoot,
+                      ...created.taskFolder.repositories.map((entry) => entry.repositoryPath),
+                    ]);
+                    leftOutDetail = TaskFolders.leftOutRepositoriesDetail(
+                      created.skippedRepositories,
+                    );
+                    if (created.existingBranchIn?.size) {
+                      launchRepositories = launchRepositories.difference(created.existingBranchIn);
+                    }
+                    return {
+                      path: created.taskFolder.projectPath,
+                      refName: created.branch,
+                    };
+                  }),
+                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
+                );
+        yield* Scope.close(checkoutScope, Exit.void);
+        worktreePath = worktree.path;
+        branch = worktree.refName;
+        createdWorktreePath = worktreePath;
+        createdBranch = branch;
+        yield* setupTracker.update(threadId, (snapshot) => ({
+          ...snapshot,
+          worktreePath,
+          branch,
+          stages: snapshot.stages.map((stage) =>
+            stage.id === "submodules" && stage.status === "pending"
+              ? { ...stage, status: "skipped", detail: "none" }
+              : stage,
+          ),
+        }));
+        yield* leftOutDetail === undefined
+          ? setupTracker.stageStatus(threadId, "checkout", "done")
+          : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
       }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.
@@ -1159,35 +1125,39 @@ const make = Effect.gen(function* () {
             ? generateBranchNameFor(worktreeCwd, initialMessage)
             : Fiber.join(branchName);
         branchRename = yield* generatedName.pipe(
-          Effect.flatMap(({ branch: newBranch, exactName }) =>
+          Effect.flatMap(({ branch: newBranch }) =>
             Effect.gen(function* () {
-              const renamed = yield* Effect.suspend(
-                (): Effect.Effect<
-                  { readonly branch: string },
-                  GitManagerServiceError | TaskFolderError
-                > =>
-                  createdTaskFolder === null
-                    ? git.renameBranch({
-                        cwd: worktreeCwd,
-                        oldBranch,
-                        newBranch,
-                        ...(exactName ? { exactName: true } : {}),
-                      })
-                    : taskFolders.renameBranch({
-                        root: createdTaskFolder,
-                        oldBranch,
-                        newBranch,
-                        ...(exactName ? { exactName: true } : {}),
-                      }),
-              ).pipe(
-                // A cancel must see the renamed branch, or its cleanup deletes the old name.
-                Effect.tap((renamed) =>
-                  Effect.sync(() => {
-                    createdBranch = renamed.branch;
-                  }),
-                ),
-              );
-              // Keep parent metadata aligned if a failure interrupts this fiber after the git rename.
+              // Finish the rename and all shared thread updates before cleanup or retry.
+              // A reused task folder renames as a whole only when the thread owns all of it.
+              const existingFolder =
+                createdTaskFolder === null && input.workspaceStrategy.type === "existing_worktree"
+                  ? yield* taskFolders
+                      .find(worktreeCwd)
+                      .pipe(
+                        Effect.map((taskFolder) =>
+                          taskFolder !== null &&
+                          path.resolve(taskFolder.projectPath) === path.resolve(worktreeCwd)
+                            ? taskFolder
+                            : null,
+                        ),
+                      )
+                  : null;
+              const taskFolderRoot = createdTaskFolder ?? existingFolder?.root ?? null;
+              const renamed =
+                taskFolderRoot === null
+                  ? yield* git.renameBranch({ cwd: worktreeCwd, oldBranch, newBranch })
+                  : yield* taskFolders.renameBranch({
+                      root: taskFolderRoot,
+                      oldBranch,
+                      newBranch,
+                    });
+              const sharedPaths = [
+                worktreeCwd,
+                ...(existingFolder?.repositories ?? [])
+                  .map((repository) => repository.worktreePath)
+                  .filter((checkout) => checkout !== worktreeCwd),
+              ];
+              createdBranch = renamed.branch;
               yield* threads
                 .dispatch({
                   type: "thread.metadata.update",
@@ -1206,18 +1176,15 @@ const make = Effect.gen(function* () {
                     }),
                   ),
                 );
-              return renamed;
-            }).pipe(Effect.uninterruptible),
-          ),
-          Effect.flatMap((renamed) =>
-            Effect.gen(function* () {
               // Update parents first so children inherit names; reread each pass for newly updated descendants.
               const visited = new Set([threadId]);
               while (true) {
-                const snapshot = yield* threads.getShellSnapshot({ worktreePath: worktreeCwd });
-                const sharing = [...snapshot.threads, ...snapshot.archivedThreads].filter(
-                  (thread) => !visited.has(thread.id) && thread.branch === oldBranch,
+                const snapshots = yield* Effect.forEach(sharedPaths, (worktreePath) =>
+                  threads.getShellSnapshot({ worktreePath }),
                 );
+                const sharing = snapshots
+                  .flatMap((snapshot) => [...snapshot.threads, ...snapshot.archivedThreads])
+                  .filter((thread) => !visited.has(thread.id) && thread.branch === oldBranch);
                 if (sharing.length === 0) break;
                 for (const thread of sharing) {
                   visited.add(thread.id);
@@ -1228,7 +1195,7 @@ const make = Effect.gen(function* () {
                       threadId: thread.id,
                       branch: renamed.branch,
                       expectedBranch: oldBranch,
-                      expectedWorktreePath: worktreeCwd,
+                      expectedWorktreePath: thread.worktreePath,
                     })
                     .pipe(
                       Effect.catchCause((cause) =>
@@ -1273,41 +1240,39 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
-      yield* trackedSetup.stageStatus(threadId, "setup-script", "running");
+      yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
-        worktreePath === null
+        worktreePath === null || (yield* projectCommandsNow) !== "permitted"
           ? ({ status: "no-script" } as const)
-          : (yield* projectCommandsNow) !== "permitted"
-            ? ({ status: "agent-below-full-access" } as const)
-            : yield* setupScripts
-                .runForThread({
-                  threadId,
-                  projectId: input.projectId,
-                  projectCwd: project.workspaceRoot,
-                  worktreePath,
-                  canWriteCommand: projectCommandsNow.pipe(
-                    Effect.map((policy) => policy === "permitted"),
-                  ),
-                  ...(tracked
-                    ? {
-                        observeCompletion: {
-                          onOutputLine: (line: string) =>
-                            setupTracker.appendTail(threadId, "setup-script", line),
-                        },
-                      }
-                    : {}),
-                  project: {
-                    id: project.id,
-                    workspaceRoot: project.workspaceRoot,
-                    scripts: project.scripts,
-                  },
-                })
-                .pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
+          : yield* setupScripts
+              .runForThread({
+                threadId,
+                projectId: input.projectId,
+                projectCwd: project.workspaceRoot,
+                worktreePath,
+                canWriteCommand: projectCommandsNow.pipe(
+                  Effect.map((policy) => policy === "permitted"),
+                ),
+                ...(tracked
+                  ? {
+                      observeCompletion: {
+                        onOutputLine: (line: string) =>
+                          setupTracker.appendTail(threadId, "setup-script", line),
+                      },
+                    }
+                  : {}),
+                project: {
+                  id: project.id,
+                  workspaceRoot: project.workspaceRoot,
+                  scripts: project.scripts,
+                },
+              })
+              .pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
 
       let awaitAsyncSetup = Effect.void;
       if (setup.status === "started") {
         setupTerminalId = setup.terminalId;
-        yield* trackedSetup.update(threadId, (snapshot) => ({
+        yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           setupScript: {
             name: setup.scriptName,
@@ -1319,12 +1284,12 @@ const make = Effect.gen(function* () {
           const awaitCompletion = Effect.gen(function* () {
             const completion = yield* setup.completion!;
             if (completion.skipped) {
-              yield* trackedSetup.stageStatus(threadId, "setup-script", "skipped");
+              yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
               return;
             }
             // A composer may have scanned the worktree before the script linked its skills.
             yield* providerRegistry.rescanWorkspace(setup.cwd);
-            yield* trackedSetup.stageStatus(
+            yield* setupTracker.stageStatus(
               threadId,
               "setup-script",
               completion.exitCode === 0 ? "done" : "failed",
@@ -1341,7 +1306,7 @@ const make = Effect.gen(function* () {
             // Record the result when the script ends, not after the agent starts.
             const asyncSetup = yield* awaitCompletion.pipe(
               Effect.catchCause((cause) =>
-                trackedSetup.stageStatus(
+                setupTracker.stageStatus(
                   threadId,
                   "setup-script",
                   "failed",
@@ -1355,26 +1320,15 @@ const make = Effect.gen(function* () {
             yield* awaitCompletion;
           }
         } else {
-          yield* trackedSetup.stageStatus(threadId, "setup-script", "done");
-        }
-      } else if (setup.status === "agent-below-full-access") {
-        const message =
-          "Project setup scripts do not run for a worktree an agent starts from a thread below Full access.";
-        yield* trackedSetup.stageStatus(threadId, "setup-script", "skipped", message);
-        if (runId !== null) {
-          yield* recordRunNotice(threadId, runId, {
-            signal: "setup-script-skipped",
-            title: "Setup script skipped",
-            message,
-          });
+          yield* setupTracker.stageStatus(threadId, "setup-script", "done");
         }
       } else {
-        yield* trackedSetup.stageStatus(threadId, "setup-script", "skipped");
+        yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
-      yield* trackedSetup.markUncancellable(threadId);
-      yield* trackedSetup.stageStatus(threadId, "agent", "running");
+      yield* setupTracker.markUncancellable(threadId);
+      yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
         if (runId !== null) {
           yield* threads
@@ -1389,17 +1343,18 @@ const make = Effect.gen(function* () {
         workspaceReleased = true;
         yield* releaseWorkspace;
       }).pipe(Effect.uninterruptible);
-      yield* trackedSetup.stageStatus(threadId, "agent", "done");
+      yield* setupTracker.stageStatus(threadId, "agent", "done");
       yield* awaitAsyncSetup;
-      yield* trackedSetup.finish(threadId, "done");
+      yield* setupTracker.finish(threadId, "done");
     }).pipe(
+      Effect.scoped,
       Effect.onError((cause) =>
         Effect.gen(function* () {
           const cancelled = Cause.hasInterruptsOnly(cause);
           // Stop any in-flight branch name generation or rename before settling or retrying.
           yield* stopBranchName;
           if (branchRename !== null) yield* Fiber.interrupt(branchRename);
-          yield* trackedSetup.finish(
+          yield* setupTracker.finish(
             threadId,
             cancelled ? "cancelled" : "failed",
             cancelled ? null : failureDetail(Cause.squash(cause)),
@@ -1445,6 +1400,7 @@ const make = Effect.gen(function* () {
                         forget: true,
                         projectCommands: projectCommandsNow,
                         deleteBranch: removedBranch ?? undefined,
+                        deleteBranchIn: launchRepositories,
                       })
                       .pipe(
                         Effect.flatMap(({ kept }) =>
@@ -1475,6 +1431,11 @@ const make = Effect.gen(function* () {
                 })
                 .pipe(Effect.ignore);
             }).pipe(
+              // An in-flight repository add must record its checkout before removal reads the folder.
+              (cleanup) =>
+                removedTaskFolder === null
+                  ? cleanup
+                  : withWorkspaceLease(path.resolve(removedPath), cleanup),
               Effect.catchCause((removeCause) =>
                 Effect.logWarning("Failed to remove an abandoned thread worktree", {
                   commandId: input.commandId,
@@ -1607,18 +1568,24 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* threads.getThreadEventSequence(threadId);
       const projection = yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
       if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
+      // Only the first status after "preparing" counts: a Stop after the run is released ends
+      // the turn, not the background setup script its worktree still needs.
       const interruption = threads
         .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
         .pipe(
-          Stream.filter(
-            (stored) =>
-              stored.event.type === "run.updated" &&
-              stored.event.payload.id === runId &&
-              (stored.event.payload.status === "interrupted" ||
-                stored.event.payload.status === "cancelled"),
+          Stream.filterMap((stored) =>
+            stored.event.type === "run.updated" &&
+            stored.event.payload.id === runId &&
+            stored.event.payload.status !== "preparing"
+              ? Result.succeed(stored.event.payload.status)
+              : Result.failVoid,
           ),
           Stream.runHead,
-          Effect.flatMap((event) => (Option.isSome(event) ? Effect.interrupt : Effect.never)),
+          Effect.flatMap((status) =>
+            Option.contains(status, "interrupted") || Option.contains(status, "cancelled")
+              ? Effect.interrupt
+              : Effect.never,
+          ),
         );
       yield* Effect.raceFirst(prepare, interruption);
     });
@@ -1790,6 +1757,7 @@ const make = Effect.gen(function* () {
                 : { importedNativeThread: input.importedNativeThread }),
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+              ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
@@ -1809,11 +1777,20 @@ const make = Effect.gen(function* () {
       const threadId =
         claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
           .threadId ?? candidateThreadId;
+      const claimIncludesMessage = claimed.storedEvents.some(
+        (stored) => stored.event.type === "run.created",
+      );
+      // Only a fresh claim carrying the message owns this attempt's attachment copies.
+      const verificationError = mapError(
+        input,
+        claimIncludesMessage && !claimed.replayed ? "verify-thread" : "resolve-project",
+        threadId,
+      );
       const committedThread = yield* threads
         .getThreadShell(threadId)
-        .pipe(Effect.mapError(mapError(input, "verify-thread", threadId)));
+        .pipe(Effect.mapError(verificationError));
       if (committedThread?.projectId !== input.projectId) {
-        return yield* mapError(input, "verify-thread", threadId)("Project identity changed.");
+        return yield* verificationError("Project identity changed.");
       }
       let runId: RunId | null = null;
       let messageSequence: number | undefined;
@@ -1822,7 +1799,7 @@ const make = Effect.gen(function* () {
         // A new thread's claim carries its first message. A reused thread, or a replayed
         // claim that carried none, takes it in a command of its own.
         let accepted = claimed;
-        if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
+        if (!claimIncludesMessage) {
           const messageCommandId = initialMessageCommandId(input.commandId);
           const messageReceipt = yield* readReceipt(input, messageCommandId);
           messageWasAlreadyAccepted = Option.isSome(messageReceipt);
@@ -2034,7 +2011,6 @@ const make = Effect.gen(function* () {
           commandId: input.commandId,
           threadId: input.threadId,
           runId: input.runId,
-          ...(input.workLocally ? { workLocally: true } : {}),
         })
         .pipe(Effect.provideService(WorktreeSetupTracker.WorkspaceRetryStopped, retry.isStopped));
       yield* prepareRun(input);
@@ -2096,7 +2072,6 @@ const make = Effect.gen(function* () {
     Effect.fn("ThreadLaunchService.resolveClientWorkspaceStrategy")(function* (input) {
       const strategy = input.workspaceStrategy;
       if (strategy.type !== "worktree") return strategy;
-      if (yield* managedFolders.isScratchProject(input.projectId)) return { type: "root" };
       const { baseRef, plainProjectBaseRef, ...worktree } = strategy;
       const hasSelectedRepositories = (worktree.repositories?.length ?? 0) > 0;
       if (baseRef !== undefined && hasSelectedRepositories) return { ...worktree, baseRef };
@@ -2131,12 +2106,6 @@ const make = Effect.gen(function* () {
 
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
-      if (yield* managedFolders.isScratchProject(input.projectId)) {
-        return yield* new TaskFolderError({
-          operation: "plan",
-          detail: "No project (Scratch) has no shared Git repository for a worktree child.",
-        });
-      }
       const parentFolder =
         input.parentWorktreePath === null
           ? null

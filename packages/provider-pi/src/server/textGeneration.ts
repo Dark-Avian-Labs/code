@@ -4,7 +4,8 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { ProviderDriverKind, TextGenerationError } from "@t3tools/contracts";
+import { TextGenerationError } from "@t3tools/contracts/git";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import {
   brokenVersionDetail,
@@ -25,14 +26,9 @@ const PI_TIMEOUT_MS = 180_000;
 const isTextGenerationError = Schema.is(TextGenerationError);
 
 // Pi's `errorMessage` is the provider's raw response text and can echo
-// credentials, so only its HTTP status reaches the error detail. Most SDKs lead
-// with it; Mistral's follows "Mistral API error (", and Gemini's is the body's `error.code`.
-const PI_ERROR_STATUS =
-  /^(?:Mistral API error \()?([45]\d\d)\b|^\{"error":\{.*?"code":([45]\d\d)[,}]/;
-
+// credentials, so only a leading HTTP status reaches the error detail.
 const piTurnErrorDetail = (errorMessage: string | undefined) => {
-  const match = errorMessage?.match(PI_ERROR_STATUS);
-  const status = match?.[1] ?? match?.[2];
+  const status = errorMessage?.match(/^([45]\d\d)\b/)?.[1];
   return status === undefined
     ? "Pi could not generate text: the model provider reported an error."
     : `Pi could not generate text: the model provider returned HTTP ${status}.`;

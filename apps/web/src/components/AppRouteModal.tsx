@@ -29,13 +29,10 @@ import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 export function AppRouteModal({
   label,
   actionsRef,
-  onEscapeBack,
   children,
 }: {
   label: string;
   actionsRef?: RefObject<DialogPrimitive.Root.Actions | null>;
-  /** Set while the page shows a detail view: Esc goes back a level instead of closing. */
-  onEscapeBack?: (() => void) | undefined;
   children: ReactNode;
 }) {
   const closeAppModal = useCloseAppModal();
@@ -68,11 +65,7 @@ export function AppRouteModal({
     () =>
       router.subscribe("onBeforeLoad", ({ pathChanged }) => {
         const focused = document.activeElement;
-        // Clearing a search target from the URL can fire after the next page has focused its filter.
-        if (
-          pathChanged &&
-          focused?.matches("input:not([data-settings-page-search]), textarea, [contenteditable]")
-        ) {
+        if (pathChanged && focused?.matches("input, textarea, [contenteditable]")) {
           blurFocusedWithin(popupRef.current);
         }
       }),
@@ -107,25 +100,6 @@ export function AppRouteModal({
           !popupRef.current?.contains(target)
         ) {
           return eventDetails.cancel();
-        }
-        if (
-          eventDetails.reason === "escape-key" &&
-          target instanceof HTMLInputElement &&
-          target.value === "" &&
-          target.getAttribute("role") === "searchbox"
-        ) {
-          eventDetails.cancel();
-          popupRef.current?.focus({ preventScroll: true });
-          return;
-        }
-        if (eventDetails.reason === "escape-key" && onEscapeBack) {
-          eventDetails.cancel();
-          eventDetails.event.preventDefault();
-          // The focused control unmounts with the detail view. Moving focus first also commits
-          // a commit-on-blur field.
-          popupRef.current?.focus();
-          onEscapeBack();
-          return;
         }
         // Closing unmounts a focused field without a blur, so commit-on-blur rows would
         // drop what was typed. Blur first so they commit.
@@ -186,7 +160,7 @@ export function AppRouteModal({
             aria-label={label}
             data-slot="dialog-popup"
             data-app-modal=""
-            className="relative flex size-full min-h-0 min-w-0 flex-col overflow-hidden bg-background max-sm:pt-(--app-modal-top-inset) max-sm:pb-safe text-foreground outline-none transition-[opacity,scale] duration-150 ease-out [-webkit-app-region:no-drag] data-ending-style:scale-[0.985] data-ending-style:opacity-0 data-starting-style:scale-[0.985] data-starting-style:opacity-0 sm:max-w-[80rem] sm:rounded-2xl sm:border sm:shadow-2xl/40"
+            className="relative flex size-full min-h-0 min-w-0 flex-col overflow-hidden bg-background max-sm:pt-(--app-modal-top-inset) max-sm:pb-safe text-foreground outline-none transition-[opacity,scale] duration-150 ease-out [-webkit-app-region:no-drag] data-ending-style:scale-[0.985] data-ending-style:opacity-0 data-starting-style:scale-[0.985] data-starting-style:opacity-0 sm:max-h-[60rem] sm:max-w-[80rem] sm:rounded-2xl sm:border sm:shadow-2xl/40"
           >
             {/* The emptied strip still moves the window, as the titlebar it replaces does. */}
             <div
@@ -207,7 +181,7 @@ function blurFocusedWithin(container: HTMLElement | null) {
   if (focused instanceof HTMLElement && container?.contains(focused)) focused.blur();
 }
 
-export function AppRouteModalClose({ escapeCloses = true }: { escapeCloses?: boolean }) {
+export function AppRouteModalClose() {
   const gt = useGT();
   return (
     <SharedTooltipTrigger
@@ -217,7 +191,11 @@ export function AppRouteModalClose({ escapeCloses = true }: { escapeCloses?: boo
           render={<Button size="icon-sm" variant="ghost" />}
         />
       }
-      label={<>{escapeCloses ? <T>Close (Esc)</T> : <T>Close</T>}</>}
+      label={
+        <>
+          <T>Close (Esc)</T>
+        </>
+      }
       side="bottom"
     >
       <XIcon />

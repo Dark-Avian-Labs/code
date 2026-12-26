@@ -1,10 +1,10 @@
-import {
-  CommandId,
-  ThreadId,
-  type PullRequestChecksState,
-  type PullRequestUnavailableError,
-  type PullRequestWatchUntil,
-} from "@t3tools/contracts";
+import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  PullRequestChecksState,
+  PullRequestUnavailableError,
+} from "@t3tools/contracts/pullRequest";
+import type { PullRequestWatchUntil } from "@t3tools/contracts/threadPullRequest";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -12,12 +12,14 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
+  namesPullRequest,
+  resolveBranchTarget,
   resolveTarget,
+  type PullRequestBranchHasNoneError,
   type PullRequestTarget,
   type PullRequestTargetError,
   type ResolvedTarget,
@@ -61,6 +63,7 @@ export class PullRequestWatchService extends Context.Service<
   {
     readonly setWatching: (input: {
       readonly threadId: ThreadId;
+      /** Default: the PR of the thread's branch. */
       readonly target: PullRequestTarget;
       readonly watching: boolean;
       readonly until?: PullRequestWatchUntil | undefined;
@@ -79,6 +82,7 @@ export class PullRequestWatchService extends Context.Service<
       | PullRequestWatchFromSubagentError
       | PullRequestWatchThreadNotFoundError
       | PullRequestTargetError
+      | PullRequestBranchHasNoneError
       | PullRequestUnavailableError
     >;
   }
@@ -93,38 +97,12 @@ const make = Effect.gen(function* () {
   let lastCall = 0;
   const inFlight = new Set<number>();
   const stoppedBy = new Map<string, number>();
-  // The last confirmed stop from this service per thread and pull request, the watch it ended,
-  // and the last call that had arrived when it committed, so a start that arrived after it does
-  // not take it for a later stop and a client stop is never credited to this service.
+  // Only a service stop that ended the exact watch a concurrent start saw can authorize its restart.
   const lastStop = new Map<
     string,
     { readonly call: number; readonly through: number; readonly endedStartedAt: string }
   >();
-  // Serialize check+dispatch per thread and pull request so a later stop cannot finish between
-  // a start's stoppedBy check and its dispatch.
-  const dispatchLocks = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
-  const withDispatchLock = <A, E, R>(
-    callKey: string,
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> =>
-    Effect.suspend(() => {
-      const lock = dispatchLocks.get(callKey) ?? {
-        semaphore: Semaphore.makeUnsafe(1),
-        users: 0,
-      };
-      dispatchLocks.set(callKey, lock);
-      lock.users += 1;
-      return lock.semaphore
-        .withPermits(1)(effect)
-        .pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              lock.users -= 1;
-              if (lock.users === 0) dispatchLocks.delete(callKey);
-            }),
-          ),
-        );
-    });
+  const dispatchLocks = yield* KeyedLock.make<string>();
 
   const requireThread = Effect.fn("PullRequestWatchService.requireThread")(function* (
     threadId: ThreadId,
@@ -146,21 +124,33 @@ const make = Effect.gen(function* () {
     readonly until?: PullRequestWatchUntil | undefined;
   }) {
     const { watching } = input;
-    const call = ++lastCall;
-    inFlight.add(call);
-    yield* Effect.addFinalizer(() =>
+    const call = yield* Effect.acquireRelease(
       Effect.sync(() => {
-        inFlight.delete(call);
-        const oldest = Math.min(...inFlight);
-        for (const [key, stop] of stoppedBy) if (stop < oldest) stoppedBy.delete(key);
-        for (const [key, stop] of lastStop) if (stop.through < oldest) lastStop.delete(key);
+        inFlight.add(++lastCall);
+        return lastCall;
       }),
+      (call) =>
+        Effect.sync(() => {
+          inFlight.delete(call);
+          const oldest = Math.min(...inFlight);
+          for (const [key, stop] of stoppedBy) if (stop < oldest) stoppedBy.delete(key);
+          for (const [key, stop] of lastStop) if (stop.through < oldest) lastStop.delete(key);
+        }),
     );
     const thread = yield* requireThread(input.threadId);
     const project = yield* pullRequests
       .addressedProject(thread.projectId)
       .pipe(Effect.mapError((cause) => new PullRequestWatchFailedError({ cause })));
-    const target = yield* resolveTarget(input.target, project);
+    const target = namesPullRequest(input.target)
+      ? yield* resolveTarget(input.target, project)
+      : yield* resolveBranchTarget(thread, project, (ref) =>
+          pullRequests.summary(ref).pipe(
+            Effect.catchTags({
+              PullRequestOperationError: (cause) =>
+                Effect.fail(new PullRequestWatchFailedError({ cause })),
+            }),
+          ),
+        );
     const visibleLinks = threadPullRequestsOf(thread).filter(
       (link) => link.source !== "stack-dismissed",
     );
@@ -189,8 +179,8 @@ const make = Effect.gen(function* () {
       wasWatching,
       state,
     });
-    // A closed or merged snapshot still gets a read below: the PR may have reopened, and a
-    // recreated repository reuses numbers while stored merged snapshots are never re-read.
+    // A closed snapshot still gets a read below, since the PR may have reopened.
+    if (watching && before?.snapshot?.state === "merged") return alreadyEnded("merged");
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
@@ -211,92 +201,82 @@ const make = Effect.gen(function* () {
             // Host and transport errors can recover while the watch is active.
             // A failed read leaves the seed to the link's last sync.
             PullRequestOperationError: () => Effect.undefined,
-            PullRequestUnavailableError: () => Effect.undefined,
           }),
         );
-      const ended =
-        read?.state === "merged" || read?.state === "closed"
-          ? read.state
-          : read === undefined &&
-              (before?.snapshot?.state === "merged" || before?.snapshot?.state === "closed")
-            ? before.snapshot.state
-            : undefined;
-      if (ended !== undefined) return alreadyEnded(ended);
+      if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
       checksStateAtStart = read?.checksState ?? undefined;
     }
     const uuid = yield* random.uuidV4().pipe(Effect.orDie);
-    return yield* withDispatchLock(
+    const update = Effect.gen(function* () {
+      if (watching && (stoppedBy.get(callKey) ?? 0) > call) {
+        checksStateAtStart = undefined;
+        return;
+      }
+      const stop = lastStop.get(callKey);
+      const expectedEndedWatch =
+        before?.watch !== undefined &&
+        stop !== undefined &&
+        stop.call < call &&
+        stop.through >= call &&
+        stop.endedStartedAt === before.watch.startedAt
+          ? before.watch.startedAt
+          : (before?.endedWatch?.startedAt ?? null);
+      const result = yield* engine
+        .dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
+          threadId: thread.id,
+          host: key.host,
+          repository: key.repository,
+          number: key.number,
+          watching,
+          ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
+          ...(watching && input.until !== undefined && { until: input.until }),
+          ...(watching && { expectedEndedWatch }),
+          ...(watching && checksPendingAtStart !== undefined
+            ? { checksPending: checksPendingAtStart }
+            : {}),
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause as Cause.Cause<never>)
+              : Effect.fail(new PullRequestWatchFailedError({ cause })),
+          ),
+        );
+      if (watching || result.replayed) return;
+      for (const { event } of result.storedEvents) {
+        if (event.type !== "thread.pull-request-synced") continue;
+        const link = watchedLink(event.payload);
+        if (link?.watch === undefined && link?.endedWatch) {
+          lastStop.set(callKey, {
+            call,
+            through: lastCall,
+            endedStartedAt: link.endedWatch.startedAt,
+          });
+        }
+      }
+    });
+    // A cancellation after commit must not lose the stop before a waiting start sees it.
+    const after = yield* dispatchLocks.withLock(
       callKey,
-      Effect.gen(function* () {
-        if (watching && (stoppedBy.get(callKey) ?? 0) > call) {
-          const current = yield* requireThread(thread.id);
-          return { ...target, watching: watchedLink(current)?.watch !== undefined, wasWatching };
-        }
-        // Clients stop watches without this service, so the engine refuses the start when the link
-        // was stopped since this call looked, unless by an earlier confirmed stop from this service.
-        const earlierStop = lastStop.get(callKey);
-        const expectedEndedWatch =
-          before?.watch !== undefined &&
-          earlierStop !== undefined &&
-          earlierStop.call < call &&
-          earlierStop.through >= call &&
-          earlierStop.endedStartedAt === before.watch.startedAt
-            ? before.watch.startedAt
-            : (before?.endedWatch?.startedAt ?? null);
-        const dispatchResult = yield* engine
-          .dispatch({
-            type: "thread.pull-request.watch",
-            commandId: CommandId.make(`server:mcp-pr-watch:${thread.id}:${uuid}`),
-            threadId: thread.id,
-            host: key.host,
-            repository: key.repository,
-            number: key.number,
-            watching,
-            ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
-            ...(watching && input.until !== undefined && { until: input.until }),
-            ...(watching && { expectedEndedWatch }),
-            ...(watching && checksPendingAtStart !== undefined
-              ? { checksPending: checksPendingAtStart }
-              : {}),
-          })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.failCause(cause as Cause.Cause<never>)
-                : Effect.fail(new PullRequestWatchFailedError({ cause })),
-            ),
-          );
-        const endedWatchStartedAt =
-          !watching && dispatchResult.replayed !== true
-            ? dispatchResult.storedEvents
-                .flatMap((stored) => {
-                  if (stored.event.type !== "thread.pull-request-synced") return [];
-                  const link = watchedLink(stored.event.payload);
-                  return link !== undefined && link.watch === undefined && link.endedWatch
-                    ? [link.endedWatch.startedAt]
-                    : [];
-                })
-                .at(0)
-            : undefined;
-        if (endedWatchStartedAt !== undefined) {
-          lastStop.set(callKey, { call, through: lastCall, endedStartedAt: endedWatchStartedAt });
-        }
-        const after = yield* requireThread(thread.id);
-        const now = yield* DateTime.now;
-        const snoozedUntil =
-          !watching && after.snoozedUntil != null && DateTime.isGreaterThan(after.snoozedUntil, now)
-            ? DateTime.formatIso(after.snoozedUntil)
-            : undefined;
-        return {
-          ...target,
-          watching: watchedLink(after)?.watch !== undefined,
-          wasWatching,
-          ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
-          ...(snoozedUntil !== undefined && { snoozedUntil }),
-        };
-      }),
+      (watching ? update : Effect.uninterruptible(update)).pipe(
+        Effect.andThen(requireThread(thread.id)),
+      ),
     );
+    const now = yield* DateTime.now;
+    const snoozedUntil =
+      !watching && after.snoozedUntil != null && DateTime.isGreaterThan(after.snoozedUntil, now)
+        ? DateTime.formatIso(after.snoozedUntil)
+        : undefined;
+    return {
+      ...target,
+      watching: watchedLink(after)?.watch !== undefined,
+      wasWatching,
+      ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
+      ...(snoozedUntil !== undefined && { snoozedUntil }),
+    };
   }, Effect.scoped);
 
   return PullRequestWatchService.of({ setWatching });

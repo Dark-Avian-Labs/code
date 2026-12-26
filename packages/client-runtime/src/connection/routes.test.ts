@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import { mSource } from "gt-i18n";
@@ -86,21 +86,19 @@ describe("connection routes", () => {
     expect(routeKeepsItsHost(RELAY)).toBe(false);
   });
 
-  it("takes large uploads only on loopback and Tailscale routes it reaches itself", () => {
+  it("takes large uploads on direct loopback, LAN and Tailscale routes", () => {
     const connection = (route: ConnectionRoute, httpBaseUrl: string) => ({
       target: route.target,
       httpBaseUrl,
     });
     const direct = (httpBaseUrl: string) => isDirectUploadConnection(connection(LAN, httpBaseUrl));
     expect(direct("http://127.0.0.1:3773/")).toBe(true);
-    expect(direct("http://t3.localhost:3773/")).toBe(true);
     expect(direct("https://desk.tail1234.ts.net/")).toBe(true);
     expect(direct("http://100.101.102.103:3773/")).toBe(true);
-    expect(direct("http://192.168.1.10:3773/")).toBe(false);
+    expect(direct("http://192.168.1.10:3773/")).toBe(true);
+    expect(direct("http://desk:3773/")).toBe(true);
     expect(direct("https://desk.example.com/")).toBe(false);
-    // A short MagicDNS name also resolves on a LAN, so only the server's view of the peer counts.
-    expect(direct("http://desk:3773/")).toBe(false);
-    expect(isDirectUploadConnection(connection(LAN, "http://desk:3773/"), true)).toBe(true);
+    expect(isDirectUploadConnection(connection(LAN, "https://desk.example.com/"), true)).toBe(true);
     // A relay's address says nothing about the path the bytes take.
     expect(isDirectUploadConnection(connection(RELAY, "http://127.0.0.1:3773/"), true)).toBe(false);
     expect(isDirectUploadConnection(null)).toBe(false);
@@ -129,12 +127,6 @@ describe("connection routes", () => {
   it("puts a newly paired route ahead of saved routes of the same kind", () => {
     const pasted = direct("lan-2", "http://192.168.1.11:3773/");
     expect(upsertRoute([LAN, TAILNET], pasted)).toEqual([pasted, LAN, TAILNET]);
-  });
-
-  it("prefers Tailscale HTTPS over HTTP regardless of which route is added first", () => {
-    const http = direct("tailnet-http", "http://desk.tail1234.ts.net:3773/");
-    expect(insertRoute([LAN, http, RELAY], TAILNET)).toEqual([LAN, TAILNET, http, RELAY]);
-    expect(insertRoute([LAN, TAILNET, RELAY], http)).toEqual([LAN, TAILNET, http, RELAY]);
   });
 });
 
@@ -235,8 +227,8 @@ describe("learned routes", () => {
       allowInsecure: true,
     });
     expect(ids(routes)).toEqual([
-      `learned:${ENVIRONMENT_ID}:https://desk.tail1234.ts.net@public`,
       `learned:${ENVIRONMENT_ID}:http://100.101.102.103:3773@public`,
+      `learned:${ENVIRONMENT_ID}:https://desk.tail1234.ts.net@public`,
       "public",
       "relay",
     ]);
@@ -272,17 +264,6 @@ describe("learned routes", () => {
       `learned:${ENVIRONMENT_ID}:http://10.0.0.42:3773@lan`,
       "relay",
     ]);
-
-    // A 100.64.0.0/10 address not confirmed as Tailscale is plain HTTP too.
-    const vpn = direct("vpn", "http://100.101.102.103:3773/");
-    const overVpn = mergeLearnedRoutes({
-      entry: entryWithRoutes(relayOnly, [vpn]),
-      activeRoute: vpn,
-      reported: [{ kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" }],
-      allowInsecure: true,
-    });
-    expect(ids(overVpn)).toEqual([`learned:${ENVIRONMENT_ID}:http://192.168.1.10:3773@vpn`, "vpn"]);
-    expect(sendsTokenInClear(overVpn!, overVpn![0]!)).toBe(false);
   });
 
   it("skips plain HTTP from an HTTPS page and never learns loopback", () => {
@@ -322,23 +303,6 @@ describe("learned routes", () => {
     })!;
     expect(ids(routesAfterRemoving(overLan, "lan"))).toEqual(["relay"]);
     expect(ids(routesAfterRemoving(overLan, "relay"))).toHaveLength(2);
-  });
-
-  it("learns an address again over the live token when the token it borrowed was re-paired", () => {
-    const tailnetOrigin = "https://desk.tail1234.ts.net";
-    const orphan = learned(`learned:${ENVIRONMENT_ID}:${tailnetOrigin}@lan`, `${tailnetOrigin}/`);
-    const repaired = direct("lan-again", "http://192.168.1.10:3773/");
-    const routes = mergeLearnedRoutes({
-      entry: entryWithRoutes(relayOnly, [repaired, orphan, RELAY]),
-      activeRoute: repaired,
-      reported: [{ kind: "tailnet", httpBaseUrl: `${tailnetOrigin}/` }],
-      allowInsecure: true,
-    });
-    expect(ids(routes)).toEqual([
-      "lan-again",
-      `learned:${ENVIRONMENT_ID}:${tailnetOrigin}@lan-again`,
-      "relay",
-    ]);
   });
 
   it("keeps pull request routing trust when a route is learned", () => {

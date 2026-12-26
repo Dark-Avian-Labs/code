@@ -1,6 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
-import { type ModelSelection, ProviderDriverKind } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { KiroSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -24,7 +25,6 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
-import { flattenSelectChoices } from "@t3tools/provider-acp/server/sessionConfig";
 import {
   ProviderAdapterDriverCreateError,
   type ProviderAdapterDriver,
@@ -177,7 +177,7 @@ export interface KiroAdapterOptions {
   ) => Effect.Effect<
     AcpSessionRuntime.AcpSessionRuntime["Service"],
     EffectAcpErrors.AcpError,
-    ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
+    ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   >;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly testHooks?: Parameters<typeof makeAcpAdapter>[0]["testHooks"];
@@ -205,11 +205,11 @@ const applyKiroModel = Effect.fn("KiroAdapter.applyKiroModel")(function* (
   // Before Kiro advertises `model` the session is new, so it already runs
   // Kiro's default, unless an agent switch just moved it to the agent's model.
   if (isDefault && modelOption?.type !== "select" && !agentSwitched) {
-    return;
+    return current;
   }
   const requested = isDefault ? yield* defaultModel : selected;
   if (requested === current) {
-    return;
+    return current;
   }
   yield* runtime.setConfigOption(modelOption?.id ?? KIRO_MODEL_CONFIG_ID, requested, {
     allowUnlistedValue: true,
@@ -217,53 +217,41 @@ const applyKiroModel = Effect.fn("KiroAdapter.applyKiroModel")(function* (
   return requested;
 });
 
-// Kiro 2.27.0 advertised the written model 40–90 ms after the write's result.
+/**
+ * Bound on waiting for Kiro to advertise the model T3 just wrote. Kiro 2.27.0
+ * sent it 40-90 ms after the write's result.
+ */
 const KIRO_MODEL_ADVERT_BOUND = "2 seconds";
 
 /**
  * Writes the thread's effort to Kiro's `effortLevel` once Kiro advertises the
- * option for the selected model, since Kiro resets effort on a model change.
- * A missing or rejected option keeps Kiro's level rather than failing the turn.
+ * written model, since Kiro ignores the option before then and resets it on a
+ * model change. Levels the model doesn't offer are not sent. A rejected write
+ * or no advert within the bound keeps Kiro's level rather than failing the turn.
  */
 const applyKiroEffort = Effect.fn("KiroAdapter.applyKiroEffort")(function* (
   runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
   modelSelection: ModelSelection,
-  writtenModel: string | undefined,
+  appliedModel: string | undefined,
 ) {
   const requested = getModelSelectionStringOptionValue(modelSelection, "reasoningEffort");
   if (requested === undefined) return;
-  const advertised =
-    writtenModel === undefined
-      ? Option.some(yield* runtime.getConfigOptions)
-      : yield* runtime.configOptionChanges.pipe(
-          Stream.filter((configOptions) => {
-            const modelOption = findKiroModelOption(configOptions);
-            if (modelOption?.type !== "select" || modelOption.currentValue !== writtenModel) {
-              return false;
-            }
-            if (
-              configOptions.some(
-                (option) => option.id === KIRO_EFFORT_CONFIG_ID && option.type === "select",
-              )
-            ) {
-              return true;
-            }
-            // Kiro 3.7.1 can acknowledge with just the model and no Kiro metadata.
-            // A settled reply with the same shape can also wait up to the existing bound.
-            const choices = flattenSelectChoices(modelOption.options);
-            const [choice] = choices;
-            return (
-              choices.length !== 1 ||
-              choice?.value !== writtenModel ||
-              choice._meta?.kiro !== undefined
-            );
-          }),
-          Stream.runHead,
-          Effect.timeoutOption(KIRO_MODEL_ADVERT_BOUND),
-          Effect.map(Option.flatten),
-        );
+  const advertised = yield* runtime.configOptionChanges.pipe(
+    Stream.filter((configOptions) => {
+      const modelOption = findKiroModelOption(configOptions);
+      return (
+        appliedModel === undefined ||
+        (modelOption?.type === "select" && modelOption.currentValue === appliedModel)
+      );
+    }),
+    Stream.runHead,
+    Effect.timeoutOption(KIRO_MODEL_ADVERT_BOUND),
+    Effect.map(Option.flatten),
+  );
   if (Option.isNone(advertised)) {
-    return yield* Effect.logWarning("Kiro did not advertise the model's reasoning effort");
+    return yield* Effect.logWarning("Kiro did not advertise the model's reasoning effort", {
+      waitedForWrittenModel: appliedModel !== undefined,
+    });
   }
   const effortOption = advertised.value.find((option) => option.id === KIRO_EFFORT_CONFIG_ID);
   if (effortOption?.type !== "select" || !selectValues(effortOption).includes(requested)) {
@@ -313,7 +301,7 @@ const applyKiroModelSelection =
       Effect.flatMap((agentSwitched) =>
         applyKiroModel(runtime, modelSelection, defaultModel, agentSwitched),
       ),
-      Effect.tap((writtenModel) => applyKiroEffort(runtime, modelSelection, writtenModel)),
+      Effect.tap((appliedModel) => applyKiroEffort(runtime, modelSelection, appliedModel)),
     );
 
 function selectValues(
@@ -575,6 +563,7 @@ export const makeKiroAdapter = Effect.fn("makeKiroAdapter")(function* (
     instanceId: options.instanceId,
     flavor: makeKiroAcpAdapterFlavor(options),
     selfInvocation: options.selfInvocation,
+    environment: options.environment,
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.testHooks === undefined ? {} : { testHooks: options.testHooks }),
   });

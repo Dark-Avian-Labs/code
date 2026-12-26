@@ -56,8 +56,8 @@ export function resolveServerBackedAppDisplayName(input: {
 }
 
 /**
- * Names the open thread: `project / thread`, with the app name appended so tools that
- * read the window title (time trackers, window switchers) can still attribute it to the app.
+ * Names the open thread: `project / thread` on desktop, where the OS already
+ * shows the app, with the app name appended in browser tabs.
  */
 export function resolveWindowTitle(input: {
   readonly appDisplayName: string;
@@ -65,6 +65,7 @@ export function resolveWindowTitle(input: {
   readonly threadTitle: string | null;
   /** The screen reader title: status, then thread, then project, since a screen reader reads from the start. */
   readonly screenReader?: { readonly threadStatus: string | null };
+  readonly desktop: boolean;
 }): string {
   const threadTitle = input.threadTitle?.trim() ?? "";
   const status = input.screenReader?.threadStatus;
@@ -80,5 +81,5 @@ export function resolveWindowTitle(input: {
         ? `${threadTitle} - ${projectTitle}`
         : `${projectTitle} / ${threadTitle}`;
   const title = status ? `${status}: ${context}` : context;
-  return `${title} - ${input.appDisplayName}`;
+  return input.desktop ? title : `${title} - ${input.appDisplayName}`;
 }

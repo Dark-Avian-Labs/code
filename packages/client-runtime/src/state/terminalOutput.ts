@@ -2,10 +2,10 @@ import {
   retainTerminalSnapshotHistory,
   skipTerminalSnapshotContinuation,
   TERMINAL_SEQUENCE_GROUND,
-  type TerminalSessionSnapshot,
   terminalSequenceEnd,
   terminalSequenceStateAfter,
-} from "@t3tools/contracts";
+  type TerminalSessionSnapshot,
+} from "@t3tools/contracts/terminal";
 
 export interface TerminalOutputChunk {
   readonly startOffset: number;
@@ -416,7 +416,7 @@ function clearOutput(
 /** Everything a fresh emulator replays: retained output from outside any control sequence. */
 export function terminalOutputReplay(output: TerminalOutputState): string {
   const text = output.chunks.map((chunk) => chunk.data).join("");
-  return skipTerminalSnapshotContinuation(output.sequenceState, text).data;
+  return text.slice(terminalSequenceEnd(output.sequenceState, text));
 }
 
 /** The output as plain text, for surfaces that do not interpret escape sequences. */
@@ -445,11 +445,14 @@ export function readTerminalOutputUpdate(
     cursor.offset < (firstChunk?.startOffset ?? output.nextOffset)
   ) {
     const text = output.chunks.map((chunk) => chunk.data).join("");
-    const replay = skipTerminalSnapshotContinuation(output.sequenceState, text);
+    const start = terminalSequenceEnd(output.sequenceState, text);
     return {
       type: "reset",
-      data: replay.data,
-      cursor: { ...position, sequenceState: replay.state },
+      data: text.slice(start),
+      cursor: {
+        ...position,
+        sequenceState: terminalSequenceStateAfter(output.sequenceState, text, 0, start),
+      },
     };
   }
 
@@ -464,12 +467,15 @@ export function readTerminalOutputUpdate(
     .slice(firstUnread)
     .map((chunk) => chunk.data.slice(Math.max(0, cursor.offset - chunk.startOffset)))
     .join("");
-  const unread = skipTerminalSnapshotContinuation(cursor.sequenceState, text);
-  const nextCursor = { ...position, sequenceState: unread.state };
-  if (unread.data.length === 0) {
+  const start = terminalSequenceEnd(cursor.sequenceState, text);
+  const nextCursor = {
+    ...position,
+    sequenceState: terminalSequenceStateAfter(cursor.sequenceState, text, 0, start),
+  };
+  if (start === text.length) {
     return { type: "none", cursor: nextCursor };
   }
-  return { type: "append", data: unread.data, cursor: nextCursor };
+  return { type: "append", data: text.slice(start), cursor: nextCursor };
 }
 
 export { appendOutput, clearOutput, resetOutput };

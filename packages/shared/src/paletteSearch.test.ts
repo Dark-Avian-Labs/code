@@ -103,12 +103,6 @@ describe("scoreThreadSearch", () => {
     ]);
     // Short tokens never match mid-word.
     expect(scoreThreadSearch("ci", thread("Decision log"), NOW)).toBeNull();
-    // Primary names match the trailing three or more digits of a number, not mid-number slices.
-    expect(scoreSearchTerms("120", ["33120"])?.ranges).toEqual([{ start: 2, end: 5 }]);
-    expect(scoreSearchTerms("120", ["33120-labs"])?.ranges).toEqual([{ start: 2, end: 5 }]);
-    expect(scoreSearchTerms("312", ["33120"])).toBeNull();
-    expect(scoreSearchTerms("20", ["33120"])).toBeNull();
-    expect(scoreSearchTerms("120", ["Other", "33120"])).toBeNull();
     // A vowel sign belongs to its letter, so "ताब" is inside "किताब", not a word of its own.
     expect(scoreThreadSearch(foldSearchQuery("ताब"), thread("किताब सूची"), NOW)).toBeNull();
   });
@@ -243,9 +237,9 @@ describe("scoreThreadSearch", () => {
     expect(
       rankTitles("t3code", [
         thread("Fix sidebar lag", { ...busy, projectTitle: "t3code", branch: "t3code/sidebar" }),
-        thread("T3 Code vs Gemini Token Volume", { projectTitle: "slophouse" }),
+        thread("DAL Code vs Gemini Token Volume", { projectTitle: "slophouse" }),
       ])[0],
-    ).toBe("T3 Code vs Gemini Token Volume");
+    ).toBe("DAL Code vs Gemini Token Volume");
   });
 
   it("matches pull request numbers, branches, and projects with every token somewhere", () => {
@@ -811,12 +805,17 @@ describe("findSearchTokenRanges", () => {
     ]);
   });
 
-  it("keeps a word's trailing decomposed accent inside its highlight", () => {
-    expect(findSearchTokenRanges("Le Cafe\u0301 ouvert", "cafe")).toEqual([{ start: 3, end: 8 }]);
+  it("highlights touching hits as one run, and keeps them apart only when asked", () => {
+    const text = "שלוםעולם";
+    expect(findSearchTokenRanges(text, "שלום עולם")).toEqual([{ start: 0, end: 8 }]);
+    expect(findSearchTokenRanges(text, "שלום עולם", true)).toEqual([
+      { start: 0, end: 4 },
+      { start: 4, end: 8 },
+    ]);
   });
 
-  it("keeps a decomposed kana voicing mark inside a joined-word highlight", () => {
-    expect(findSearchTokenRanges("ハ\u309Aン", "パン")).toEqual([{ start: 0, end: 3 }]);
+  it("keeps a word's trailing decomposed accent inside its highlight", () => {
+    expect(findSearchTokenRanges("Le Cafe\u0301 ouvert", "cafe")).toEqual([{ start: 3, end: 8 }]);
   });
 
   it("widens a highlight that ends inside a grapheme to the whole grapheme", () => {
@@ -878,6 +877,7 @@ describe("scoreMessageMatch", () => {
       ["changed files", '"file"', null],
       ["Open किताबें", '"open किताब"', null],
       ["Open शक्\u200Dति", '"open शक्"', null],
+      ["フ\u309aロ テスト", '"プロ テスト"', { quality: 1.25, offset: 0 }],
     ] as const) {
       expect(scoreMessageMatch(text, query), `${query} in ${text}`).toEqual(expected);
     }

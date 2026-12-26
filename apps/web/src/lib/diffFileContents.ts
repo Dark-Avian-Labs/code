@@ -4,17 +4,19 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   PullRequestDiffFileContentsInput,
   PullRequestDiffFileContentsResult,
   PullRequestRef,
+} from "@t3tools/contracts/pullRequest";
+import type {
   ReviewDiffFileContentsInput,
   ReviewDiffFileContentsResult,
   ReviewDiffPreviewSourceKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/review";
 
-import { resolveFileDiffPath } from "./diffRendering";
+import { GIT_IGNORED_WHITESPACE, resolveFileDiffPath } from "./diffRendering";
 
 interface GitDiffFileContentsSource {
   readonly environmentId: EnvironmentId;
@@ -59,7 +61,9 @@ function sameLine(patchLine: string | undefined, fileLine: string | undefined): 
   return (
     patchLine !== undefined &&
     fileLine !== undefined &&
-    (patchLine === fileLine || patchLine.replace(/\s/g, "") === fileLine.replace(/\s/g, ""))
+    (patchLine === fileLine ||
+      patchLine.replace(GIT_IGNORED_WHITESPACE, "") ===
+        fileLine.replace(GIT_IGNORED_WHITESPACE, ""))
   );
 }
 
@@ -71,69 +75,44 @@ function hunkSideMatches(
   patchLines: ReadonlyArray<string>,
   patchIndex: number,
   fileLines: ReadonlyArray<string>,
-  fileIndex: number,
+  start: number,
   count: number,
 ): boolean {
+  const fileIndex = hunkSideEnd(start, count) - count;
   for (let offset = 0; offset < count; offset++) {
     if (!sameLine(patchLines[patchIndex + offset], fileLines[fileIndex + offset])) return false;
   }
   return true;
 }
 
-function unchangedRangeMatches(
-  oldLines: ReadonlyArray<string>,
-  oldStart: number,
-  oldEnd: number,
-  newLines: ReadonlyArray<string>,
-  newStart: number,
-  newEnd: number,
-): boolean {
-  if (oldEnd - oldStart !== newEnd - newStart) return false;
-  return hunkSideMatches(oldLines, oldStart, newLines, newStart, oldEnd - oldStart);
-}
-
-// Pierre hydrates a partial patch by trusting its hunk positions and shows the lines
-// around hunks as unchanged context, so both must still hold for the loaded contents.
+// Pierre hydrates a partial patch by trusting its hunk positions, so contents that
+// changed since the patch was computed make it render corrupt hunks or throw.
 function reproducesPatch(fileDiff: FileDiffMetadata, oldContents: string, newContents: string) {
-  if (fileDiff.hunks.length === 0) return true;
+  const lastHunk = fileDiff.hunks.at(-1);
+  if (lastHunk === undefined) return true;
   const oldLines = splitLines(oldContents);
   const newLines = splitLines(newContents);
-  let oldIndex = 0;
-  let newIndex = 0;
-  for (const hunk of fileDiff.hunks) {
-    const oldEnd = hunkSideEnd(hunk.deletionStart, hunk.deletionCount);
-    const newEnd = hunkSideEnd(hunk.additionStart, hunk.additionCount);
-    const oldStart = oldEnd - hunk.deletionCount;
-    const newStart = newEnd - hunk.additionCount;
-    if (
-      !unchangedRangeMatches(oldLines, oldIndex, oldStart, newLines, newIndex, newStart) ||
-      !hunkSideMatches(
+  const hunksMatch = fileDiff.hunks.every(
+    (hunk) =>
+      hunkSideMatches(
         fileDiff.deletionLines,
         hunk.deletionLineIndex,
         oldLines,
-        oldStart,
+        hunk.deletionStart,
         hunk.deletionCount,
-      ) ||
-      !hunkSideMatches(
+      ) &&
+      hunkSideMatches(
         fileDiff.additionLines,
         hunk.additionLineIndex,
         newLines,
-        newStart,
+        hunk.additionStart,
         hunk.additionCount,
-      )
-    ) {
-      return false;
-    }
-    oldIndex = oldEnd;
-    newIndex = newEnd;
-  }
-  return unchangedRangeMatches(
-    oldLines,
-    oldIndex,
-    oldLines.length,
-    newLines,
-    newIndex,
-    newLines.length,
+      ),
+  );
+  return (
+    hunksMatch &&
+    oldLines.length - hunkSideEnd(lastHunk.deletionStart, lastHunk.deletionCount) ===
+      newLines.length - hunkSideEnd(lastHunk.additionStart, lastHunk.additionCount)
   );
 }
 

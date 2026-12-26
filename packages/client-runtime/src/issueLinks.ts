@@ -1,17 +1,16 @@
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
   IssueTrackerKind,
   issueTrackerBindingScopes,
   type IssueRef,
   type IssueTrackerConnectionList,
-  type RepositoryIdentity,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
 import {
   LINEAR_HOST,
   LINEAR_KIND,
   parseLinearIssueUrl,
 } from "@t3tools/issue-tracker-linear/shared/issueUrl";
 
-import { isIssueScopeAlias } from "@t3tools/source-control-core/shared/definition";
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";
 
@@ -174,25 +173,12 @@ export function resolveIssueLinkTarget<Project extends LinkProject>(input: {
   );
   const onAuthority = onHost.filter((candidate) => candidate.binding.host === authority);
   const bound = onAuthority.length > 0 ? onAuthority : onHost;
-  // The container under another of the host's names; it owns the link but lends to no other.
-  const aliased = input.projects.flatMap((project) =>
-    projectIssueBindings(project)
-      .filter(
-        (binding) =>
-          binding.tracker === definition.kind &&
-          binding.host !== link.host &&
-          binding.host !== authority &&
-          isIssueScopeAlias(definition, link, binding),
-      )
-      .map((binding) => ({ project, binding })),
-  );
   const preferFirst = (candidates: typeof bound) =>
     candidates.find((candidate) => candidate.project.id === input.preferredProjectId) ??
     candidates[0];
   const own =
     preferFirst(bound.filter((candidate) => candidate.binding.scope === link.scope)) ??
-    preferFirst(bound.filter((candidate) => candidate.binding.scope === link.scopeAlias)) ??
-    preferFirst(aliased);
+    preferFirst(bound.filter((candidate) => candidate.binding.scope === link.scopeAlias));
   const lender = own ?? preferFirst(bound);
   if (lender === undefined) return null;
   return {

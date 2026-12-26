@@ -1,16 +1,12 @@
-import {
-  CommandId,
-  type EnvironmentId,
-  type ModelSelection,
-  type ScopedThreadRef,
-  type ThreadId,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-} from "@t3tools/contracts";
+import { CommandId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   wasBootstrapThreadDeleted,
   wasBootstrapThreadNotCreated,
 } from "@t3tools/client-runtime/errors";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { type M, getMessages, msg, plural, part } from "gt-react";
 import {
   squashAtomCommandFailure,
@@ -32,8 +28,6 @@ import {
   type ComposerThreadTarget,
   terminalContextDedupKey,
   useComposerDraftStore,
-  resolveComposerDraftKey,
-  revokeUnownedComposerImageUrls,
   DraftId,
 } from "../../composerDraftStore";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
@@ -51,10 +45,15 @@ import {
 } from "../ChatView.logic";
 import { readPreparedConnection } from "../../state/session";
 import { recallComposerMessage } from "./composerPromptHistory";
+import { restoreDraftAttachments } from "./restoreDraftAttachments";
 import {
   asKnownContextRecord,
   fileContextReference,
   imageContextReference,
+  isResponseContextRecord,
+  previewAnnotationContextId,
+  previewAnnotationContextReference,
+  previewAnnotationFromRecord,
   reviewCommentContextId,
   reviewCommentContextReference,
   reviewCommentFromRecord,
@@ -211,13 +210,9 @@ export async function rewindToMessage(input: {
 > {
   const m = await getMessages();
   const { message, environmentId, draftTarget } = input;
-  const images: ComposerImageAttachment[] = [];
   try {
     if (input.composerHasPendingAttachments) {
       throw new Error(m(msg("Wait for attachments to finish preparing before rewinding.")));
-    }
-    if (!resolveComposerDraftKey(useComposerDraftStore.getState(), draftTarget)) {
-      throw new Error(m(msg("Failed to revert thread state.")));
     }
     const connection = readPreparedConnection(environmentId);
     if (!connection) throw new Error(m(msg("The environment is not connected.")));
@@ -273,11 +268,35 @@ export async function rewindToMessage(input: {
         ),
       });
     }
+    const records = message.context?.records ?? [];
+    // Page annotations go back as drafts; the store replaces by id, so a held id gets a fresh one.
+    const heldAnnotations = store.getComposerDraft(draftTarget)?.previewAnnotations ?? [];
+    const annotationChips = new Map<string, string>();
+    const annotationIdByScreenshot = new Map<string, string>();
+    const previewAnnotations = records.flatMap((candidate) => {
+      const record = asKnownContextRecord(candidate);
+      if (record?.kind !== "preview-annotation") return [];
+      const imported = previewAnnotationFromRecord(record);
+      const restored = heldAnnotations.some((entry) => entry.id === imported.id)
+        ? { ...imported, id: randomUUID() }
+        : imported;
+      annotationChips.set(
+        record.contextId,
+        formatInlineContextReference(previewAnnotationContextReference(restored)),
+      );
+      const screenshot = records.find((entry) => entry.contextId === record.screenshotContextId);
+      if (screenshot && "attachmentId" in screenshot) {
+        annotationIdByScreenshot.set(screenshot.attachmentId, restored.id);
+      }
+      return [restored];
+    });
+    const images: ComposerImageAttachment[] = [];
     const restoredFiles: ComposerFileAttachment[] = [];
     const chipsByAttachmentId = new Map<string, string>();
     files.forEach((file, index) => {
       const attachment = {
-        id: randomUUID(),
+        // An annotation finds its screenshot by sharing its id.
+        id: annotationIdByScreenshot.get(message.attachments?.[index]?.id ?? "") ?? randomUUID(),
         name: file.name,
         mimeType: file.type,
         sizeBytes: file.size,
@@ -301,15 +320,16 @@ export async function rewindToMessage(input: {
       if (original) chipsByAttachmentId.set(original.id, formatInlineContextReference(reference));
     });
     // The sent text names attachments by their old chip ids; point those chips at the copies.
-    const attachmentChips = new Map(
-      (message.context?.records ?? []).flatMap((record) => {
+    const attachmentChips = new Map([
+      ...annotationChips,
+      ...records.flatMap((record) => {
         const chip =
           (record.kind === "image" || record.kind === "file") && "attachmentId" in record
             ? chipsByAttachmentId.get(record.attachmentId)
             : undefined;
         return chip === undefined ? [] : [[record.contextId, chip] as const];
       }),
-    );
+    ]);
     // Terminal excerpts go back as drafts; one the draft already holds keeps its chip.
     const heldTerminalContexts = store.getComposerDraft(draftTarget)?.terminalContexts ?? [];
     const terminalContexts: TerminalContextDraft[] = [];
@@ -376,12 +396,22 @@ export async function rewindToMessage(input: {
         store.addReviewComment(draftTarget, comment, { appendReference: false });
       }
     }
+    for (const annotation of previewAnnotations) {
+      if (restoredPrompt.includes(previewAnnotationContextId(annotation.id))) {
+        store.addPreviewAnnotation(draftTarget, annotation, { appendReference: false });
+      }
+    }
+    // The reply shows above the composer, not in the text. One picked since then wins.
+    const reply = records
+      .filter(isResponseContextRecord)
+      .find((record) => message.text.includes(record.contextId));
+    if (reply && !store.getComposerDraft(draftTarget)?.replyTo) {
+      store.setReplyTo(draftTarget, reply);
+    }
     store.addImages(draftTarget, images, { allowDuplicates: true });
-    images.length = 0;
     store.addFiles(draftTarget, restoredFiles, { allowDuplicates: true });
     return { error: null, prompt: nextPrompt };
   } catch (error) {
-    revokeUnownedComposerImageUrls(images);
     return {
       error: error instanceof Error ? error.message : m(msg("Failed to revert thread state.")),
     };
@@ -414,8 +444,7 @@ export function restoreComposerDraft(
     current?.prompt.trim() ? `${current.prompt}\n\n${snapshot.draftText}` : snapshot.draftText,
   );
   store.setReplyTo(draftTarget, current?.replyTo ?? snapshot.replyTo);
-  store.addImages(draftTarget, images);
-  store.addFiles(draftTarget, snapshot.files);
+  restoreDraftAttachments(draftTarget, images, snapshot.files);
   store.setTerminalContexts(
     draftTarget,
     withRestored(current?.terminalContexts, snapshot.terminalContexts, (context) => context.id),

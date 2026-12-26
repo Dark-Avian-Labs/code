@@ -2,10 +2,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthStandardClientScopes,
-  type AuthCreatePairingCredentialInput,
-  EnvironmentHttpApi,
   MCP_PEER_LINK_SOFTWARE_ID,
-} from "@t3tools/contracts";
+  type AuthCreatePairingCredentialInput,
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -29,6 +30,8 @@ import * as McpOAuth from "./McpOAuth.ts";
 import * as McpOAuthHttp from "./mcpOAuthHttp.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as AuthHttp from "./http.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 class AuthTestApi extends HttpApi.make("environment")
@@ -200,22 +203,6 @@ it.effect("derives discovery metadata from the origin the client reached", () =>
         revocation_endpoint: `${ORIGIN}/oauth/mcp/revoke`,
         code_challenge_methods_supported: ["S256"],
       });
-
-      const proxied = {
-        host: "127.0.0.1:3773",
-        "x-forwarded-proto": "https",
-        "x-forwarded-host": "box.example.ts.net",
-      };
-      expect(
-        yield* json<unknown>(
-          yield* handler(at("/.well-known/oauth-protected-resource/mcp", { headers: proxied })),
-        ),
-      ).toMatchObject({ resource: `${ORIGIN}/mcp`, authorization_servers: [ORIGIN] });
-      expect(
-        yield* json<unknown>(
-          yield* handler(at("/.well-known/oauth-authorization-server", { headers: proxied })),
-        ),
-      ).toMatchObject({ issuer: ORIGIN, authorization_endpoint: `${ORIGIN}/oauth/mcp/authorize` });
     }),
   ),
 );
@@ -298,16 +285,6 @@ it.effect("registers loopback and https clients and never redirects for an unver
       const registered = yield* register(handler);
       expect(registered.status).toBe(201);
       const { client_id: clientId } = (yield* json<unknown>(registered)) as { client_id: string };
-
-      const peer = yield* handler(
-        at("/oauth/mcp/register", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: encodeJson({ software_id: MCP_PEER_LINK_SOFTWARE_ID, redirect_uris: [REDIRECT] }),
-        }),
-      );
-      expect(peer.status).toBe(201);
-      expect(yield* json<unknown>(peer)).toMatchObject({ software_id: MCP_PEER_LINK_SOFTWARE_ID });
 
       const forged = yield* handler(
         at(
@@ -547,70 +524,6 @@ it.effect("issues no session for a sign-in approved before all other sessions we
       expect((yield* auth.listSessions()).map((session) => session.sessionId)).toEqual([
         owner.sessionId,
       ]);
-    }),
-  ),
-);
-
-it.effect("answers a missing, empty or repeated grant_type with invalid_request", () =>
-  withRoutes((handler) =>
-    Effect.gen(function* () {
-      const bodies = [
-        "",
-        "grant_type=",
-        "grant_type=authorization_code&grant_type=authorization_code",
-      ];
-      const observed = yield* Effect.forEach(bodies, (body) =>
-        handler(
-          at("/oauth/mcp/token", {
-            method: "POST",
-            headers: { "content-type": "application/x-www-form-urlencoded" },
-            body,
-          }),
-        ).pipe(
-          Effect.flatMap((response) =>
-            Effect.promise(async () => {
-              const text = await response.text();
-              return {
-                body,
-                status: response.status,
-                cacheControl: response.headers.get("cache-control"),
-                error: text ? (JSON.parse(text) as { error?: string }).error : undefined,
-              };
-            }),
-          ),
-        ),
-      );
-      expect(observed).toEqual(
-        bodies.map((body) => ({
-          body,
-          status: 400,
-          cacheControl: "no-store",
-          error: "invalid_request",
-        })),
-      );
-    }),
-  ),
-);
-
-it.live("answers a failed Basic client authentication with 401 and a Basic challenge", () =>
-  withRoutes((handler) =>
-    Effect.gen(function* () {
-      const request = form({
-        grant_type: "authorization_code",
-        code: "synthetic",
-        redirect_uri: REDIRECT,
-        client_id: "unknown",
-        code_verifier: verifier,
-      });
-      const response = yield* handler(
-        at("/oauth/mcp/token", {
-          ...request,
-          headers: { ...request.headers, authorization: `Basic ${btoa("unknown:synthetic")}` },
-        }),
-      );
-      expect(yield* json<unknown>(response)).toMatchObject({ error: "invalid_client" });
-      expect(response.status).toBe(401);
-      expect(response.headers.get("www-authenticate")).toMatch(/^Basic\b/);
     }),
   ),
 );
@@ -992,3 +905,61 @@ it("matches loopback redirects on everything but the port, and https redirects e
   expect(matches("https://bot.example/cb", "https://bot.example/cb?x=1")).toBe(false);
   expect(matches("https://bot.example/cb", "https://evil.example/cb")).toBe(false);
 });
+
+it.effect(
+  "gives outside clients thread links that do not need T3 Connect when a policy turns it off",
+  () => {
+    const layerPolicy = ManagedPolicy.layerTest({
+      schemaVersion: 1,
+      organization: "Example",
+      limits: { connect: false },
+    });
+    const layerAuth = EnvironmentAuth.layer.pipe(
+      Layer.provide(layerPolicy),
+      Layer.provide(Sqlite.layerMemory),
+      Layer.provideMerge(ServerSecretStore.layer),
+      Layer.provideMerge(ServerEnvironment.layerIdentity),
+      Layer.provide(layerConfig),
+    );
+    const layerSettings = Layer.unwrap(
+      ManagedPolicy.ManagedPolicy.pipe(
+        Effect.map((policy) => ServerSettings.layerTest({}, policy.summary)),
+      ),
+    ).pipe(Layer.provide(layerPolicy));
+    return Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const authenticator = yield* McpHttpServer.McpClientAuthenticator;
+      const client = yield* auth.issueMcpClientSession({
+        label: "Script",
+        access: "full-access",
+        peerLink: false,
+        client: { deviceType: "bot" },
+      });
+      const scope = yield* authenticator.authenticate(
+        HttpServerRequest.fromWeb(
+          new Request("http://127.0.0.1:39123/mcp", {
+            headers: { authorization: `Bearer ${client.token}` },
+          }),
+        ),
+      );
+      expect(scope).toBeDefined();
+      const link = McpInvocationContext.threadLinkFor(scope!, ThreadId.make("thread-1"));
+      expect(link.startsWith("https://app.t3.codes/")).toBe(false);
+    }).pipe(
+      Effect.provide(
+        McpOAuth.layerMcpClientAuthenticator.pipe(
+          Layer.provideMerge(layerAuth),
+          Layer.provideMerge(layerPolicy),
+          Layer.provideMerge(layerSettings),
+          Layer.provideMerge(
+            Layer.succeed(ServerEnvironment.ServerEnvironment, {
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("environment-1")),
+              getDescriptor: Effect.die("unused"),
+            }),
+          ),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    );
+  },
+);

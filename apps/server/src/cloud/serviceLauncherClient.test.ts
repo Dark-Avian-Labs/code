@@ -10,8 +10,9 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import { TestClock } from "effect/testing";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as DatabaseMigrationProgress from "../persistence/DatabaseMigrationProgress.ts";
@@ -110,8 +111,7 @@ it.effect.each([
       };
       const host = new FakeLauncherProcess({ protocol, childVersion: "1.1.0", update: pending });
       host.env["HOME"] = root;
-      // The launcher reloads the user manager after commit, so oomd's watch must already be mirrored
-      // and an older unit's ManagedOOMPreference=avoid already overridden.
+      // The launcher reloads the user manager after commit, so oomd's watch must already be mirrored.
       const bin = path.join(root, "bin");
       const calls = path.join(root, "systemctl-calls");
       yield* fs.makeDirectory(bin);
@@ -124,7 +124,6 @@ it.effect.each([
           "  *ControlGroup*) echo /user.slice/user-1000.slice/user@1000.service ;;",
           "  *ManagedOOMMemoryPressureLimit*) echo 0 ;;",
           "  *ManagedOOMMemoryPressure\\ *) echo kill ;;",
-          "  *show*ManagedOOMPreference*) echo avoid ;;",
           "esac",
           "",
         ].join("\n"),
@@ -147,9 +146,6 @@ it.effect.each([
       // Nothing runs systemctl after "prepared", so the log is what ran before it.
       expect(yield* fs.readFileString(calls)).toContain(
         "--user set-property --runtime -- -.slice ManagedOOMMemoryPressure=kill",
-      );
-      expect(yield* fs.readFileString(calls)).toContain(
-        "--user set-property --runtime -- t3code.service ManagedOOMPreference=none",
       );
       expect(host.sent).toEqual([{ type: "prepared", updateId: "update-1" }]);
       assert.equal(yield* fs.readLink(installed), exe("1.0.0"));

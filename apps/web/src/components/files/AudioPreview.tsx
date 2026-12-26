@@ -81,7 +81,10 @@ function StandardAudioPreview(props: AudioPreviewProps) {
         onLoadedMetadata={() => {
           if (revision !== null && loadedSource === null) setLoadedSource({ src, revision });
         }}
-        onPlay={() => setPlaying(true)}
+        onPlay={(event) => {
+          pauseOtherAudio(event.currentTarget);
+          setPlaying(true);
+        }}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
         onError={() => {
@@ -94,11 +97,20 @@ function StandardAudioPreview(props: AudioPreviewProps) {
   );
 }
 
+let playingAudio: HTMLAudioElement | null = null;
+
+// A module variable, not a document listener: a popped-out thread plays in its own document.
+function pauseOtherAudio(audio: HTMLAudioElement) {
+  if (playingAudio !== audio) playingAudio?.pause();
+  playingAudio = audio;
+}
+
 // Removing an audio element pauses it but leaves its download open.
 // React can reattach the ref in the same commit, so check once the commit has finished.
 function cancelDetachedAudio(audio: HTMLAudioElement) {
   queueMicrotask(() => {
     if (audio.isConnected) return;
+    if (playingAudio === audio) playingAudio = null;
     audio.removeAttribute("src");
     audio.load();
   });
@@ -167,7 +179,10 @@ function AudioChip(props: AudioPreviewProps) {
           setDuration(Number.isFinite(value) ? value : 0);
         }}
         onTimeUpdate={(event) => setElapsed(event.currentTarget.currentTime)}
-        onPlay={() => setPlayingSrc(src)}
+        onPlay={(event) => {
+          pauseOtherAudio(event.currentTarget);
+          setPlayingSrc(src);
+        }}
         onPause={() => setPlayingSrc(null)}
         onEnded={() => setPlayingSrc(null)}
         onError={() => {
@@ -247,6 +262,17 @@ function AudioChip(props: AudioPreviewProps) {
             value={position}
             disabled={!ready}
             className="absolute inset-0 m-0 w-full cursor-pointer opacity-0"
+            onKeyDown={(event) => {
+              const player = audio.current;
+              if (!player || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+                return;
+              const delta = event.key === "ArrowRight" ? 5 : event.key === "ArrowLeft" ? -5 : 0;
+              if (!delta) return;
+              event.preventDefault();
+              // Step from the shown position: a finished recording shows its start.
+              player.currentTime = Math.max(0, Math.min(total, position + delta));
+              setElapsed(player.currentTime);
+            }}
             onChange={(event) => {
               if (!audio.current) return;
               audio.current.currentTime = event.target.valueAsNumber;
@@ -321,6 +347,7 @@ function AudioChip(props: AudioPreviewProps) {
         {open ? (
           <button
             type="button"
+            dir="ltr"
             className="block max-w-full cursor-pointer truncate rounded-sm text-left focus-visible:outline-2 focus-visible:outline-foreground"
             onClick={open}
             aria-label={
@@ -335,27 +362,16 @@ function AudioChip(props: AudioPreviewProps) {
           middleTruncateAttachmentName(props.name)
         )}
       </ContextChipLabel>
-      <span
-        dir="ltr"
-        className="grid shrink-0 self-baseline text-right text-3xs tabular-nums text-current"
-      >
-        {/* Reserves the widest playing readout so starting playback does not resize the bubble. */}
-        {!props.failed && !loading && duration > 0 ? (
-          <span aria-hidden className="invisible col-start-1 row-start-1">
-            {`${audioTime(duration)} / ${audioTime(duration)}`}
-          </span>
-        ) : null}
-        <span className="col-start-1 row-start-1">
-          {props.failed
-            ? gt`Unavailable`
-            : loading
-              ? "..."
-              : duration > 0
-                ? elapsed > 0 || playing
-                  ? `${audioTime(elapsed)} / ${audioTime(duration)}`
-                  : audioTime(duration)
-                : audioTime(elapsed)}
-        </span>
+      <span dir="ltr" className="shrink-0 self-baseline text-3xs text-current">
+        {props.failed
+          ? gt`Unavailable`
+          : loading
+            ? "..."
+            : duration > 0
+              ? elapsed > 0 || playing
+                ? `${audioTime(elapsed)} / ${audioTime(duration)}`
+                : audioTime(duration)
+              : audioTime(elapsed)}
       </span>
       {player}
     </ContextChip>

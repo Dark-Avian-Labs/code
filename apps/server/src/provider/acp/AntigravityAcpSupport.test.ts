@@ -1,15 +1,12 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { describe, expect, it } from "@effect/vitest";
-import { ANTIGRAVITY_DEFAULT_MODEL, type ChatAttachment } from "@t3tools/contracts";
-import { encodeSpeechWav } from "@t3tools/shared/speech";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -45,23 +42,21 @@ function makeModelRuntime(
   failure?: EffectAcpErrors.AcpError,
 ) {
   const selections: string[] = [];
-  const setModel = Effect.fn("AntigravityAcpSupportTest.setModel")(function* (model: string) {
-    if (failure) return yield* failure;
-    selections.push(model);
-  });
-  // oxlint-disable-next-line eslint/require-yield -- a fake of an effectful runtime method that only records the call; Effect.fn keeps the same traced shape as setModel above
   const setConfigOption = Effect.fn("AntigravityAcpSupportTest.setConfigOption")(function* (
     configId: string,
     value: string | boolean,
-    options?: { readonly allowUnlistedValue?: boolean },
+    options?: { readonly allowUnlistedValue?: boolean; readonly resendCurrentValue?: boolean },
   ) {
+    const current = configOptions.find((option) => option.id === configId)?.currentValue;
+    if (current === value && options?.resendCurrentValue !== true) return { configOptions };
     selections.push(
       `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
     );
+    if (failure) return yield* failure;
     return { configOptions };
   });
   return {
-    runtime: { getConfigOptions: Effect.succeed(configOptions), setModel, setConfigOption },
+    runtime: { getConfigOptions: Effect.succeed(configOptions), setConfigOption },
     selections,
   };
 }
@@ -151,20 +146,15 @@ describe("Antigravity Auto", () => {
     expect(antigravitySessionMode("auto", modeState)).toBe(expected);
   });
 
-  const sessionOffering = (...ids: ReadonlyArray<string>) => ({
-    modeState: { currentModeId: "default", availableModes: ids.map((id) => ({ id, name: id })) },
-  });
-  const autoSession = sessionOffering("default", "auto");
-
   it.each(["execute"] as const)("asks about the %s requests agy's Auto sends", (kind) => {
     const request = {
       sessionId: "session-1",
       toolCall: { toolCallId: "call-1", title: "Tool call", kind },
       options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
     } satisfies EffectAcpSchema.RequestPermissionRequest;
-    expect(
-      antigravityPermissionDisposition({ runtimeMode: "auto", cwd: null }, request, autoSession),
-    ).toBe("ask");
+    expect(antigravityPermissionDisposition({ runtimeMode: "auto", cwd: null }, request)).toBe(
+      "ask",
+    );
   });
 
   it.each([{ type: "readOnly" }, { type: "workspaceWrite", writableRoots: [] }])(
@@ -184,7 +174,6 @@ describe("Antigravity Auto", () => {
         antigravityPermissionDisposition(
           { runtimeMode: "auto", cwd: "/workspace", sandboxPolicy },
           request,
-          autoSession,
         ),
       ).toBe("deny");
     },
@@ -213,27 +202,16 @@ describe("Antigravity Auto", () => {
           Arguments: { name: "preview_status", arguments: {} },
         }),
       ]) {
-        expect(antigravityPermissionDisposition(policy, t3Call, autoSession)).toBe("allow");
+        expect(antigravityPermissionDisposition(policy, t3Call)).toBe("allow");
         expect(
-          antigravityPermissionDisposition(
-            { ...policy, approvalPolicy: "on-request" },
-            t3Call,
-            autoSession,
-          ),
+          antigravityPermissionDisposition({ ...policy, approvalPolicy: "on-request" }, t3Call),
         ).toBe("ask");
         expect(
           antigravityPermissionDisposition(
             { ...policy, sandboxPolicy: { type: "readOnly" } },
             t3Call,
-            autoSession,
           ),
         ).toBe("deny");
-        // Auto-accept edits never reaches agy, so only Auto depends on what the session offers.
-        for (const session of [sessionOffering("default"), { modeState: undefined }]) {
-          expect(antigravityPermissionDisposition(policy, t3Call, session)).toBe(
-            runtimeMode === "auto" ? "ask" : "allow",
-          );
-        }
       }
       for (const otherCall of [
         // Names no server, so another MCP server's tool of the same name looks identical.
@@ -263,51 +241,10 @@ describe("Antigravity Auto", () => {
         // call_mcp_tool is titled for the tool it calls.
         request("MCP Tool create_issue", { ServerName: "t3-code", ToolName: "delegate_task" }),
       ]) {
-        expect(antigravityPermissionDisposition(policy, otherCall, autoSession)).toBe("ask");
+        expect(antigravityPermissionDisposition(policy, otherCall)).toBe("ask");
       }
     },
   );
-
-  it("allows T3 read-only MCP tools in Supervised and still asks before writes", () => {
-    const policy = { runtimeMode: "approval-required" as const, cwd: "/workspace" };
-    const request = (
-      title: string,
-      rawInput?: Record<string, unknown>,
-    ): EffectAcpSchema.RequestPermissionRequest => ({
-      sessionId: "session-1",
-      toolCall: { toolCallId: "call-1", title, kind: "execute", rawInput },
-      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
-    });
-    expect(
-      antigravityPermissionDisposition(
-        policy,
-        request("Run mcp_t3-code_t3_thread_list?"),
-        autoSession,
-      ),
-    ).toBe("allow");
-    for (const call of [
-      request("MCP Tool tool_search", { ServerName: "t3-code", ToolName: "tool_search" }),
-      request("MCP Tool t3_submit_output", { ServerName: "t3-code", ToolName: "t3_submit_output" }),
-      request("MCP Tool tool_call", {
-        ServerName: "t3-code",
-        ToolName: "tool_call",
-        Arguments: { name: "t3_submit_output", arguments: {} },
-      }),
-      request("Run mcp_t3-code_t3_submit_output?"),
-    ]) {
-      expect(antigravityPermissionDisposition(policy, call, autoSession)).toBe("allow");
-    }
-    for (const call of [
-      request("MCP Tool delegate_task", { ServerName: "t3-code", ToolName: "delegate_task" }),
-      request("MCP Tool tool_call", {
-        ServerName: "t3-code",
-        ToolName: "tool_call",
-        Arguments: { name: "t3_thread_send", arguments: {} },
-      }),
-    ]) {
-      expect(antigravityPermissionDisposition(policy, call, autoSession)).toBe("ask");
-    }
-  });
 });
 
 describe("applyAntigravityAcpModelSelection", () => {
@@ -321,7 +258,7 @@ describe("applyAntigravityAcpModelSelection", () => {
       });
 
       expect(model).toBe("gemini-saved");
-      expect(selections).toEqual(["gemini-saved"]);
+      expect(selections).toEqual(["model=gemini-saved"]);
     }),
   );
 
@@ -351,7 +288,16 @@ describe("applyAntigravityAcpModelSelection", () => {
         mapError: (cause) => cause,
       });
       expect(model).toBe("gemini-saved");
-      expect(selections).toEqual(["gemini-saved"]);
+      expect(selections).toEqual(["model=gemini-saved"]);
+
+      const { runtime: advertised, selections: advertisedSelections } = makeModelRuntime();
+      yield* applyAntigravityAcpModelSelection({
+        runtime: advertised,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+        defaultModel: "gemini-default",
+        mapError: (cause) => cause,
+      });
+      expect(advertisedSelections).toEqual(["model=gemini-default"]);
 
       const { runtime: other, selections: otherSelections } = makeModelRuntime();
       const fallback = yield* applyAntigravityAcpModelSelection({
@@ -372,28 +318,42 @@ describe("applyAntigravityAcpModelSelection", () => {
         mapError: (cause) => cause,
       });
       expect(family).toBe("gemini-saved");
-      expect(legacySelections).toEqual(["gemini-saved"]);
+      expect(legacySelections).toEqual(["model=gemini-saved"]);
     }),
   );
 
-  it.effect.each(["gemini-removed"])(
-    "rejects unavailable or non-native model ID %s without selecting a fallback",
-    (model) =>
-      Effect.gen(function* () {
-        const { runtime, selections } = makeModelRuntime();
-        const error = yield* applyAntigravityAcpModelSelection({
-          runtime,
-          model,
-          mapError: (cause) => cause,
-        }).pipe(Effect.flip);
+  it.effect("lets the agent decide on a model the live session does not list", () =>
+    Effect.gen(function* () {
+      // The agent reports an accepted model as current without adding it to the session's list.
+      const { runtime, selections } = makeModelRuntime([
+        { ...modelConfig, currentValue: "gemini-added-later" },
+      ]);
+      const model = yield* applyAntigravityAcpModelSelection({
+        runtime,
+        model: "gemini-added-later",
+        mapError: (cause) => cause,
+      });
 
-        expect(error).toMatchObject({
-          _tag: "AcpRequestError",
-          code: -32602,
-          errorMessage: expect.stringContaining(`'${model}' is unavailable`),
-        });
-        expect(selections).toEqual([]);
-      }),
+      expect(model).toBe("gemini-added-later");
+      expect(selections).toEqual(["model=gemini-added-later (unlisted)"]);
+    }),
+  );
+
+  it.effect("reports the agent's refusal of an unlisted model without selecting a fallback", () =>
+    Effect.gen(function* () {
+      const refusal = EffectAcpErrors.AcpRequestError.invalidParams(
+        "Unknown model ID: gemini-removed",
+      );
+      const { runtime, selections } = makeModelRuntime([modelConfig], refusal);
+      const error = yield* applyAntigravityAcpModelSelection({
+        runtime,
+        model: "gemini-removed",
+        mapError: (cause) => cause,
+      }).pipe(Effect.flip);
+
+      expect(error).toBe(refusal);
+      expect(selections).toEqual(["model=gemini-removed (unlisted)"]);
+    }),
   );
 });
 
@@ -419,14 +379,6 @@ const pdfAttachment = {
   name: "report.pdf",
   mimeType: "application/pdf",
   sizeBytes: 1,
-} satisfies ChatAttachment;
-
-const voiceAttachment = {
-  type: "file",
-  id: "thread-00000000-0000-4000-8000-000000000004-wav",
-  name: "recording-1700000000000.wav",
-  mimeType: "audio/wav",
-  sizeBytes: 32_044,
 } satisfies ChatAttachment;
 
 const makeAttachmentFixture = Effect.fn("AntigravityAcpSupportTest.makeAttachmentFixture")(
@@ -526,78 +478,6 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       });
 
       expect(prompt).toEqual([{ type: "text", text: "Inspect the pasted text only as needed." }]);
-    }),
-  );
-
-  it.effect("sends a smaller MP3 for composer voice recordings and preserves the WAV on disk", () =>
-    Effect.gen(function* () {
-      const fixture = yield* makeAttachmentFixture();
-      const samples = Float32Array.from({ length: 16_000 }, (_, i) =>
-        Math.sin((2 * Math.PI * 440 * i) / 16_000),
-      );
-      const wav = Buffer.from(encodeSpeechWav(samples));
-      const upload = yield* fixture.write(voiceAttachment, wav);
-      const prompt = yield* buildAntigravityPrompt({
-        input: "",
-        attachments: [voiceAttachment],
-        resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { audio: true },
-        model: "gemini-4-neon",
-      });
-
-      expect(prompt).toHaveLength(1);
-      const audio = prompt[0];
-      if (audio?.type !== "audio") throw new Error("Expected an audio block.");
-      expect(audio.mimeType).toBe("audio/mpeg");
-      const mp3 = Buffer.from(audio.data, "base64");
-      expect(mp3.length).toBeGreaterThan(0);
-      expect(mp3[0]).toBe(0xff);
-      expect(mp3[1]! & 0xe0).toBe(0xe0);
-      expect(mp3.length).toBeLessThan(wav.length / 2);
-      expect(Buffer.from(yield* fixture.fs.readFile(upload.filePath))).toEqual(wav);
-    }),
-  );
-
-  it.effect("preserves non-voice WAVs and voice-named WAVs with a different sample rate", () =>
-    Effect.gen(function* () {
-      const fixture = yield* makeAttachmentFixture();
-      const sample = { ...voiceAttachment, id: "sample-wav", name: "sample.wav" };
-      const wav = Buffer.from(encodeSpeechWav(new Float32Array(16_000)));
-      const otherRate = Buffer.from(wav);
-      otherRate.writeUInt32LE(24_000, 24);
-      otherRate.writeUInt32LE(48_000, 28);
-      yield* fixture.write(sample, wav);
-      yield* fixture.write(voiceAttachment, otherRate);
-      const prompt = yield* buildAntigravityPrompt({
-        input: "",
-        attachments: [sample, voiceAttachment],
-        resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { audio: true },
-        model: "gemini-4-neon",
-      });
-
-      expect(prompt).toEqual([
-        { type: "audio", data: wav.toString("base64"), mimeType: "audio/wav" },
-        { type: "audio", data: otherRate.toString("base64"), mimeType: "audio/wav" },
-      ]);
-    }),
-  );
-
-  it.effect("keeps audio path-only when the model is unknown", () =>
-    Effect.gen(function* () {
-      const fixture = yield* makeAttachmentFixture();
-      const wav = Buffer.from(encodeSpeechWav(new Float32Array(16_000)));
-      const upload = yield* fixture.write(voiceAttachment, wav);
-      const input = `Listen to ${upload.filePath}`;
-      const prompt = yield* buildAntigravityPrompt({
-        input,
-        attachments: [voiceAttachment],
-        resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { audio: true },
-        model: undefined,
-      });
-
-      expect(prompt).toEqual([{ type: "text", text: input }]);
     }),
   );
 
@@ -743,44 +623,22 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
     }),
   );
 
-  // A missing upload is refused for good; another read failure may clear on retry.
-  it.effect.each([
-    { reason: undefined, code: -32602 },
-    { reason: "PermissionDenied", code: -32603 },
-  ] as const)(
-    "reports an unreadable upload instead of sending only the remaining text: $reason",
-    ({ reason, code }) =>
-      Effect.gen(function* () {
-        const fixture = yield* makeAttachmentFixture();
-        const error = yield* buildAntigravityPrompt({
-          input: "Read this image.",
-          attachments: [imageAttachment],
-          resolveAttachmentPath: fixture.resolve,
-          promptCapabilities: { image: true, audio: true, embeddedContext: true },
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fixture.fs,
-            stat: (filePath) =>
-              reason === undefined
-                ? fixture.fs.stat(filePath)
-                : Effect.fail(
-                    PlatformError.systemError({
-                      _tag: reason,
-                      module: "FileSystem",
-                      method: "stat",
-                      pathOrDescriptor: filePath,
-                    }),
-                  ),
-          }),
-          Effect.flip,
-        );
+  it.effect("reports a missing upload instead of sending only the remaining text", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const error = yield* buildAntigravityPrompt({
+        input: "Read this image.",
+        attachments: [imageAttachment],
+        resolveAttachmentPath: fixture.resolve,
+        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+      }).pipe(Effect.flip);
 
-        expect(error).toMatchObject({
-          _tag: "AcpRequestError",
-          code,
-          errorMessage: "Could not read attachment 'screen.png'.",
-        });
-      }),
+      expect(error).toMatchObject({
+        _tag: "AcpRequestError",
+        code: -32602,
+        errorMessage: "Could not read attachment 'screen.png'.",
+      });
+    }),
   );
 });
 
@@ -803,11 +661,6 @@ describe("readAntigravityProfileMcpNames", () => {
       yield* addPlugin("on", { name: "on" });
       yield* addPlugin("shipoff", { name: "shipoff", disabled: true });
       yield* addPlugin("nomanifest");
-      yield* addPlugin("useroff", { name: "useroff" });
-      yield* fs.writeFileString(
-        path.join(profile, "config", "config.json"),
-        JSON.stringify({ plugins: { on: { enabled: null }, useroff: { enabled: false } } }),
-      );
 
       expect(yield* readAntigravityProfileMcpNames(profile)).toEqual(["on_srv"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -858,8 +711,7 @@ describe("readAntigravityProfileMcpNames", () => {
           ["t3-code", "other"],
           ["t3-code", "other"],
         ]);
-        expect(runtime.profileMcpNames).toEqual(new Set(["echoes"]));
-      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("polls profile MCP early before settling to 250ms", () =>

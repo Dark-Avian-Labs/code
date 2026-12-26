@@ -1,4 +1,4 @@
-import { normalizeGitRemoteUrl, parseGitRemoteRepository } from "@t3tools/shared/git";
+import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import { definition } from "../shared/definition.ts";
@@ -30,10 +30,6 @@ export function selectGitHubBaseRepository(input: {
   const host = input.host.toLowerCase();
   const repositories = new Map<string, { readonly owner: string; readonly name: string }>();
   for (const remote of parseFetchRemotes(input.remotes)) {
-    // A userless SCP remote (`github.com:me/web`) has no host for parseGitRemoteHost, but gh reads one.
-    if (parseGitRemoteRepository(remote.url) === null && parseGitRemoteHost(remote.url) === null) {
-      continue;
-    }
     const [normalizedHost, owner, name, ...rest] = normalizeGitRemoteUrl(remote.url).split("/");
     const remoteHost =
       normalizedHost && isSshRemoteUrl(remote.url)
@@ -125,6 +121,17 @@ export function parseGitHubRepositorySelector(
       return null;
     }
   }
+  const scp = /^[^-@/\\:\s][^/\\:\s]*@([^@:/\s]+):(.+)$/.exec(trimmed);
+  if (scp !== null) {
+    const sshHost = scp[1]!.toLowerCase();
+    // Hostname characters plus `_`, which SSH aliases such as `github.com-work_user` use.
+    if (!/^[a-z0-9._-]+$/.test(sshHost)) return null;
+    // A GitHub Enterprise host can't be recognised by name; trust it when it is the configured one.
+    const host =
+      gitHubApiHostForRemote(trimmed) ?? (sshHost === defaultHost.toLowerCase() ? sshHost : null);
+    const [owner, name, ...rest] = withoutGitSuffix(scp[2]!).split("/").filter(Boolean);
+    return host !== null && owner && name && rest.length === 0 ? { host, owner, name } : null;
+  }
   const parts = withoutGitSuffix(trimmed).split("/").filter(Boolean);
   if (parts.length === 2) return { host: defaultHost, owner: parts[0]!, name: parts[1]! };
   const host = parts[0]?.toLowerCase();
@@ -162,7 +169,6 @@ export function parsePullRequestReference(
 const GITHUB_DOT_COM_SSH_ALIAS = /^github\.com-[a-z0-9_-]+$/u;
 
 function apiHostForSshAlias(host: string): string | null | undefined {
-  if (host === "ssh.github.com") return "github.com";
   if (!host.includes(".")) return host.includes("github") ? "github.com" : null;
   return GITHUB_DOT_COM_SSH_ALIAS.test(host) ? "github.com" : undefined;
 }

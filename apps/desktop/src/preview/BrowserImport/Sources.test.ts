@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeSqlite from "node:sqlite";
 
 import type { BrowserImportPathContext } from "./Sources.ts";
@@ -21,15 +21,6 @@ import {
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 const helium = BROWSER_IMPORT_SOURCES.find((source) => source.id === "helium")!;
-
-describe("BROWSER_IMPORT_SOURCES", () => {
-  it("reads Edge's Linux cookie key under Chromium's application name", () => {
-    assert.strictEqual(
-      BROWSER_IMPORT_SOURCES.find((source) => source.id === "edge")?.linuxSecretApplication,
-      "chromium",
-    );
-  });
-});
 
 const withSourceHome = Effect.fnUntraced(function* () {
   const fileSystem = yield* FileSystem.FileSystem;

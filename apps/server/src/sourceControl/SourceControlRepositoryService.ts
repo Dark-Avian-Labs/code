@@ -7,15 +7,14 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
+import { GitCommandError, type GitCommandFailureReason } from "@t3tools/contracts/git";
 import {
-  GitCommandError,
   SourceControlProviderError,
   SourceControlRepositoryError,
-  type GitCommandFailureReason,
+  SourceControlProviderKind,
   type SourceControlCloneRepositoryInput,
   type SourceControlCloneRepositoryResult,
   type SourceControlCloneProtocol,
-  SourceControlProviderKind,
   type SourceControlPublishHostInput,
   type SourceControlPublishHostResult,
   type SourceControlPublishRepositoryInput,
@@ -23,7 +22,7 @@ import {
   type SourceControlRepositoryCloneUrls,
   type SourceControlRepositoryInfo,
   type SourceControlRepositoryLookupInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sourceControl";
 
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -39,11 +38,7 @@ import * as SourceControlProvider from "@t3tools/source-control-core/server/Sour
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import { sourceControlDefinitions } from "./sourceControlDefinitions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import {
-  cloneUrlForProtocol,
-  cloneUrlProtocol,
-  cloneUrlRepositoryPath,
-} from "@t3tools/shared/cloneUrl";
+import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
@@ -78,19 +73,12 @@ export interface SourceControlPreparedClone {
   readonly remoteUrl: string;
   readonly cloneUrl: string;
   readonly repository: SourceControlRepositoryInfo | null;
-  /**
-   * Where a refused SSH clone is retried, or null when it must not be. Run only after a refusal:
-   * it may ask the forge, which a clone that SSH accepts never needs.
-   */
-  readonly httpsFallbackUrl: Effect.Effect<string | null>;
 }
 
 export interface SourceControlCloneOptions {
   readonly onProgress?: (line: GitCloneProgressLine) => Effect.Effect<void>;
   /** Overrides the default clone budget; `null` disables the deadline. */
   readonly timeoutMs?: number | null;
-  /** The fallback of an earlier `prepareClone`, for a clone that is given only its `cloneUrl`. */
-  readonly httpsFallbackUrl?: Effect.Effect<string | null>;
 }
 
 // Older/mobile synchronous RPCs need deadlines; tracked clones use progress and Cancel instead.
@@ -192,48 +180,28 @@ function publishPushFailureDetail(input: {
   }
 }
 
-function cloneFailureDetail(
-  cloneUrl: string,
-  stderrTail: ReadonlyArray<string>,
-  cause: unknown,
-): string {
-  const detail =
-    stderrTail.length > 0 ? stderrTail.join(" ") : "The repository could not be cloned.";
-  const url = URL.parse(cloneUrl);
-  if (
-    !isGitCommandError(cause) ||
-    cause.reason !== "authentication_failed" ||
-    !detail.includes("terminal prompts disabled") ||
-    url === null ||
-    (url.protocol !== "https:" && url.protocol !== "http:")
-  ) {
-    return detail;
-  }
-  return `${detail} Git has no credentials for ${url.host} and DAL Code cannot prompt for them. Set up a Git credential helper for ${url.host} on the server (your host's CLI may offer one), or clone with the SSH URL and an SSH key, then retry.`;
-}
+type CloneFallback =
+  | { readonly protocol: "https"; readonly url: string }
+  | { readonly protocol: "ssh"; readonly url: string };
 
-function httpsFallbackUrl(
-  input: SourceControlCloneRepositoryInput,
-  cloneUrl: string,
-  repository: SourceControlRepositoryInfo | null,
-): string | null {
-  if (input.protocol === "ssh" || cloneUrlProtocol(cloneUrl) !== "ssh") return null;
-  if (repository?.sshUrl === cloneUrl) return repository.url;
-  return cloneUrlForProtocol(cloneUrl, "https");
-}
-
-/** A forge's default host can hold another repository at the same path. */
-function namesRepository(forge: SourceControlRepositoryInfo, remoteUrl: string): boolean {
-  const key = (url: string) => cloneUrlRepositoryPath(url)?.toLowerCase() ?? null;
-  const wanted = key(remoteUrl);
-  return wanted !== null && (key(forge.url) === wanted || key(forge.sshUrl) === wanted);
-}
-
-function sshFallbackUrl(
+/**
+ * SSH rejection can be retried over HTTPS when the host's credential helper is available,
+ * and a GitHub HTTPS authentication failure can be retried over SSH. Explicit protocol
+ * requests and embedded URL credentials must not fall back; unknown URL shapes must not be guessed.
+ */
+function fallbackClone(
   input: SourceControlCloneRepositoryInput,
   prepared: SourceControlPreparedClone,
-): string | null {
+): CloneFallback | null {
   const protocol = cloneUrlProtocol(prepared.cloneUrl);
+  if (protocol === "ssh") {
+    if (input.protocol === "ssh") return null;
+    const url =
+      prepared.repository?.sshUrl === prepared.cloneUrl
+        ? prepared.repository.url
+        : cloneUrlForProtocol(prepared.cloneUrl, "https");
+    return url === null || url === prepared.cloneUrl ? null : { protocol: "https", url };
+  }
   if (
     protocol === "https" &&
     input.protocol !== "https" &&
@@ -242,7 +210,7 @@ function sshFallbackUrl(
     sourceControlDefinitions.recognizeRemote(prepared.cloneUrl)?.kind === "github"
   ) {
     const url = cloneUrlForProtocol(prepared.cloneUrl, "ssh");
-    return url === null || url === prepared.cloneUrl ? null : url;
+    return url === null || url === prepared.cloneUrl ? null : { protocol: "ssh", url };
   }
   return null;
 }
@@ -254,12 +222,19 @@ const isSshRejection = (error: SourceControlRepositoryError) =>
 const isHttpsAuthRejection = (error: SourceControlRepositoryError) =>
   isGitCommandError(error.cause) && error.cause.reason === "authentication_failed";
 
+function isRetryableFallbackError(
+  fallback: CloneFallback,
+  error: SourceControlRepositoryError,
+): boolean {
+  return fallback.protocol === "https" ? isSshRejection(error) : isHttpsAuthRejection(error);
+}
+
 function fallbackFailureDetail(
-  protocol: "https" | "ssh",
+  fallback: CloneFallback,
   primaryError: SourceControlRepositoryError,
   fallbackError: SourceControlRepositoryError,
 ): string {
-  if (protocol === "https") {
+  if (fallback.protocol === "https") {
     return `${primaryError.detail} Cloning over HTTPS instead also failed: ${fallbackError.detail}`;
   }
   const primaryDetail = /[.!?]$/.test(primaryError.detail)
@@ -382,25 +357,6 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  /**
-   * A clone URL rewritten from another machine's remote loses the forge's scheme and port, so this
-   * host's forge login is asked for the real ones. Null without a login that knows the repository.
-   */
-  const forgeRepository = Effect.fn("SourceControlRepositoryService.forgeRepository")(function* (
-    input: SourceControlCloneRepositoryInput,
-    httpsUrl: string,
-    cwd: string,
-  ) {
-    if (!input.provider || input.provider === "unknown") return null;
-    // Every forge reads the host from an HTTP(S) URL; none reads it from an SCP-style remote.
-    const forge = yield* lookupRepository({
-      provider: input.provider,
-      repository: httpsUrl,
-      cwd,
-    }).pipe(Effect.orElseSucceed(() => null));
-    return forge && namesRepository(forge, httpsUrl) ? forge : null;
-  });
-
   const prepareClone = Effect.fn("SourceControlRepositoryService.prepareClone")(function* (
     input: SourceControlCloneRepositoryInput,
   ) {
@@ -418,16 +374,6 @@ export const make = Effect.gen(function* () {
       });
       remoteUrl = selectRemoteUrl(repository, input.protocol);
       provider = input.provider;
-    } else if (
-      remoteUrl &&
-      input.protocol === "https" &&
-      cloneUrlProtocol(remoteUrl) === "https" &&
-      // The forge's URL would drop credentials the caller put in this one.
-      redactRemoteUrl(remoteUrl) === remoteUrl
-    ) {
-      remoteUrl =
-        (yield* forgeRepository(input, remoteUrl, preparedDestination.parentPath))?.url ??
-        remoteUrl;
     }
 
     if (!remoteUrl) {
@@ -443,14 +389,6 @@ export const make = Effect.gen(function* () {
       remoteUrl: redactRemoteUrl(remoteUrl),
       cloneUrl: remoteUrl,
       repository,
-      httpsFallbackUrl: Effect.suspend(() => {
-        const rewritten = httpsFallbackUrl(input, remoteUrl, repository);
-        return rewritten === null || repository !== null
-          ? Effect.succeed(rewritten)
-          : forgeRepository(input, rewritten, preparedDestination.parentPath).pipe(
-              Effect.map((forge) => forge?.url ?? rewritten),
-            );
-      }),
     } satisfies SourceControlPreparedClone;
   });
 
@@ -507,11 +445,8 @@ export const make = Effect.gen(function* () {
         if (stderrTail.length > 4) stderrTail.shift();
       });
     };
-    // Git rejects uppercase http/https/ssh schemes (looking up `git-remote-<SCHEME>`) and misreads
-    // `@` in a pathless URL's query as userinfo, echoing its suffix as the host.
-    const normalizedCloneUrl = cloneUrl
-      .replace(/^(https?|ssh):\/\//i, (_match, scheme: string) => `${scheme.toLowerCase()}://`)
-      .replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)\?/i, "$1/?");
+    // Git misreads @ in a pathless URL's query as userinfo and echoes its suffix as the host.
+    const normalizedCloneUrl = cloneUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)\?/i, "$1/?");
     const provider = input.provider ?? SourceControlProviderKind.make("unknown");
     const timeoutMs = options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs;
     const clone = git
@@ -534,7 +469,10 @@ export const make = Effect.gen(function* () {
             new SourceControlRepositoryError({
               operation: "cloneRepository",
               provider,
-              detail: cloneFailureDetail(normalizedCloneUrl, stderrTail, cause),
+              detail:
+                stderrTail.length > 0
+                  ? stderrTail.join(" ")
+                  : "The repository could not be cloned.",
               cause,
             }),
         ),
@@ -570,53 +508,36 @@ export const make = Effect.gen(function* () {
     options?: SourceControlCloneOptions,
   ) {
     const prepared = yield* prepareClone(input);
-    const httpsFallback = options?.httpsFallbackUrl ?? prepared.httpsFallbackUrl;
-    const sshUrl = sshFallbackUrl(input, prepared);
+    const fallback = fallbackClone(input, prepared);
     const primary = runClone(input, prepared.destinationPath, prepared.cloneUrl, options).pipe(
       Effect.as(prepared.remoteUrl),
     );
-    const remoteUrl = yield* cloneUrlProtocol(prepared.cloneUrl) === "ssh" &&
-    input.protocol !== "ssh"
-      ? primary.pipe(
-          Effect.catchIf(isSshRejection, (sshError) =>
-            httpsFallback.pipe(
-              Effect.flatMap((httpsUrl) =>
-                httpsUrl === null
-                  ? Effect.fail(sshError)
-                  : runClone(input, prepared.destinationPath, httpsUrl, options, CLONE_ENV).pipe(
-                      Effect.as(redactRemoteUrl(httpsUrl)),
-                      Effect.mapError(
-                        (httpsError) =>
-                          new SourceControlRepositoryError({
-                            operation: "cloneRepository",
-                            provider: sshError.provider,
-                            detail: fallbackFailureDetail("https", sshError, httpsError),
-                            cause: httpsError.cause,
-                          }),
-                      ),
-                    ),
-              ),
-            ),
-          ),
-        )
-      : sshUrl === null
-        ? primary
-        : primary.pipe(
-            Effect.catchIf(isHttpsAuthRejection, (primaryError) =>
-              runClone(input, prepared.destinationPath, sshUrl, options, SSH_FALLBACK_ENV).pipe(
-                Effect.as(redactRemoteUrl(sshUrl)),
+    const remoteUrl = yield* fallback === null
+      ? primary
+      : primary.pipe(
+          Effect.catchIf(
+            (error) => isRetryableFallbackError(fallback, error),
+            (primaryError) =>
+              runClone(
+                input,
+                prepared.destinationPath,
+                fallback.url,
+                options,
+                fallback.protocol === "ssh" ? SSH_FALLBACK_ENV : CLONE_ENV,
+              ).pipe(
+                Effect.as(redactRemoteUrl(fallback.url)),
                 Effect.mapError(
                   (fallbackError) =>
                     new SourceControlRepositoryError({
                       operation: "cloneRepository",
                       provider: primaryError.provider,
-                      detail: fallbackFailureDetail("ssh", primaryError, fallbackError),
+                      detail: fallbackFailureDetail(fallback, primaryError, fallbackError),
                       cause: fallbackError.cause,
                     }),
                 ),
               ),
-            ),
-          );
+          ),
+        );
 
     // A ref list read while the clone ran saw an unborn HEAD and no refs.
     yield* git.invalidateRefs(prepared.destinationPath);
@@ -671,15 +592,6 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  // Repositories publish created whose push has not succeeded yet, so a retry can finish it.
-  const createdRepositories = new Map<
-    string,
-    {
-      readonly visibility: SourceControlPublishRepositoryInput["visibility"];
-      readonly urls: SourceControlRepositoryCloneUrls;
-    }
-  >();
-
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(
     function* (input: SourceControlPublishRepositoryInput) {
       const providerKind = yield* ensureConcreteProvider({
@@ -687,61 +599,18 @@ export const make = Effect.gen(function* () {
         provider: input.provider,
       });
       const provider = yield* providers.get(providerKind);
-      const repository = input.repository.trim();
-      const preferredRemoteName = input.remoteName?.trim() || "origin";
-      const createdKey = `${providerKind}\0${input.cwd}\0${repository}\0${input.expectedHost ?? ""}`;
-      // A retry after a failed first push resumes only into a repository this server created for
-      // the same request, host, and visibility, and only while the remote still points at it.
-      const useCreatedRepository = Effect.fn(
-        "SourceControlRepositoryService.publishRepository.useCreatedRepository",
-      )(
-        function* (createError: SourceControlProviderError) {
-          const created = createdRepositories.get(createdKey);
-          if (created === undefined || created.visibility !== input.visibility) {
-            return yield* createError;
-          }
-          const remote = yield* git.execute({
-            operation: "SourceControlRepositoryService.publishRepository.existingRemote",
-            cwd: input.cwd,
-            args: ["remote", "get-url", "--", preferredRemoteName],
-          });
-          const remoteKey = sourceControlDefinitions.repositoryKeyFromRemote(remote.stdout.trim());
-          if (remoteKey !== sourceControlDefinitions.repositoryKeyFromRemote(created.urls.url)) {
-            return yield* createError;
-          }
-          return { urls: created.urls, resumedRemoteUrl: remote.stdout.trim() };
-        },
-        (effect, createError) => Effect.mapError(effect, () => createError),
-      );
-      const { urls, resumedRemoteUrl } = yield* provider
-        .createRepository({
-          cwd: input.cwd,
-          repository,
-          visibility: input.visibility,
-          ...(input.expectedHost ? { expectedHost: input.expectedHost } : {}),
-        })
-        .pipe(
-          Effect.map((urls) => {
-            createdRepositories.set(createdKey, { visibility: input.visibility, urls });
-            return { urls, resumedRemoteUrl: null };
-          }),
-          Effect.catch(useCreatedRepository),
-        );
+      const urls = yield* provider.createRepository({
+        cwd: input.cwd,
+        repository: input.repository.trim(),
+        visibility: input.visibility,
+        ...(input.expectedHost ? { expectedHost: input.expectedHost } : {}),
+      });
       const remoteUrl = selectRemoteUrl(urls, input.protocol);
       const remoteName = yield* git.ensureRemote({
         cwd: input.cwd,
-        preferredName: preferredRemoteName,
+        preferredName: input.remoteName?.trim() || "origin",
         url: remoteUrl,
       });
-      // ensureRemote keeps the matching remote's URL; a retry choosing a protocol must apply it.
-      const explicitProtocol = input.protocol === "ssh" || input.protocol === "https";
-      if (explicitProtocol && resumedRemoteUrl !== null && resumedRemoteUrl !== remoteUrl) {
-        yield* git.execute({
-          operation: "SourceControlRepositoryService.publishRepository.applyProtocol",
-          cwd: input.cwd,
-          args: ["remote", "set-url", remoteName, remoteUrl],
-        });
-      }
 
       // Empty repos cannot push HEAD; report partial success because the remote already exists.
       const hasCommits = yield* git
@@ -803,7 +672,6 @@ export const make = Effect.gen(function* () {
               ),
         ),
       );
-      createdRepositories.delete(createdKey);
 
       return {
         repository: toRepositoryInfo(providerKind, urls),

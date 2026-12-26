@@ -1,11 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectCloneSnapshot } from "@t3tools/contracts/projectClone";
 import {
-  type ProjectCloneSnapshot,
-  ProjectId,
   type SourceControlCloneProtocol,
   SourceControlProviderKind,
   SourceControlRepositoryError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sourceControl";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -40,7 +40,6 @@ function makeRepositoryService(
           remoteUrl: input.remoteUrl ?? "",
           cloneUrl: input.remoteUrl ?? "",
           repository: null,
-          httpsFallbackUrl: Effect.succeed(null),
         }),
       cloneRepository: (input) =>
         Effect.succeed({
@@ -247,8 +246,6 @@ describe("ProjectCloneTracker", () => {
 
   it.effect("hands git the credential-bearing URL while snapshots carry the redacted one", () => {
     const cloneUrls: Array<string> = [];
-    const fallbacks: Array<Effect.Effect<string | null> | undefined> = [];
-    const resolveFallback = Effect.succeed("http://gitlab.internal:9999/octocat/t3code.git");
     const harness = makeHarness({
       prepare: (input) =>
         Effect.succeed({
@@ -256,12 +253,10 @@ describe("ProjectCloneTracker", () => {
           remoteUrl: "https://github.com/octocat/t3code.git",
           cloneUrl: "https://user:s3cret@github.com/octocat/t3code.git",
           repository: null,
-          httpsFallbackUrl: resolveFallback,
         }),
-      clone: (input, options) =>
+      clone: (input) =>
         Effect.sync(() => {
           cloneUrls.push(input.remoteUrl ?? "");
-          fallbacks.push(options?.httpsFallbackUrl);
           return { cwd: input.destinationPath, remoteUrl: "", repository: null };
         }),
     });
@@ -271,7 +266,6 @@ describe("ProjectCloneTracker", () => {
       yield* awaitPhase(tracker, projectId, "done");
       expect(result.remoteUrl).toBe("https://github.com/octocat/t3code.git");
       expect(cloneUrls).toEqual(["https://user:s3cret@github.com/octocat/t3code.git"]);
-      expect(fallbacks[0]).toBe(resolveFallback);
     }).pipe(Effect.provide(harness.layer));
   });
 

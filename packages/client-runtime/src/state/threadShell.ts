@@ -1,23 +1,20 @@
 import { mSource, msg, select, part } from "gt-i18n";
 import type { M } from "gt-i18n";
-import type {
-  EnvironmentId,
-  OrchestrationV2ShellSnapshot,
-  OrchestrationV2ThreadFamily,
-  ProjectId,
-  ScopedProjectRef,
-  ScopedThreadRef,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadFamily,
+  type OrchestrationV2ThreadShell,
   isListedThreadLineage,
   isProviderNativeSubagentThread,
-  type OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { requestOutlivesRun } from "@t3tools/shared/agentAwareness";
 import { backgroundWorkNeedsUserAction } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { sameData, sameDataIgnoring } from "./sameData.ts";
 import { getShellArrayReplacementIndex } from "./shellReducer.ts";
 
@@ -38,7 +35,6 @@ import {
   arrayElementsEqual,
   parseProjectRefCollectionKey,
   parseThreadKey,
-  projectKey,
   projectRefCollectionKey,
   threadKey,
   threadRefsEqual,
@@ -71,9 +67,10 @@ const isChildRunLive = (thread: Pick<OrchestrationV2ThreadShell, "activityRunSta
       thread.status === "waiting";
 
 /**
- * Whether a thread shows under its parent rather than in thread lists: a subagent, a side
- * chat, or a delegated task (`delegatedUnderParent`, by thread key). A live task whose
- * parent is unlisted stays in the lists; a settled one stays hidden so old tasks never flood them.
+ * Whether a thread shows under its parent rather than in thread lists: a
+ * subagent, a side chat, or a task a linked environment delegated here whose parent the
+ * client lists (`delegatedUnderParent`, by thread key). A task whose parent
+ * the client cannot list stays in the lists, so its work is never out of reach.
  */
 export function isShownUnderParent(
   ref: ScopedThreadRef,
@@ -96,39 +93,28 @@ export function movedThreadCopyKeys(
   threads: ReadonlyArray<
     Pick<EnvironmentThreadShell, "environmentId" | "id"> & {
       readonly handoff?: EnvironmentThreadShell["handoff"];
-      readonly movedFrom?: EnvironmentThreadShell["movedFrom"];
     }
   >,
 ): ReadonlySet<string> {
-  const moves: Array<{ readonly copy: string; readonly continuesAs: string }> = [];
+  const departed: Array<{ readonly key: string; readonly continuesAs: string }> = [];
   for (const thread of threads) {
     if (thread.handoff?.state === "departed") {
-      moves.push({
-        copy: threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
+      departed.push({
+        key: threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
         continuesAs: threadKey({
           environmentId: thread.handoff.environmentId,
           threadId: thread.handoff.threadId,
         }),
       });
     }
-    if (thread.movedFrom != null) {
-      moves.push({
-        copy: threadKey(thread.movedFrom),
-        continuesAs: threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
-      });
-    }
   }
-  if (moves.length === 0) return new Set();
+  if (departed.length === 0) return new Set();
   const listed = new Set(
     threads.map((thread) =>
       threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
     ),
   );
-  return new Set(
-    moves.flatMap(({ copy, continuesAs }) =>
-      copy !== continuesAs && listed.has(copy) && listed.has(continuesAs) ? [copy] : [],
-    ),
-  );
+  return new Set(departed.flatMap((copy) => (listed.has(copy.continuesAs) ? [copy.key] : [])));
 }
 
 // Subagents, side chats and tasks delegated from a listed parent have no list row,
@@ -158,8 +144,7 @@ export function resolveListedAncestorThreadRef(
         environmentId: thread.delegatedFrom.environmentId,
         threadId: thread.delegatedFrom.threadId,
       };
-      // Mirrors delegatedUnderParent: a live task whose parent is not listed keeps its own row;
-      // a settled one has none, so it matches no row.
+      // Mirrors delegatedUnderParent: a task whose parent is not listed keeps its own row.
       if (findThread(parent)?.archivedAt !== null) return current;
     } else {
       return current;
@@ -191,11 +176,9 @@ export function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSuba
   ) {
     return null;
   }
-  // A link card still asks the user after the run that posted it ends.
   return (
-    (isChildRunLive(thread) || thread.pendingRuntimeRequest?.userOnly === true
-      ? requestOf(thread)
-      : null) ?? (waitsOnUser(thread) ? "user_input" : null)
+    (isChildRunLive(thread) || requestOutlivesRun(thread) ? requestOf(thread) : null) ??
+    (waitsOnUser(thread) ? "user_input" : null)
   );
 }
 
@@ -1286,12 +1269,10 @@ export function createEnvironmentThreadShellAtoms(input: {
         const parent = thread.delegatedFrom;
         if (
           parent !== undefined &&
-          // A settled task stays hidden even when its parent is archived, deleted or gone,
-          // so old delegated tasks never flood the list; a live one stays listed on its own.
-          (!isChildRunLive(thread) ||
-            (environmentIds.has(parent.environmentId) &&
-              get(environmentThreadIndexAtom(parent.environmentId)).get(parent.threadId)
-                ?.archivedAt === null))
+          environmentIds.has(parent.environmentId) &&
+          // An archived parent leaves navigation; its task there stays listed on its own.
+          get(environmentThreadIndexAtom(parent.environmentId)).get(parent.threadId)?.archivedAt ===
+            null
         ) {
           next.add(threadKey({ environmentId, threadId: thread.id }));
         }
@@ -1306,25 +1287,6 @@ export function createEnvironmentThreadShellAtoms(input: {
     previousDelegatedUnderParent = next;
     return next;
   }).pipe(Atom.withLabel("environment-delegated-under-parent"));
-
-  let previousDelegatedUnderParentProjects: ReadonlySet<string> = new Set();
-  const delegatedUnderParentProjectKeysAtom = Atom.make((get) => {
-    const next = new Set<string>();
-    for (const key of get(delegatedUnderParentAtom)) {
-      const ref = parseThreadKey(key);
-      const thread = get(environmentThreadIndexAtom(ref.environmentId)).get(ref.threadId);
-      if (thread === undefined || thread.archivedAt !== null || thread.projectId === null) continue;
-      next.add(projectKey({ environmentId: ref.environmentId, projectId: thread.projectId }));
-    }
-    if (
-      next.size === previousDelegatedUnderParentProjects.size &&
-      [...next].every((key) => previousDelegatedUnderParentProjects.has(key))
-    ) {
-      return previousDelegatedUnderParentProjects;
-    }
-    previousDelegatedUnderParentProjects = next;
-    return next;
-  }).pipe(Atom.withLabel("environment-delegated-under-parent-projects"));
 
   // Lists that arrange threads read navigationThreadShellsAtom; search paths read
   // liveNavigationThreadShellsAtom so open recency stays current while searching.
@@ -1446,7 +1408,6 @@ export function createEnvironmentThreadShellAtoms(input: {
     navigationThreadShellsAtom,
     listedThreadGroupsAtom,
     delegatedUnderParentAtom,
-    delegatedUnderParentProjectKeysAtom,
     pendingSubagentRequestsAtom,
     threadShellsForProjectRefsAtom: (refs: ReadonlyArray<ScopedProjectRef>) =>
       threadShellsForProjectRefsAtomFamily(projectRefCollectionKey(refs)),

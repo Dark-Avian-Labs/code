@@ -1,11 +1,4 @@
-import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
-import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
-import * as Schema from "effect/Schema";
 import * as EffectAcpSchema from "effect-acp/compat";
-import * as EffectAcpSchemaV1 from "effect-acp/schema-v1";
 import {
   deriveToolActivityPresentation,
   mergeToolActivityData,
@@ -16,12 +9,11 @@ import {
   mergeAcpChangedPaths,
   type AcpChangedPaths,
 } from "./clientPolicy.ts";
+import type { OrchestrationV2ProviderThreadNativeMetadata } from "@t3tools/contracts/orchestrationV2";
 import type {
-  ProviderApprovalPromptSummary,
-  OrchestrationV2ProviderThreadNativeMetadata,
   ThreadTokenUsageSnapshot,
   ToolLifecycleItemType,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerRuntime";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -34,9 +26,6 @@ import {
   type AcpSessionSetupResponse,
 } from "./sessionConfig.ts";
 export { parseSessionModeState, type AcpSessionMode, type AcpSessionModeState };
-
-// Modes were removed from ACP v2, so the v1 wire schema is the source of truth.
-const isSessionModeState = Schema.is(EffectAcpSchemaV1.SessionModeState);
 
 export interface AcpToolCallState {
   readonly toolCallId: string;
@@ -128,6 +117,12 @@ function decodeTerminalOutputChunk(
     ? { text }
     : { text, pendingOutputBytes: Uint8Array.from(bytes.subarray(completeEnd)) };
 }
+
+/** The text a chunk adds to `previous`, without the bytes of an unfinished character. */
+export const decodeAcpAgentTerminalChunk = (
+  previous: AcpAgentTerminalState | undefined,
+  update: Extract<AcpAgentTerminalUpdate, { readonly sessionUpdate: "terminal_output_chunk" }>,
+): string => decodeTerminalOutputChunk(previous?.pendingOutputBytes, update.data)?.text ?? "";
 
 // Drop an extra batch at UTF-8 boundaries so flattening the retained string is amortized.
 function appendTerminalOutput(
@@ -236,38 +231,13 @@ export type AcpPlanUpdate =
 export interface AcpPermissionRequest {
   readonly kind: string | "unknown";
   readonly detail?: string;
-  /** Set when `detail` is the generated summary of the tool kind, not text the agent sent. */
-  readonly detailSummary?: ProviderApprovalPromptSummary;
   readonly toolCall?: AcpToolCallState;
 }
 
 export type AcpParsedSessionEvent =
   | {
-      readonly _tag: "ModeChanged";
-      readonly modeId: string;
-    }
-  | {
-      readonly _tag: "AvailableCommandsUpdated";
-      readonly availableCommands: ReadonlyArray<EffectAcpSchema.AvailableCommand>;
-      readonly rawPayload: unknown;
-    }
-  | {
-      readonly _tag: "ConfigOptionsUpdated";
-      readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
-      readonly rawPayload: unknown;
-    }
-  | {
-      readonly _tag: "AssistantItemStarted";
-      readonly itemId: string;
-    }
-  | {
-      readonly _tag: "AssistantItemCompleted";
-      readonly itemId: string;
-    }
-  | {
       readonly _tag: "PlanUpdated";
       readonly payload: AcpPlanUpdate;
-      readonly rawPayload: unknown;
     }
   | {
       readonly _tag: "ToolCallUpdated";
@@ -275,38 +245,22 @@ export type AcpParsedSessionEvent =
       readonly rawPayload: unknown;
     }
   | {
-      readonly _tag: "ContentDelta";
-      readonly itemId?: string;
-      readonly messageId?: string;
-      readonly text: string;
-      readonly rawPayload: unknown;
-    }
-  | {
-      readonly _tag: "ThoughtDelta";
-      readonly text: string;
-      readonly rawPayload: unknown;
-    }
-  | {
       readonly _tag: "UsageUpdated";
       readonly usage: ThreadTokenUsageSnapshot;
-      readonly rawPayload: unknown;
     }
   | {
       readonly _tag: "SessionInfoUpdated";
       readonly metadata: OrchestrationV2ProviderThreadNativeMetadata;
-      readonly rawPayload: unknown;
     }
   | {
       readonly _tag: "NoticeReceived";
       readonly severity: string;
       readonly title: string;
       readonly description?: string;
-      readonly rawPayload: unknown;
     }
   | {
       readonly _tag: "UnknownUpdate";
       readonly updateType: string;
-      readonly rawPayload: unknown;
     };
 
 const boundedContentMetadata = (value: string | null | undefined, maximumLength: number): string =>
@@ -943,56 +897,6 @@ export function mergeToolCallState(
   };
 }
 
-// Bounded terminal tails still shift on each redraw; coalesce those updates.
-const TOOL_CALL_UPDATE_MIN_DETAIL_GROWTH_CHARS = 256;
-const TOOL_CALL_UPDATE_COALESCE_LIMIT = 10;
-
-export interface AcpToolCallEmitDecisionInput {
-  readonly previous: AcpToolCallState | undefined;
-  readonly next: AcpToolCallState;
-  readonly lastEmittedDetailLength: number | undefined;
-  readonly skippedSinceEmit: number;
-}
-
-export interface AcpToolCallEmitDecision {
-  readonly emit: boolean;
-  readonly skippedSinceEmit: number;
-}
-
-function toolCallOutputUnchanged(previous: AcpToolCallState, next: AcpToolCallState): boolean {
-  return (
-    previous.data.content === next.data.content && previous.data.rawOutput === next.data.rawOutput
-  );
-}
-
-// Command detail is static; measure stdout in content/rawOutput to detect progress.
-export function toolCallProgressLength(state: AcpToolCallState): number {
-  let contentChars = 0;
-  const content = state.data.content;
-  if (Array.isArray(content)) {
-    for (const entry of content) {
-      if (!isRecord(entry)) {
-        continue;
-      }
-      const text = toolCallContentText(entry as EffectAcpSchema.ToolCallContent);
-      if (text) {
-        contentChars += text.length;
-      }
-    }
-  }
-  let rawOutputChars = 0;
-  const rawOutput = state.data.rawOutput;
-  if (isRecord(rawOutput)) {
-    for (const field of RAW_OUTPUT_TEXT_FIELDS) {
-      const value = rawOutput[field];
-      if (typeof value === "string") {
-        rawOutputChars += value.length;
-      }
-    }
-  }
-  return Math.max(state.detail?.length ?? 0, contentChars, rawOutputChars);
-}
-
 function toolCallContentTexts(state: AcpToolCallState): string {
   const content = state.data.content;
   if (!Array.isArray(content)) return "";
@@ -1009,117 +913,17 @@ function toolCallLocationsChanged(previous: AcpToolCallState, next: AcpToolCallS
   return before !== after && JSON.stringify(before) !== JSON.stringify(after);
 }
 
-// A bounded tail is searched for where it continues the previous text; each try compares at
-// most the bound, so the tries are capped to keep one update's work small.
-const TOOL_CALL_TAIL_OVERLAP_TRIES = 8;
-
-const withoutTruncationMarker = (text: string) =>
-  text.startsWith(TOOL_CALL_CONTENT_TRUNCATION_MARKER)
-    ? text.slice(TOOL_CALL_CONTENT_TRUNCATION_MARKER.length)
-    : text;
-
-/** How many characters `after` adds to the end of `before`, or undefined when it does not continue it. */
-function toolOutputTextGrowth(before: string, after: string): number | undefined {
-  if (after.startsWith(before)) return after.length - before.length;
-  // Only output this module bounded is a tail whose front moves while the text grows. Requiring
-  // half of `before` to carry over keeps a rewrite that happens to share an edge from passing.
-  if (
-    !after.startsWith(TOOL_CALL_CONTENT_TRUNCATION_MARKER) ||
-    before.length > after.length + TOOL_CALL_CONTENT_MAX_CHARS
-  ) {
-    return undefined;
-  }
-  const from = withoutTruncationMarker(before);
-  const to = withoutTruncationMarker(after);
-  const probe = to.slice(0, 64);
-  let cut = from.indexOf(probe);
-  for (let tries = 0; tries < TOOL_CALL_TAIL_OVERLAP_TRIES; tries++) {
-    if (cut === -1 || cut * 2 > from.length) return undefined;
-    const added = to.length - (from.length - cut);
-    if (added >= 0 && to.startsWith(from.slice(cut))) return added;
-    cut = from.indexOf(probe, cut + 1);
-  }
-  return undefined;
-}
-
-function toolCallOutputTexts(state: AcpToolCallState): {
-  readonly texts: Readonly<Record<string, string>>;
-  readonly rest: string | undefined;
-} {
-  const texts: Record<string, string> = {
-    detail: state.detail ?? "",
-    content: toolCallContentTexts(state),
-  };
-  const rawOutput = state.data.rawOutput;
-  if (typeof rawOutput === "string") {
-    return { texts: { ...texts, rawOutput }, rest: "string" };
-  }
-  if (!isRecord(rawOutput)) {
-    return { texts, rest: JSON.stringify(rawOutput) };
-  }
-  const rest: Record<string, unknown> = {};
-  for (const [field, value] of Object.entries(rawOutput)) {
-    if (typeof value === "string") texts[`rawOutput.${field}`] = value;
-    else rest[field] = value;
-  }
-  return { texts, rest: JSON.stringify(rest) };
-}
-
-/**
- * How much text a tool's visible output gained and how much it now holds, or undefined when
- * anything visible changed other than by growing. Agents resend all output so far with each
- * chunk, often mirrored in `content` and `rawOutput`, so every text is judged together.
- */
-export function toolCallOutputGrowth(
+export function toolCallVisibleOutputChanged(
   previous: AcpToolCallState,
   next: AcpToolCallState,
-): { readonly appended: number; readonly size: number } | undefined {
-  if (toolCallLocationsChanged(previous, next)) return undefined;
-  const before = toolCallOutputTexts(previous);
-  const after = toolCallOutputTexts(next);
-  const fields = Object.keys(after.texts);
-  if (before.rest !== after.rest || fields.length !== Object.keys(before.texts).length) {
-    return undefined;
-  }
-  let appended = 0;
-  let size = 0;
-  for (const field of fields) {
-    const from = before.texts[field];
-    const to = after.texts[field]!;
-    const added = from === undefined ? undefined : toolOutputTextGrowth(from, to);
-    if (added === undefined) return undefined;
-    appended += added;
-    size += to.length;
-  }
-  return { appended, size };
-}
-
-export function decideToolCallUpdateEmission(
-  input: AcpToolCallEmitDecisionInput,
-): AcpToolCallEmitDecision {
-  const { previous, next, lastEmittedDetailLength, skippedSinceEmit } = input;
-  if (next.status === "completed" || next.status === "failed") {
-    return { emit: true, skippedSinceEmit: 0 };
-  }
-  if (
-    previous === undefined ||
-    previous.title !== next.title ||
-    previous.status !== next.status ||
-    toolCallLocationsChanged(previous, next)
-  ) {
-    return { emit: true, skippedSinceEmit: 0 };
-  }
-  if (previous.detail === next.detail && toolCallOutputUnchanged(previous, next)) {
-    return { emit: false, skippedSinceEmit };
-  }
-  const progressLength = toolCallProgressLength(next);
-  const grewMeaningfully =
-    lastEmittedDetailLength === undefined ||
-    Math.abs(progressLength - lastEmittedDetailLength) >= TOOL_CALL_UPDATE_MIN_DETAIL_GROWTH_CHARS;
-  if (grewMeaningfully || skippedSinceEmit + 1 >= TOOL_CALL_UPDATE_COALESCE_LIMIT) {
-    return { emit: true, skippedSinceEmit: 0 };
-  }
-  return { emit: false, skippedSinceEmit: skippedSinceEmit + 1 };
+): boolean {
+  return (
+    previous.detail !== next.detail ||
+    toolCallLocationsChanged(previous, next) ||
+    toolCallContentTexts(previous) !== toolCallContentTexts(next) ||
+    (previous.data.rawOutput !== next.data.rawOutput &&
+      JSON.stringify(previous.data.rawOutput) !== JSON.stringify(next.data.rawOutput))
+  );
 }
 
 export interface AcpMcpToolCallIdentity {
@@ -1128,10 +932,7 @@ export interface AcpMcpToolCallIdentity {
   readonly input?: Record<string, unknown>;
 }
 
-// Windows agents run the generated acp-mcp-call.cmd by path or through T3_ACP_MCP_CALL
-// (`& $env:T3_ACP_MCP_CALL`, `"%T3_ACP_MCP_CALL%"`, `"$T3_ACP_MCP_CALL"`); PowerShell also writes `$Env:`.
-const ACP_MCP_FALLBACK_CALL =
-  /(?:(?:^|[\s"'=])acp-mcp-call|(?:^|[\s"'=/\\])acp-mcp-call\.cmd|\$(?:[Ee][Nn][Vv]:)?T3_ACP_MCP_CALL|\$\{(?:[Ee][Nn][Vv]:)?T3_ACP_MCP_CALL\}|%T3_ACP_MCP_CALL%)[\s"']+([A-Za-z0-9_.-]+)(?!\S)/gu;
+const ACP_MCP_FALLBACK_CALL = /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?!\S)/gu;
 const SHELL_HEREDOC_START = /(?<![<'"])<<-?\s*['"\\]?([^\s'"\\<>;&|()]+)/u;
 
 function acpMcpFallbackInput(value: string | undefined): Record<string, unknown> | undefined {
@@ -1159,6 +960,10 @@ const T3_MCP_TITLE_CALL =
 
 const T3_MCP_COMMAND_CALL = /^\s*(?<program>mcp__[A-Za-z0-9_.-]+)(?<args>(?:\s[\s\S]*)?)$/;
 
+// The deferred proxy as a shell command: `<tool_call program> <tool> --arguments '<json>'`.
+const T3_MCP_COMMAND_PROXY_ARGS =
+  /^\s+(?<name>[A-Za-z0-9_.-]+)(?:\s+--arguments(?:=|\s+)(?<arguments>[\s\S]*))?$/;
+
 const T3_MCP_TITLE_SUFFIX_CALL =
   /^(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*?)(?: \(t3[-_ ]?code MCP Server\)(?::|$)|[-_.]t3[-_ ]?code$)/i;
 
@@ -1173,8 +978,6 @@ const T3_MCP_BARE_TITLE_CALL = /^(?<tool>[A-Za-z0-9_]+)(?::\s*\{|$)/;
 const ANTIGRAVITY_TOOL_TITLE = /^Run(?:ning)? (?<name>[^\s?]+)\??$/;
 
 const T3_MCP_TOOL_CALL_PROXY = "tool_call";
-
-const t3ToolCallProxyTargets = new WeakSet<AcpMcpToolCallIdentity>();
 
 function unwrapT3ToolCallProxy(
   identity: AcpMcpToolCallIdentity,
@@ -1201,9 +1004,11 @@ function unwrapT3ToolCallProxy(
     return identity;
   }
   const delegatedInput = isRecord(innerRaw?.arguments) ? innerRaw.arguments : {};
-  const target = { server: "t3-code", tool: delegated, input: delegatedInput };
-  t3ToolCallProxyTargets.add(target);
-  return target;
+  return {
+    server: "t3-code",
+    tool: delegated,
+    input: delegatedInput,
+  };
 }
 
 /** ACP lacks typed MCP calls; recognize provider metadata and terminal fallback commands. */
@@ -1300,6 +1105,14 @@ export function extractMcpToolCallIdentity(
   const commandCall = T3_MCP_COMMAND_CALL.exec(toolCall.command ?? "")?.groups;
   if (commandCall?.program !== undefined && !/^\s*(?:--help|-h)\s*$/.test(commandCall.args ?? "")) {
     const commandTool = T3_MCP_TITLE_CALL.exec(commandCall.program)?.groups?.tool;
+    if (commandTool === T3_MCP_TOOL_CALL_PROXY) {
+      const proxied = T3_MCP_COMMAND_PROXY_ARGS.exec(commandCall.args ?? "")?.groups;
+      const input = acpMcpFallbackInput(proxied?.arguments);
+      return unwrapT3ToolCallProxy(
+        { server: "t3-code", tool: T3_MCP_TOOL_CALL_PROXY },
+        { name: proxied?.name, ...(input === undefined ? {} : { arguments: input }) },
+      );
+    }
     if (commandTool !== undefined && T3_MCP_TOOL_NAMES.has(commandTool)) {
       return { server: "t3-code", tool: commandTool };
     }
@@ -1344,12 +1157,7 @@ export function extractMcpToolCallIdentity(
   ];
   for (const command of commands) {
     const identity = acpMcpFallbackCall(command);
-    if (identity !== undefined) {
-      const unwrapped = unwrapT3ToolCallProxy(identity, identity.input);
-      // A shell line may run other commands beside the proxy call, so its approval keeps the whole line.
-      t3ToolCallProxyTargets.delete(unwrapped);
-      return unwrapped;
-    }
+    if (identity !== undefined) return unwrapT3ToolCallProxy(identity, identity.input);
   }
   return undefined;
 }
@@ -1574,13 +1382,6 @@ const GENERIC_TOOL_SUMMARIES = new Set([
   TOOL_FALLBACK_SUMMARY,
 ]);
 
-const GENERATED_SUMMARY_KINDS: ReadonlyMap<string, ProviderApprovalPromptSummary> = new Map([
-  ["Ran command", "command"],
-  ["Changed files", "file_change"],
-  ["Read file", "file_read"],
-  ["Searched files", "file_search"],
-]);
-
 function dedupPermissionPathKey(path: string): string {
   return path.startsWith("file://") ? path.slice("file://".length) : path;
 }
@@ -1739,14 +1540,7 @@ export function parsePermissionRequest(
         ? sentTitle
         : toolCall.title
       : undefined;
-  const mcpIdentity = toolCall === undefined ? undefined : extractMcpToolCallIdentity(toolCall);
-  // The proxy's own title names only `tool_call`; approve the T3 tool and arguments that will run.
-  const proxyTarget =
-    mcpIdentity !== undefined && t3ToolCallProxyTargets.has(mcpIdentity)
-      ? `${mcpIdentity.tool} ${JSON.stringify(mcpIdentity.input ?? {})}`
-      : undefined;
-  const named =
-    proxyTarget ??
+  const detail =
     subjectCommand ??
     (toolCall?.command === undefined
       ? undefined
@@ -1756,20 +1550,12 @@ export function parsePermissionRequest(
     readDetail ??
     specificPresentationTitle ??
     sentTitle ??
-    toolCall?.detail;
-  const detail =
-    named ??
+    toolCall?.detail ??
     toolCall?.title ??
     (typeof params.sessionId === "string" ? `Session ${params.sessionId}` : undefined);
-  // The agent sent no title here, so the state title is the summary DAL Code made of the kind.
-  const detailSummary =
-    named === undefined && toolCall?.title !== undefined
-      ? GENERATED_SUMMARY_KINDS.get(toolCall.title)
-      : undefined;
   return {
     kind,
     ...(detail ? { detail } : {}),
-    ...(detailSummary ? { detailSummary } : {}),
     ...(toolCall ? { toolCall } : {}),
   };
 }
@@ -1779,84 +1565,9 @@ export function sessionUpdateIsReplay(params: EffectAcpSchema.SessionNotificatio
   return isRecord(meta) && meta.isReplay === true;
 }
 
-export function sessionUpdateCountsAsLoadReplayActivity(
-  params: EffectAcpSchema.SessionNotification,
-  gatedSessionId?: string,
-): boolean {
-  if (gatedSessionId !== undefined && params.sessionId !== gatedSessionId) {
-    return false;
-  }
-  if (sessionUpdateIsReplay(params)) return true;
-  const update = params.update;
-  switch (update.sessionUpdate) {
-    case "agent_message_chunk":
-    case "agent_thought_chunk":
-      return (acpContentBlockDisplayText(update.content)?.length ?? 0) > 0;
-    case "agent_message":
-    case "agent_thought":
-      return (update.content ?? []).some(
-        (content) => (acpContentBlockDisplayText(content)?.length ?? 0) > 0,
-      );
-    case "tool_call":
-    case "tool_call_update":
-    case "plan":
-    case "plan_update":
-    case "plan_removed":
-    case "available_commands_update":
-    case "current_mode_update":
-    case "config_option_update":
-    case "session_info_update":
-    case "usage_update":
-    case "compaction_update":
-    case "compaction_summary_chunk":
-      return true;
-    default:
-      return false;
-  }
-}
-
 export interface SessionLoadGate {
-  readonly active: boolean;
   readonly sessionId: string;
-  readonly lastActivityAtMillis: number | undefined;
-  readonly idleGap: Duration.Duration;
-  readonly initializeResult: EffectAcpSchema.InitializeResponse;
   readonly candidateConfigOptions?: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
-}
-
-export const waitForSessionLoadReplayIdle = Effect.fn(
-  "AcpRuntimeModel.waitForSessionLoadReplayIdle",
-)(function* (input: {
-  readonly gateRef: Ref.Ref<Option.Option<SessionLoadGate>>;
-}): Effect.fn.Return<EffectAcpSchema.LoadSessionResponse, never> {
-  const pollInterval = Duration.millis(25);
-  while (true) {
-    const gate = yield* Ref.get(input.gateRef);
-    if (Option.isSome(gate) && gate.value.active && gate.value.lastActivityAtMillis !== undefined) {
-      const idleGapMillis = Duration.toMillis(gate.value.idleGap);
-      const nowMillis = yield* Clock.currentTimeMillis;
-      if (nowMillis - gate.value.lastActivityAtMillis >= idleGapMillis) {
-        return syntheticLoadSessionResponseFromInitialize(gate.value.initializeResult);
-      }
-    }
-    yield* Effect.sleep(pollInterval);
-  }
-});
-
-export function syntheticLoadSessionResponseFromInitialize(
-  initializeResult: EffectAcpSchema.InitializeResponse,
-): EffectAcpSchema.LoadSessionResponse {
-  const meta = initializeResult._meta;
-  const modeState = isRecord(meta) ? meta.modeState : undefined;
-
-  const modes = isSessionModeState(modeState) ? modeState : undefined;
-
-  return {
-    ...(modes ? { modes } : {}),
-    _meta: {
-      t3SessionLoadReady: "replay_idle",
-    },
-  };
 }
 
 // Persisted rawPayload must not bypass cumulative output limits.
@@ -1883,46 +1594,12 @@ function boundToolCallRawPayload(
 }
 
 export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotification): {
-  readonly modeId?: string;
   readonly events: ReadonlyArray<AcpParsedSessionEvent>;
 } {
   const upd = params.update;
   const events: Array<AcpParsedSessionEvent> = [];
-  let modeId: string | undefined;
 
   switch (upd.sessionUpdate) {
-    case "config_option_update": {
-      const modes = parseSessionModeState({ configOptions: upd.configOptions });
-      if (modes !== undefined) {
-        modeId = modes.currentModeId;
-        events.push({ _tag: "ModeChanged", modeId });
-      }
-      events.push({
-        _tag: "ConfigOptionsUpdated",
-        configOptions: upd.configOptions,
-        rawPayload: params,
-      });
-      break;
-    }
-    case "available_commands_update": {
-      events.push({
-        _tag: "AvailableCommandsUpdated",
-        availableCommands: upd.availableCommands,
-        rawPayload: params,
-      });
-      break;
-    }
-    case "current_mode_update": {
-      // An empty ID is a mode an agent can advertise; a whitespace-only ID is not.
-      modeId = upd.currentModeId === "" ? "" : upd.currentModeId.trim() || undefined;
-      if (modeId) {
-        events.push({
-          _tag: "ModeChanged",
-          modeId,
-        });
-      }
-      break;
-    }
     case "plan": {
       const plan = upd.entries.map((entry, index) => ({
         step: entry.content.trim().length > 0 ? entry.content.trim() : `Step ${index + 1}`,
@@ -1935,7 +1612,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
           kind: "items",
           plan,
         },
-        rawPayload: params,
       });
       break;
     }
@@ -1959,7 +1635,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
         events.push({
           _tag: "PlanUpdated",
           payload: { nativePlanId, kind: "items", plan },
-          rawPayload: params,
         });
       } else if (
         upd.plan.type === "markdown" &&
@@ -1969,7 +1644,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
         events.push({
           _tag: "PlanUpdated",
           payload: { nativePlanId, kind: "markdown", markdown: upd.plan.content },
-          rawPayload: params,
         });
       } else if (
         upd.plan.type === "file" &&
@@ -1979,13 +1653,11 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
         events.push({
           _tag: "PlanUpdated",
           payload: { nativePlanId, kind: "file", uri: upd.plan.uri },
-          rawPayload: params,
         });
       } else {
         events.push({
           _tag: "PlanUpdated",
           payload: { nativePlanId, kind: "unknown", contentType: upd.plan.type },
-          rawPayload: params,
         });
       }
       break;
@@ -1996,7 +1668,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
         events.push({
           _tag: "PlanUpdated",
           payload: { nativePlanId, kind: "removed" },
-          rawPayload: params,
         });
       }
       break;
@@ -2021,28 +1692,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
           _tag: "ToolCallUpdated",
           toolCall,
           rawPayload: boundToolCallRawPayload(params, upd, toolCall),
-        });
-      }
-      break;
-    }
-    case "agent_message_chunk": {
-      const text = acpContentBlockDisplayText(upd.content);
-      if (text !== undefined && text.length > 0) {
-        events.push({
-          _tag: "ContentDelta",
-          ...(upd.messageId ? { messageId: upd.messageId } : {}),
-          text,
-          rawPayload: params,
-        });
-      }
-      break;
-    }
-    case "agent_thought_chunk": {
-      if (upd.content.type === "text" && upd.content.text.length > 0) {
-        events.push({
-          _tag: "ThoughtDelta",
-          text: upd.content.text,
-          rawPayload: params,
         });
       }
       break;
@@ -2105,7 +1754,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
           ...(upd.size > 0 ? { maxTokens: upd.size } : {}),
           ...(upd.cost && currency ? { cost: { amount: upd.cost.amount, currency } } : {}),
         },
-        rawPayload: params,
       });
       break;
     }
@@ -2118,7 +1766,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
           ...(upd.title === null ? { title: null } : title ? { title } : {}),
           ...(upd.updatedAt === null ? { updatedAt: null } : updatedAt ? { updatedAt } : {}),
         },
-        rawPayload: params,
       });
       break;
     }
@@ -2131,7 +1778,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
         severity: boundedContentMetadata(upd.severity, 64) || "info",
         title,
         ...(description ? { description } : {}),
-        rawPayload: params,
       });
       break;
     }
@@ -2139,7 +1785,6 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       events.push({
         _tag: "UnknownUpdate",
         updateType: boundedContentMetadata(upd.originalSessionUpdate, 128) || "unknown",
-        rawPayload: params,
       });
       break;
     }
@@ -2147,5 +1792,5 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       break;
   }
 
-  return { ...(modeId !== undefined ? { modeId } : {}), events };
+  return { events };
 }

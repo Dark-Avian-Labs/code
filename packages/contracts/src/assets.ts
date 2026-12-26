@@ -1,12 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import {
-  NonBlankString,
-  NonNegativeInt,
-  ThreadId,
-  TrimmedNonEmptyString,
-  TurnItemId,
-} from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
 import {
   PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
@@ -36,18 +30,18 @@ export type NativeAppIconReference = typeof NativeAppIconReference.Type;
 export const AssetResource = Schema.Union([
   Schema.TaggedStruct("workspace-file", {
     threadId: ThreadId,
-    path: NonBlankString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
   }),
   Schema.TaggedStruct("media-file", {
     threadId: ThreadId,
-    path: NonBlankString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     disposition: Schema.optionalKey(Schema.Literal("attachment")),
     // Written relative to the thread's workspace, so only that host's file is meant.
     hostOnly: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.TaggedStruct("draft-workspace-file", {
-    cwd: NonBlankString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
-    path: NonBlankString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     disposition: Schema.optionalKey(Schema.Literal("attachment")),
   }),
   Schema.TaggedStruct("attachment", {
@@ -65,7 +59,7 @@ export const AssetResource = Schema.Union([
     index: NonNegativeInt,
   }),
   Schema.TaggedStruct("project-favicon", {
-    cwd: NonBlankString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     // Cache-key hint only; the project projection supplies the authoritative path.
     path: Schema.optional(ProjectFaviconPath),
   }),
@@ -80,7 +74,7 @@ export const AssetResource = Schema.Union([
     themeId: EnvironmentThemeId,
   }),
   Schema.TaggedStruct(SOURCE_CONTROL_MEDIA_ASSET, {
-    cwd: NonBlankString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     url: TrimmedNonEmptyString.check(Schema.isMaxLength(2048)),
     repository: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
   }),
@@ -105,7 +99,9 @@ export const AssetCreateUrlResult = Schema.Struct({
     Schema.isPattern(/^\/api\/assets\/(?!\.{1,2}\/)[\w.-]+\/(?!(?:\.|%2[eE]){1,2}$)[^/\\?#\s]+$/u),
   ),
   expiresAt: Schema.Number,
-  sourcePath: Schema.optional(NonBlankString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH))),
+  sourcePath: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+  ),
   imageDimensions: Schema.optional(AssetImageDimensions),
   /** Changes only when the file's contents or identity change, unlike `relativeUrl`, which is re-signed on every mint. */
   fileRevision: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),

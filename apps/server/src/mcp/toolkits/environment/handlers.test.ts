@@ -1,17 +1,16 @@
 import { expect, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventId,
   MessageId,
   ProjectId,
-  ProviderInstanceId,
   RunId,
   SecretRef,
   ThreadId,
-  type OrchestrationV2DomainEvent,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -228,56 +227,6 @@ it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it
   );
 });
 
-it.effect.each([
-  {
-    clientId: "google-client",
-    endpoints: {
-      issuer: "https://accounts.google.com",
-      tokenEndpoint: "https://oauth2.googleapis.com/token",
-    },
-  },
-  { clientId: "other-client", endpoints: {} },
-])("t3_mcp_server_update keeps OAuth endpoints only for the saved client ($clientId)", (row) =>
-  Effect.gen(function* () {
-    const toolkit = yield* EnvironmentToolkit;
-    const settings = yield* Settings.ServerSettingsService;
-    yield* toolkit
-      .handle("t3_mcp_server_update", {
-        name: "drive",
-        server: { url: "https://drive.example.com/mcp", oauth: { clientId: row.clientId } },
-      })
-      .pipe(Stream.unwrap, Stream.runCollect);
-    expect((yield* settings.getSettings).mcpServers.drive?.transport).toEqual({
-      type: "http",
-      url: "https://drive.example.com/mcp",
-      headers: [],
-      oauth: { clientId: row.clientId, ...row.endpoints },
-    });
-  }).pipe(
-    Effect.provide(
-      layerEnvironment({
-        settings: {
-          mcpServers: {
-            drive: {
-              enabled: true,
-              transport: {
-                type: "http",
-                url: "https://drive.example.com/mcp",
-                headers: [],
-                oauth: {
-                  clientId: "google-client",
-                  issuer: "https://accounts.google.com",
-                  tokenEndpoint: "https://oauth2.googleapis.com/token",
-                },
-              },
-            },
-          },
-        },
-      }),
-    ),
-  ),
-);
-
 it.effect("t3_mcp_server_update refuses to keep a secret across a change of transport", () => {
   const existing = {
     enabled: true,
@@ -359,35 +308,32 @@ it.effect("t3_mcp_server_update with projectId switches the environment's server
   );
 });
 
-it.effect("t3_mcp_server_update with projectId rejects oauth without url or command", () =>
+it.effect("t3_mcp_server_update sets how a command server starts, in its own scope", () =>
   Effect.gen(function* () {
     const toolkit = yield* EnvironmentToolkit;
-    const result = yield* toolkit
-      .handle("t3_mcp_server_update", {
-        projectId,
-        name: "docs",
-        server: { oauth: { clientId: "docs-client" } },
-      })
-      .pipe(Stream.unwrap, Stream.runCollect);
-
-    expect(result.at(-1)?.result).toMatchObject({
-      code: "invalid_request",
-      message: "Give `command` or `url`, or only `enabled` to switch the environment's.",
+    const settings = yield* Settings.ServerSettingsService;
+    const update = Effect.fnUntraced(function* (input: {
+      readonly projectId?: typeof projectId;
+      readonly server: { readonly command: string; readonly eager?: boolean };
+    }) {
+      const result = yield* toolkit
+        .handle("t3_mcp_server_update", { name: "watcher", ...input })
+        .pipe(Stream.unwrap, Stream.runCollect);
+      return result.at(-1)?.result;
     });
-  }).pipe(
-    Effect.provide(
-      layerEnvironment({
-        settings: {
-          mcpServers: {
-            docs: {
-              enabled: true,
-              transport: { type: "stdio", command: "docs-mcp", args: [], env: [] },
-            },
-          },
-        },
-      }),
-    ),
-  ),
+    expect(yield* update({ server: { command: "watch", eager: true } })).toMatchObject({
+      servers: { watcher: { command: "watch", eager: true } },
+    });
+    yield* update({ projectId, server: { command: "own", eager: false } });
+    // Left out, the project's choice stays.
+    yield* update({ projectId, server: { command: "own-2" } });
+    const saved = yield* settings.getSettings;
+    expect(saved.eagerMcpServers).toEqual(["watcher"]);
+    expect(saved.projectSettingsOverrides[projectId]?.mcpServers?.watcher).toMatchObject({
+      transport: { command: "own-2" },
+      eager: false,
+    });
+  }).pipe(Effect.provide(layerEnvironment())),
 );
 
 it("preferences cuts writing-style instructions at a whole grapheme", () => {
@@ -409,56 +355,3 @@ it("preferences cuts writing-style instructions at a whole grapheme", () => {
     truncated: true,
   });
 });
-
-it.effect("t3_mcp_server_update refuses OAuth fields it would not save", () => {
-  const existing = {
-    enabled: true,
-    transport: {
-      type: "http" as const,
-      url: "https://gmailmcp.googleapis.com/mcp/v1",
-      headers: [],
-      oauth: {
-        clientId: "gmail-client",
-        clientSecret: { value: "gmail-secret", sensitive: true },
-      },
-    },
-  };
-  const oauth = {
-    clientId: "gmail-client",
-    clientSecret: { stored: true as const },
-    issuer: "https://accounts.google.com",
-    tokenEndpoint: "https://oauth2.googleapis.com/token",
-  };
-  return Effect.gen(function* () {
-    const toolkit = yield* EnvironmentToolkit;
-    const settings = yield* Settings.ServerSettingsService;
-    const result = yield* toolkit
-      .handle("t3_mcp_server_update", {
-        name: "gmail",
-        server: { enabled: true, url: "https://gmailmcp.googleapis.com/mcp/v1", oauth },
-      })
-      .pipe(Stream.unwrap, Stream.runCollect);
-    expect(result.at(-1)?.result).toMatchObject({ code: "invalid_request" });
-    expect((yield* settings.getSettings).mcpServers.gmail).toEqual(existing);
-  }).pipe(Effect.provide(layerEnvironment({ settings: { mcpServers: { gmail: existing } } })));
-});
-
-it.effect("t3_mcp_server_update refuses header names that are not HTTP tokens", () =>
-  Effect.gen(function* () {
-    const toolkit = yield* EnvironmentToolkit;
-    const result = yield* toolkit
-      .handle("t3_mcp_server_update", {
-        name: "docs",
-        server: {
-          enabled: true,
-          url: "https://docs.example/mcp",
-          headers: { "Bad Header": "x" },
-        },
-      })
-      .pipe(Stream.unwrap, Stream.runCollect);
-    expect(result.at(-1)?.result).toMatchObject({
-      code: "invalid_request",
-      message: "A header name is not a valid HTTP header name.",
-    });
-  }).pipe(Effect.provide(layerEnvironment())),
-);

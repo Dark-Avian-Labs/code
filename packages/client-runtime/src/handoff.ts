@@ -1,12 +1,11 @@
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
-  ModelSelection,
   OrchestrationV2ModelSwitch,
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
-  ProviderInstanceId,
-  ServerProvider,
-  ServerProviderModel,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
   getModelSelectionStringOptionValue,
@@ -14,6 +13,7 @@ import {
 } from "@t3tools/shared/model";
 
 import { isReasoningSelect } from "./modelTraits.ts";
+import { resolveModelShortName } from "./providerClients.ts";
 import type { ThreadStructure } from "./state/models.ts";
 import { REASONING_EFFORT_OPTION_IDS } from "./state/threadExecution.ts";
 
@@ -25,11 +25,7 @@ export type HandoffTimelineRun = Pick<
 export type HandoffEndpoints = ReturnType<typeof resolveHandoffEndpoints>;
 
 export function resolvePendingHandoff(
-  projection:
-    | (Pick<ThreadStructure, "thread" | "contextTransfers" | "runs" | "visibleTurnItems"> &
-        Partial<Pick<ThreadStructure, "messages">>)
-    | null
-    | undefined,
+  projection: Pick<ThreadStructure, "runs" | "visibleTurnItems"> | null | undefined,
   selection: ModelSelection | null | undefined,
   providers: ReadonlyArray<ServerProvider>,
   // `/clear` armed a fresh session for the next message.
@@ -38,54 +34,30 @@ export function resolvePendingHandoff(
   // A thread with an empty timeline has nothing to hand off. Any loaded row
   // counts: paging can leave a window of only tool rows.
   if (freshSession || !projection?.visibleTurnItems.length) return null;
-  const isScheduledFresh = (run: ThreadStructure["runs"][number]) =>
-    run.freshContext === true &&
-    (projection.visibleTurnItems.some(
-      ({ item }) =>
-        item.type === "user_message" && item.runId === run.id && item.scheduledTaskId !== undefined,
-    ) ||
-      projection.messages?.some(
-        (message) =>
-          (message.id === run.userMessageId || message.runId === run.id) &&
-          message.scheduledTaskId !== undefined,
-      ));
-  // A committed handoff or interruption can establish the provider before startup finishes.
-  // Ordinal, not array position: an update for a run outside a windowed snapshot is appended.
-  let started: ThreadStructure["runs"][number] | undefined;
-  let hasActiveRun = false;
-  for (const run of projection.runs) {
-    if (
-      run.status === "preparing" ||
-      run.status === "starting" ||
-      run.status === "running" ||
-      run.status === "waiting"
-    ) {
-      hasActiveRun = true;
-    }
-    if (
-      run.status !== "rolled_back" &&
-      (run.startedAt !== null ||
-        (run.status === "interrupted" && !isScheduledFresh(run)) ||
-        (run.status === "starting" && run.contextHandoffId !== null)) &&
-      (started === undefined || run.ordinal > started.ordinal)
-    )
-      started = run;
-  }
-  // A manual send on an idle thread runs ahead of held or usage-limited queued runs.
+  // A fresh session starts without the earlier conversation, so nothing is handed off to it,
+  // from `/clear` until its run starts. A fresh run cancelled before starting no longer counts,
+  // and a scheduled task's fresh run is a side conversation that leaves the thread's in place.
+  const latest = projection.runs.findLast((run) => run.status !== "rolled_back");
   if (
-    projection.runs.some(
-      (run) =>
-        run.freshContext === true &&
-        run.startedAt === null &&
-        ((hasActiveRun && run.status === "queued") ||
-          ((run.status === "preparing" || run.status === "starting") &&
-            run.ordinal > (started?.ordinal ?? 0))) &&
-        !isScheduledFresh(run),
+    latest?.freshContext === true &&
+    latest.startedAt === null &&
+    (latest.status === "preparing" || latest.status === "queued" || latest.status === "starting") &&
+    !projection.visibleTurnItems.some(
+      ({ item }) =>
+        item.type === "user_message" &&
+        item.runId === latest.id &&
+        item.scheduledTaskId !== undefined,
     )
   ) {
     return null;
   }
-  const from = started?.modelSelection;
+  // The handoff row is committed before the provider starts. Use its destination
+  // during startup so the footer does not duplicate the committed handoff.
+  const from = projection.runs.findLast(
+    (run) =>
+      run.status !== "rolled_back" &&
+      (run.startedAt !== null || (run.status === "starting" && run.contextHandoffId !== null)),
+  )?.modelSelection;
   if (from === undefined || selection == null) return null;
   const source = providers.find((provider) => provider.instanceId === from.instanceId);
   const target = providers.find((provider) => provider.instanceId === selection.instanceId);
@@ -94,18 +66,7 @@ export function resolvePendingHandoff(
     (source?.continuation?.groupKey === undefined ||
       source.driver !== target?.driver ||
       source.continuation.groupKey !== target.continuation?.groupKey);
-  if (needsHandoff) return { from: [from], to: selection };
-  // The next turn delivers a merged-back fork's context; the fork's model is
-  // not in this projection, so only its provider is shown.
-  const mergedFrom = (projection.contextTransfers ?? []).flatMap((transfer) =>
-    transfer.type === "merge_back" &&
-    transfer.status === "pending" &&
-    transfer.targetThreadId === projection.thread.id &&
-    transfer.sourceProviderInstanceId !== null
-      ? [{ instanceId: transfer.sourceProviderInstanceId }]
-      : [],
-  );
-  return mergedFrom.length > 0 ? { from: mergedFrom, to: selection } : null;
+  return needsHandoff ? { from: [from], to: selection } : null;
 }
 
 export function resolveHandoffEndpoints(
@@ -172,6 +133,30 @@ export function resolveModelSwitchChange(
       ? { from: fromEffort.label, to: toEffort.label }
       : null;
   return modelChanged || effort ? { modelChanged, effort } : null;
+}
+
+/**
+ * The note under the message that switched models, such as `GPT-5 → Mini` or `Medium → High`,
+ * or null when the switch changed nothing visible.
+ */
+export function resolveModelSwitchLabel(
+  modelSwitch: OrchestrationV2ModelSwitch,
+  providers: ReadonlyArray<ServerProvider>,
+  displayModelName: (model: ServerProviderModel, provider: ServerProvider | undefined) => string = (
+    model,
+    provider,
+  ) => resolveModelShortName(model, provider?.driver) ?? model.name,
+): string | null {
+  const change = resolveModelSwitchChange(modelSwitch, providers);
+  if (change === null) return null;
+  const nameOf = (selection: ModelSelection) => {
+    const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
+    const model = provider?.models.find((candidate) => candidate.slug === selection.model);
+    return model ? displayModelName(model, provider) : selection.model;
+  };
+  const describe = (selection: ModelSelection, effort: string | undefined) =>
+    [change.modelChanged ? nameOf(selection) : null, effort].filter(Boolean).join(" ");
+  return `${describe(modelSwitch.from, change.effort?.from)} → ${describe(modelSwitch.to, change.effort?.to)}`;
 }
 
 /** The composer's reasoning control for the model; stated values only when the catalog lacks it. */

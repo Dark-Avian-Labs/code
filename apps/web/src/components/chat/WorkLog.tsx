@@ -39,69 +39,16 @@ export function WorkLogBlock({
 export function WorkLogList({ children }: { children: ReactNode }) {
   return (
     <GroupedRows value>
-      {/* No indent here: each row's WorkLogBranch indents it, leaving the tree rail its lane. */}
-      <div className="flex min-w-0 flex-col">{children}</div>
+      <div className="flex min-w-0 flex-col ps-4">{children}</div>
     </GroupedRows>
-  );
-}
-
-/*
- * The tree rail. Its colour is translucent, so no two pieces may overlap: a pixel painted twice
- * shows lighter. The rail is the 1px column at x 13–14, under the centre of the header's icon
- * (2px row padding + half the 24px icon column), on whole pixels so it stays crisp at 1x. A
- * branch leaves it on the row's first line at y 11–12 and stops 2px short of the row's icon.
- */
-const railPiece = "pointer-events-none absolute";
-const railColor = "bg-muted-foreground/30";
-const railCurveColor = "border-muted-foreground/30";
-
-/**
- * Hangs a row off the rail that drops from the icon of the group header above it, so an
- * expanded group reads as the children of that header. Each row draws its own piece of the
- * rail, so the tree survives virtualization: a ├ that carries the rail on, or a ╰ that ends it.
- */
-export function WorkLogBranch({ last, children }: { last: boolean; children: ReactNode }) {
-  return (
-    <div className="relative min-w-0 pl-5">
-      {last ? (
-        <span
-          aria-hidden
-          className={cn(
-            railPiece,
-            railCurveColor,
-            "top-0 left-[13px] h-3 w-[11px] rounded-bl-md border-b border-l",
-          )}
-        />
-      ) : (
-        <>
-          <span aria-hidden className={cn(railPiece, railColor, "inset-y-0 left-[13px] w-px")} />
-          <span
-            aria-hidden
-            className={cn(railPiece, railColor, "top-[11px] left-[14px] h-px w-2.5")}
-          />
-        </>
-      )}
-      {children}
-    </div>
-  );
-}
-
-/**
- * The top of the rail, drawn by an expanded group's header from just under its icon to its
- * bottom edge so the rail reads as one line into the first row. The header must be `relative`.
- */
-export function WorkLogBranchStem() {
-  return (
-    <span
-      aria-hidden
-      className={cn(railPiece, railColor, "top-[22px] bottom-0 left-[13px] w-px")}
-    />
   );
 }
 
 type RowContent = {
   icon?: ReactNode;
   label: ReactNode;
+  /** Links right after the label. They sit outside a toggle, which would hide them from assistive tech. */
+  beside?: ReactNode;
   trailing?: ReactNode;
   wrapLabel?: boolean;
 };
@@ -111,17 +58,28 @@ const focusRingClassName =
 
 type LineProps = Omit<ComponentProps<"div">, "className" | "style" | "children">;
 
-function WorkLogLine({ icon, label, trailing, wrapLabel, ...lineProps }: RowContent & LineProps) {
+function WorkLogLine({
+  icon,
+  label,
+  beside,
+  trailing,
+  wrapLabel,
+  ...lineProps
+}: RowContent & LineProps) {
+  const toggleRing = lineProps.role === "button" && focusRingClassName;
   return (
     <div
-      {...lineProps}
+      {...(beside ? {} : lineProps)}
       className={cn(
         "flex min-h-6 min-w-0 gap-1.5 text-sm leading-relaxed select-none [&_*]:select-none",
         wrapLabel ? "items-start" : "items-center",
-        lineProps.role === "button" && focusRingClassName,
+        !beside && toggleRing,
       )}
     >
-      <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
+      <div
+        {...(beside ? lineProps : {})}
+        className={cn("flex min-w-0 items-baseline gap-1.5", beside ? toggleRing : "flex-1")}
+      >
         {icon ? (
           <span className="relative min-w-6 shrink-0 leading-0">
             <span className="inline-block h-6 min-w-6 overflow-hidden align-[calc(0.5cap_-_0.75rem)]">
@@ -139,6 +97,11 @@ function WorkLogLine({ icon, label, trailing, wrapLabel, ...lineProps }: RowCont
           {label}
         </div>
       </div>
+      {beside ? (
+        <div className="mr-auto flex max-w-1/2 shrink-0 flex-wrap items-baseline gap-x-1.5">
+          {beside}
+        </div>
+      ) : null}
       {trailing}
     </div>
   );
@@ -180,6 +143,7 @@ type RowProps = Omit<ComponentProps<"div">, "className" | "style"> & {
 export function WorkLogRow({
   icon,
   label,
+  beside,
   trailing,
   wrapLabel = false,
   toggle,
@@ -195,6 +159,7 @@ export function WorkLogRow({
         {...toggle}
         icon={icon}
         label={label}
+        beside={beside}
         trailing={trailing}
         wrapLabel={wrapLabel}
       />
@@ -234,7 +199,7 @@ export function WorkLogDetails({
       className={cn(
         "cursor-auto",
         kind === "text"
-          ? "ms-7 flex max-h-96 flex-col gap-3 overflow-auto px-0.5 py-1 select-text [--timeline-composer-inset:0px]"
+          ? "ms-7 flex max-h-96 flex-col gap-3 overflow-auto px-0.5 py-1 select-text"
           : kind === "panel"
             ? "ms-1 mt-0.5 mb-1.5 pb-2"
             : kind === "compact-panel"

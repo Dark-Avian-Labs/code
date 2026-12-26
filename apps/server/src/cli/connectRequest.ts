@@ -1,10 +1,11 @@
-import { hostRequestCode } from "@t3tools/shared/hostRequest";
+import { hostRequestCode, maskHostRequestAddress } from "@t3tools/shared/hostRequest";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { Command, Flag } from "effect/cli";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
 import * as CliError from "effect/cli/CliError";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -12,6 +13,9 @@ import * as BootService from "../cloud/bootService.ts";
 import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as HostEnrollment from "../cloud/HostEnrollment.ts";
 import { hasCloudPublicConfig, relayUrlConfig } from "../cloud/publicConfig.ts";
+import * as ServerConfig from "../config.ts";
+import { isServerOwnershipHeld } from "../serverOwnership.ts";
+import { readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags } from "./config.ts";
 import { acquireRelayClientForLink, requireConnectAllowed, runCloudCommand } from "./connect.ts";
 import { resolveHostCliHint } from "./invocation.ts";
@@ -63,6 +67,7 @@ const ensureBackgroundServer = Effect.fn("cli.connect.request_service")(function
   baseDir: Option.Option<string>,
 ) {
   const serveCommand = yield* resolveHostCliHint("serve", baseDir);
+  const { serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
   return yield* (yield* BootService.BootService).status.pipe(
     Effect.flatMap((service) =>
       service.supported
@@ -78,8 +83,14 @@ const ensureBackgroundServer = Effect.fn("cli.connect.request_service")(function
           ),
     ),
     Effect.catch((error) =>
-      Effect.succeed(
-        `Background service not ready: ${error.message} Start \`${serveCommand}\` to finish linking.`,
+      // `t3 doctor` holds the ownership lock too, but only a server publishes a runtime record.
+      readPersistedServerRuntimeState(serverRuntimeStatePath).pipe(
+        Effect.map((record) =>
+          Option.isSome(record) && isServerOwnershipHeld(serverRuntimeStatePath)
+            ? "DAL Code is running here. Keep it running so it can link after approval."
+            : `Start \`${serveCommand}\` to finish linking.`,
+        ),
+        Effect.map((nextStep) => `Background service not ready: ${error.message} ${nextStep}`),
       ),
     ),
   );
@@ -98,6 +109,10 @@ export const requestHostEnrollment = Effect.fn("cli.connect.request_host")(funct
   yield* requireConnectAllowed;
   const address = flags.address.trim();
   if (!ADDRESS_PATTERN.test(address)) return yield* fail("Enter a valid email address.");
+  // `--json` prints the address masked, and masking a masked address changes nothing.
+  if (address === maskHostRequestAddress(address)) {
+    return yield* fail(`${address} is masked. Enter the full email address.`);
+  }
   // An existing link stays. Unlinking first is an explicit choice.
   if (yield* HostEnrollment.isLinkedLocally) {
     return yield* Console.log(flags.json ? ALREADY_LINKED_JSON : ALREADY_LINKED);
@@ -147,27 +162,6 @@ const requireRecord = HostEnrollment.readLocalHostRequest.pipe(
   ),
 );
 
-// The poller stores a generic hint. Only the CLI knows which launcher and --base-dir to use.
-const resolveRetryHint = Effect.fnUntraced(function* (
-  message: string,
-  baseDir: Option.Option<string>,
-) {
-  if (!message.endsWith(HostEnrollment.RETRY_HINT)) return message;
-  const connect = yield* resolveHostCliHint("connect", baseDir);
-  return (
-    message.slice(0, -HostEnrollment.RETRY_HINT.length) + HostEnrollment.formatRetryHint(connect)
-  );
-});
-
-const requestJson = Effect.fnUntraced(function* (
-  record: HostEnrollment.LocalHostRequest,
-  baseDir: Option.Option<string>,
-) {
-  if (record.lastError === null) return toJson(record);
-  const lastError = yield* resolveRetryHint(record.lastError, baseDir);
-  return toJson({ ...record, lastError });
-});
-
 const describeStatus = (record: HostEnrollment.LocalHostRequest) => {
   switch (record.status) {
     case "pending":
@@ -186,7 +180,7 @@ const describeStatus = (record: HostEnrollment.LocalHostRequest) => {
     case "expired":
     case "failed":
       return `${record.status[0]!.toUpperCase()}${record.status.slice(1)}. ${
-        record.lastError ?? HostEnrollment.RETRY_HINT
+        record.lastError ?? "Run `t3 connect --for <email>` to ask again."
       }`;
   }
 };
@@ -208,10 +202,10 @@ const requestStatusCommand = Command.make("status", {
         const record = expired ? { ...saved, status: "expired" as const, lastError: null } : saved;
         yield* Console.log(
           flags.json
-            ? yield* requestJson(record, flags.baseDir)
+            ? toJson(record)
             : [
                 `T3 Connect request for ${record.maskedAddress}`,
-                `  Status             ${yield* resolveRetryHint(describeStatus(record), flags.baseDir)}`,
+                `  Status             ${describeStatus(record)}`,
                 `  Verification code  ${codeOf(record)}`,
                 `  Expires            ${record.expiresAt}`,
               ].join("\n"),
@@ -258,7 +252,7 @@ const requestCancelCommand = Command.make("cancel", {
         }
         yield* Console.log(
           flags.json
-            ? yield* requestJson(next, flags.baseDir)
+            ? toJson(next)
             : next.status === "cancelled"
               ? "Request cancelled. It cannot be approved now."
               : `The request was already ${next.status}.`,

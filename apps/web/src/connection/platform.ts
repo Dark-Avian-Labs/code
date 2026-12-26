@@ -24,18 +24,18 @@ import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorizat
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { clearIssueCommentDraftsEnvironment } from "@t3tools/client-runtime/state/issues";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthStandardClientScopes,
   type DesktopBridge,
   type DesktopEnvironmentBootstrap,
   type DesktopSshEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
-  type EnvironmentId,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
-} from "@t3tools/contracts";
-import { isSshAuthFailure } from "@t3tools/shared/sshAuthFailure";
+} from "@t3tools/contracts/ipc";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -43,11 +43,15 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { APP_VERSION } from "../branding";
+import { readRunningAppVersion } from "../state/desktopUpdate";
+import { getClientLabs, getClientTelemetryTier } from "../cloud/publicConfig";
+import { requestSessionStateEffect } from "../environments/primary/auth";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
+import { primaryHttpLayer } from "../lib/runtime";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -208,11 +212,10 @@ function sshPreparationError(cause: unknown) {
       detail: message,
     });
   }
-  const detail = translatableDetail(msg`Could not prepare the SSH environment: ${{ message }}`);
-  // A refused login cannot succeed without the user, and retrying it can lock the account.
-  return isSshAuthFailure(message)
-    ? new ConnectionBlockedError({ reason: "authentication", ...detail })
-    : new ConnectionTransientError({ reason: "remote-unavailable", ...detail });
+  return new ConnectionTransientError({
+    reason: "remote-unavailable",
+    ...translatableDetail(msg`Could not prepare the SSH environment: ${{ message }}`),
+  });
 }
 
 // IPC keeps running after its waiter is interrupted. A retry can adopt only
@@ -228,21 +231,17 @@ const releaseSshTunnelClaim = (bridge: DesktopBridge, claim: string) =>
     catch: sshPreparationError,
   }).pipe(Effect.ignore({ log: "Warn" }));
 
-const sshSetupKey = (
-  target: DesktopSshEnvironmentTarget,
-  claimTunnel: boolean,
-  issuePairingToken: boolean,
-) => `${claimTunnel}:${issuePairingToken}:${sshTargetKey(target)}`;
+const sshSetupKey = (target: DesktopSshEnvironmentTarget, claimTunnel: boolean) =>
+  `${claimTunnel}:${sshTargetKey(target)}`;
 
 const ensureDesktopSshEnvironment = (
   bridge: DesktopBridge,
   target: DesktopSshEnvironmentTarget,
   claimTunnel: boolean,
-  issuePairingToken = true,
 ) =>
   Effect.tryPromise({
     try: (signal) => {
-      const key = sshSetupKey(target, claimTunnel, issuePairingToken);
+      const key = sshSetupKey(target, claimTunnel);
       const pending = pendingSshSetups.get(key);
       if (pending?.signal.aborted) {
         pending.signal = signal;
@@ -250,7 +249,7 @@ const ensureDesktopSshEnvironment = (
       }
       const setup = {
         promise: bridge.ensureSshEnvironment(target, {
-          issuePairingToken,
+          issuePairingToken: true,
           ...(claimTunnel ? { claimTunnel } : {}),
         }),
         signal,
@@ -330,25 +329,26 @@ const authenticateDesktopSshEnvironment = Effect.fn(
   }
   const access = yield* Effect.tryPromise({
     try: () => bridge.bootstrapSshBearerSession(bootstrap.httpBaseUrl, pairingToken),
-    catch: (cause) => {
-      const error = sshPreparationError(cause);
-      // A reused remote server on another build can fail to decode the grant
-      // the desktop's runner just minted, and answers 500 on every retry.
-      if (
-        error._tag === "ConnectionBlockedError" ||
-        descriptor.serverVersion === APP_VERSION ||
-        !error.detail.includes("[ssh_http:500]")
-      ) {
-        return error;
-      }
-      return new ConnectionBlockedError({
-        reason: "configuration",
-        detail: m(
-          msg`${{ label: descriptor.label }} runs DAL Code ${{ serverVersion: descriptor.serverVersion }}, but this desktop is ${{ appVersion: APP_VERSION }}, and that server could not accept its pairing. Restart the T3 server on ${{ label: descriptor.label }} so it runs ${{ appVersion: APP_VERSION }}, then retry.`,
-        ),
-      });
-    },
-  });
+    catch: sshPreparationError,
+  }).pipe(
+    Effect.catch(
+      Effect.fnUntraced(function* (error) {
+        // A reused remote server on another build can fail to decode the grant
+        // the desktop's runner just minted, and answers 500 on every retry.
+        if (error._tag === "ConnectionBlockedError" || !error.detail.includes("[ssh_http:500]")) {
+          return yield* error;
+        }
+        const appVersion = yield* Effect.promise(() => readRunningAppVersion(bridge));
+        if (descriptor.serverVersion === appVersion) return yield* error;
+        return yield* new ConnectionBlockedError({
+          reason: "configuration",
+          detail: m(
+            msg`${{ label: descriptor.label }} runs DAL Code ${{ serverVersion: descriptor.serverVersion }}, but this desktop is ${{ appVersion }}, and that server could not accept its pairing. Restart the T3 server on ${{ label: descriptor.label }} so it runs ${{ appVersion }}, then retry.`,
+          ),
+        });
+      }),
+    ),
+  );
   return {
     environmentId: descriptor.environmentId,
     label: descriptor.label,
@@ -370,7 +370,10 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
     const m = yield* Effect.promise(() => getMessages());
     const bearerToken = input.bearerToken;
     if (bearerToken !== undefined) {
-      const bootstrap = yield* ensureDesktopSshEnvironment(bridge, input.target, false, false);
+      const bootstrap = yield* Effect.tryPromise({
+        try: () => bridge.ensureSshEnvironment(input.target, { issuePairingToken: false }),
+        catch: sshPreparationError,
+      });
       // Check identity before sending saved credentials or pairing.
       const descriptor = yield* Effect.tryPromise({
         try: () => bridge.fetchSshEnvironmentDescriptor(bootstrap.httpBaseUrl),
@@ -410,6 +413,11 @@ const ANALYTICS_DEVICE_ID_KEY = "t3code:analytics-device-id";
 
 // Lives as long as this browser profile's site data. Storage can be blocked, which only drops the id.
 const analyticsDevice = {
+  enabled: () => {
+    const tier = getClientTelemetryTier();
+    return tier !== null && tier !== "off";
+  },
+  labs: getClientLabs,
   id: Effect.sync(
     Option.liftThrowable(() => {
       const existing = window.localStorage.getItem(ANALYTICS_DEVICE_ID_KEY);
@@ -420,6 +428,33 @@ const analyticsDevice = {
     }),
   ),
 };
+
+const PRIMARY_SESSION_CHECK_TIMEOUT = Duration.seconds(3);
+
+export const resolveDesktopPrimaryBearerToken = Effect.fn(
+  "web.connectionPlatform.primaryAuth.bearerToken",
+)(function* () {
+  // Replaces a token the server no longer accepts. The attempt itself reports a server that is down,
+  // and building the client dies when the desktop app has no address for its server yet.
+  if (typeof window !== "undefined" && window.desktopBridge !== undefined) {
+    yield* requestSessionStateEffect.pipe(
+      Effect.provide(primaryHttpLayer),
+      Effect.timeoutOption(PRIMARY_SESSION_CHECK_TIMEOUT),
+      Effect.catchCause(() => Effect.void),
+    );
+  }
+  const token = yield* Effect.tryPromise({
+    try: () => readDesktopPrimaryBearerToken(),
+    catch: (cause) =>
+      new ConnectionTransientError({
+        reason: "remote-unavailable",
+        ...translatableDetail(
+          msg`Could not load the desktop primary credential: ${{ cause: String(cause) }}`,
+        ),
+      }),
+  });
+  return Option.fromNullishOr(token);
+});
 
 const layerCapabilities = Layer.effectContext(
   Effect.sync(() => {
@@ -461,22 +496,7 @@ const layerCapabilities = Layer.effectContext(
       deviceId: Effect.succeedNone,
     });
     const primaryAuth = ClientCapabilities.PrimaryEnvironmentAuth.of({
-      bearerToken: Effect.tryPromise({
-        try: async () => {
-          if (!(await readDesktopPrimaryBearerToken())) return null;
-          const primary = readPrimaryEnvironmentTarget();
-          return primary?.source === "desktop-managed"
-            ? PrimaryEnvironmentHttpLayer.bindDesktopPrimaryBearerHandle(primary.target.httpBaseUrl)
-            : null;
-        },
-        catch: (cause) =>
-          new ConnectionTransientError({
-            reason: "remote-unavailable",
-            ...translatableDetail(
-              msg`Could not load the desktop primary credential: ${{ cause: String(cause) }}`,
-            ),
-          }),
-      }).pipe(Effect.map(Option.fromNullishOr)),
+      bearerToken: resolveDesktopPrimaryBearerToken(),
     });
     const ssh = ClientCapabilities.SshEnvironmentGateway.of({
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(
@@ -509,10 +529,8 @@ const layerCapabilities = Layer.effectContext(
         if (bridge === undefined) {
           return;
         }
-        pendingSshSetups.delete(sshSetupKey(target, false, true));
-        pendingSshSetups.delete(sshSetupKey(target, true, true));
-        pendingSshSetups.delete(sshSetupKey(target, false, false));
-        pendingSshSetups.delete(sshSetupKey(target, true, false));
+        pendingSshSetups.delete(sshSetupKey(target, false));
+        pendingSshSetups.delete(sshSetupKey(target, true));
         yield* Effect.tryPromise({
           try: () => bridge.disconnectSshEnvironment(target),
           catch: (cause) =>

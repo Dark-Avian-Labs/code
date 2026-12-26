@@ -3,13 +3,11 @@ import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { describe, expect, it } from "vite-plus/test";
 
-import { collectComposerInlineTokens } from "./composerInlineTokens.ts";
 import {
   detectComposerTrigger,
   parseSideChatCommand,
   serializeComposerFileLink,
 } from "./composerTrigger.ts";
-import { resolveMarkdownFileLinkTarget } from "./markdownLinks.ts";
 
 interface MarkdownNode {
   readonly type: string;
@@ -109,6 +107,24 @@ describe("detectComposerTrigger", () => {
     },
   );
 
+  it("detects a pull request right after full-width punctuation", () => {
+    for (const [text, query] of [
+      ["请看，#", ""],
+      ["请看，#123", "123"],
+      ["请看，#123，#456", "456"],
+    ] as const) {
+      expect(detectComposerTrigger(text, text.length)).toEqual({
+        kind: "pull-request",
+        query,
+        rangeStart: text.lastIndexOf("#"),
+        rangeEnd: text.length,
+      });
+    }
+    for (const text of ["请看，#123，再看", "color:#fff", "foo#123"]) {
+      expect(detectComposerTrigger(text, text.length)).toBeNull();
+    }
+  });
+
   it.each(["$", ":"])("detects %s skill prefixes and their source range", (prefix) => {
     const text = `Use ${prefix}review`;
     expect(detectComposerTrigger(text, text.length)).toEqual({
@@ -128,6 +144,14 @@ describe("detectComposerTrigger", () => {
       rangeEnd: text.length,
     });
     expect(detectComposerTrigger("价格，$5", "价格，$5".length)).toBeNull();
+    const colon = "请用，:review";
+    expect(detectComposerTrigger(colon, colon.length)).toEqual({
+      kind: "skill",
+      query: "review",
+      rangeStart: "请用，".length,
+      rangeEnd: colon.length,
+    });
+    expect(detectComposerTrigger("请用，:review，再看", "请用，:review，再看".length)).toBeNull();
   });
 
   it("detects a path right after full-width punctuation", () => {
@@ -152,8 +176,28 @@ describe("detectComposerTrigger", () => {
     expect(detectComposerTrigger(named, named.length)).toMatchObject({ query: "docs/说明，草稿" });
   });
 
+  it("opens a path mention after a word-leading parenthesis and closes on an extra )", () => {
+    for (const [text, query] of [
+      ["see (@src", "src"],
+      ["(@app/(home)/a.ts", "app/(home)/a.ts"],
+    ] as const) {
+      expect(detectComposerTrigger(text, text.length)).toEqual({
+        kind: "path",
+        query,
+        rangeStart: text.indexOf("@"),
+        rangeEnd: text.length,
+      });
+    }
+    for (const text of ["(@src/app.ts)", "foo(@bar"]) {
+      expect(detectComposerTrigger(text, text.length)).toBeNull();
+    }
+  });
+
   it.each([
     "budget $9.99",
+    "予算 ￥１００",
+    "price $١٬٢٣٤٫٥٠",
+    "[budget $50]",
     "*about $20/month*",
     "**Total: $5**",
     "~~was $10~~",
@@ -183,22 +227,6 @@ describe("detectComposerTrigger", () => {
 });
 
 describe("serializeComposerFileLink", () => {
-  it("round trips project folder links outside known POSIX roots", () => {
-    const path = "/work/Shared code";
-    const markdown = serializeComposerFileLink(path);
-    expect(collectComposerInlineTokens(`${markdown} `)).toMatchObject([
-      { type: "mention", value: path, source: markdown },
-    ]);
-    const paragraph = unified().use(remarkParse).parse(markdown).children[0];
-    expect(paragraph?.type).toBe("paragraph");
-    const link = paragraph && "children" in paragraph ? paragraph.children?.[0] : undefined;
-    expect(link?.type).toBe("link");
-    if (link?.type === "link" && "url" in link) {
-      expect(resolveMarkdownFileLinkTarget(link.url, "/tmp/active")).toBe(path);
-      expect(link.url).toBe("file:///work/Shared%20code");
-    }
-  });
-
   it("encodes markdown-sensitive destination characters", () => {
     expect(serializeComposerFileLink("docs/My File (draft).md")).toBe(
       "[My File (draft).md](docs/My%20File%20%28draft%29.md)",
@@ -226,6 +254,8 @@ describe("parseSideChatCommand", () => {
       prompt: "why does this fail?\nline two",
     });
     expect(parseSideChatCommand("/btw check @src/a.ts")).toEqual({ prompt: "check @src/a.ts" });
+    expect(parseSideChatCommand("/btw /BTW why?")).toEqual({ prompt: "why?" });
+    expect(parseSideChatCommand("/side /btw returns 404")).toEqual({ prompt: "/btw returns 404" });
   });
 
   it("keeps the first line's indentation of a fragment on the lines after /side", () => {

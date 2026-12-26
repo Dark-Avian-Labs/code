@@ -1,4 +1,5 @@
 import { Spinner } from "~/components/ui/spinner";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   PullRequestActor,
   PullRequestCheck,
@@ -8,8 +9,7 @@ import type {
   PullRequestMergeability,
   PullRequestReviewDecision,
   PullRequestState,
-  ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import {
   CircleCheckIcon,
@@ -455,12 +455,21 @@ export function pullRequestReviewOutcomeLabel(
 
 export function PullRequestReviewOutcomeBadge({
   outcome,
+  historical,
   className,
 }: {
   outcome: PullRequestReviewOutcome;
+  historical: boolean;
   className?: string;
 }) {
   const m = useMessages();
+  if (historical) {
+    return (
+      <Badge size="sm" variant="outline" className={className}>
+        {m(msg("Previously approved"))}
+      </Badge>
+    );
+  }
   const presentation = REVIEW_OUTCOME_PRESENTATION[outcome];
   return (
     <Badge size="sm" variant={presentation.badgeVariant} className={className}>
@@ -498,7 +507,6 @@ export function PullRequestActorAvatar({
       alt=""
       src={avatarUrl}
       loading="lazy"
-      referrerPolicy="no-referrer"
       className={cn("size-4 shrink-0 rounded-full bg-muted object-cover", className)}
       onError={() => setFailedAvatarUrl(avatarUrl)}
     />
@@ -731,7 +739,7 @@ export function summarizePullRequestChecks(
     );
   }
   if (pending > 0) return resolve(msg`${{ pending }} of ${{ total: checks.length }} running`);
-  return passed > 0
+  return passed === checks.length
     ? resolve(msg("All checks passed"))
     : resolve(msg`${{ passed }} of ${{ total: checks.length }} passing`);
 }

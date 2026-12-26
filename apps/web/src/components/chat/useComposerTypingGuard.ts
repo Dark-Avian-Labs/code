@@ -5,19 +5,14 @@ import {
   updateComposerTypingGuard,
 } from "./composerTypingGuard";
 
-export function useComposerTypingGuard(
-  scope: string,
-  requestIds: readonly string[],
-  draftQuestionIds: readonly string[] = [],
-) {
-  const requestsKey = JSON.stringify([requestIds, draftQuestionIds]);
+export function useComposerTypingGuard(scope: string, requestIds: readonly string[]) {
+  const requestsKey = JSON.stringify(requestIds);
   const [snapshot, setSnapshot] = useState(() => ({
     scope,
     requestsKey,
     state: updateComposerTypingGuard(createComposerTypingGuardState(), {
       type: "requests",
       requestIds,
-      draftQuestionIds,
       now: Date.now(),
     }),
   }));
@@ -30,7 +25,7 @@ export function useComposerTypingGuard(
         current.scope === scope
           ? current.state
           : { ...createComposerTypingGuardState(), focused: current.state.focused },
-        { type: "requests", requestIds, draftQuestionIds, now: Date.now() },
+        { type: "requests", requestIds, now: Date.now() },
       ),
     }));
   }
@@ -46,19 +41,12 @@ export function useComposerTypingGuard(
   const onSend = () => dispatch({ type: "send" });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules a timer that releases held requests once typing has been idle long enough
   useEffect(() => {
-    if (![...state.held].some((id) => !draftQuestionIds.includes(id))) return;
+    if (state.held.size === 0) return;
     const timeout = window.setTimeout(
-      () => dispatch({ type: "idle", draftQuestionIds }),
+      () => dispatch({ type: "idle" }),
       Math.max(0, state.lastTypedAt + COMPOSER_TYPING_IDLE_MS - Date.now()),
     );
     return () => window.clearTimeout(timeout);
-  }, [state.held, state.lastTypedAt, draftQuestionIds, dispatch]);
-  return {
-    heldRequestIds: state.held,
-    onDraftChange,
-    onFocus,
-    onBlur,
-    onSend,
-    onReveal: (ids: readonly string[]) => dispatch({ type: "reveal", requestIds: ids }),
-  };
+  }, [state.held, state.lastTypedAt, dispatch]);
+  return { heldRequestIds: state.held, onDraftChange, onFocus, onBlur, onSend };
 }

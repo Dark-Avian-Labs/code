@@ -1,4 +1,4 @@
-import { isLocalEditorFileUrl, LOCAL_FILE_LINK_SCHEMES } from "@t3tools/contracts";
+import { isLocalEditorFileUrl, LOCAL_FILE_LINK_SCHEMES } from "@t3tools/contracts/editor";
 import type { Root } from "hast";
 import { defaultSchema, sanitize, type Schema } from "hast-util-sanitize";
 
@@ -172,8 +172,7 @@ export function rehypePreserveImageSourceMeta() {
 }
 
 const IMAGE_SRC_PROTOCOLS = [...(defaultSchema.protocols?.src ?? []), "file", "t3-context"];
-const LINK_HREF_PROTOCOLS = [...(defaultSchema.protocols?.href ?? []), "tel"];
-const NORMALIZED_HREF_SCHEMES = new Set([...LINK_HREF_PROTOCOLS, "file"]);
+const NORMALIZED_HREF_SCHEMES = new Set([...(defaultSchema.protocols?.href ?? []), "file"]);
 
 // The sanitizer compares schemes case-sensitively, so lowercase accepted link schemes first.
 function normalizeHrefScheme(href: string): string {
@@ -251,7 +250,7 @@ export const CHAT_MARKDOWN_SANITIZE_SCHEMA = {
   protocols: {
     ...defaultSchema.protocols,
     href: [
-      ...LINK_HREF_PROTOCOLS,
+      ...(defaultSchema.protocols?.href ?? []),
       "file",
       "sandbox",
       "t3-citation",

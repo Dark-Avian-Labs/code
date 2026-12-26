@@ -2,7 +2,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { type CloudAccountSource, createCloudAccountService } from "./cloudAccountService.ts";
 
-type Emit = (user: { readonly id: string } | null | undefined, clientId?: string) => void;
+type Emit = (
+  user: { readonly id: string } | null | undefined,
+  clientId?: string,
+  signedInSessions?: ReadonlyArray<unknown>,
+) => void;
 
 function makeSource() {
   let listener: Parameters<CloudAccountSource["addListener"]>[0] | null = null;
@@ -14,8 +18,8 @@ function makeSource() {
       };
     },
   };
-  const emit: Emit = (user, clientId = "client_1") =>
-    listener?.({ user, client: { id: clientId } });
+  const emit: Emit = (user, clientId = "client_1", signedInSessions = []) =>
+    listener?.({ user, client: { id: clientId, signedInSessions } });
   return { source, emit, isSubscribed: () => listener !== null };
 }
 
@@ -134,6 +138,8 @@ describe("createCloudAccountService", () => {
     emit(null, "");
     emit(null, "client_init");
     emit(null, "client_DUMMY_ID");
+    // Back online: the real client, before its session is selected.
+    emit(null, "client_1", [{}]);
     expect(service.getState()).toEqual({ _tag: "Unobserved" });
     expect(log).toEqual([]);
 
@@ -212,48 +218,6 @@ describe("createCloudAccountService", () => {
       "prepare:a",
       "activate:a:true",
     ]);
-  });
-
-  async function failSwitchFromAToB(cleanUpFailures: number) {
-    const log: string[] = [];
-    const activated = Promise.withResolvers<void>();
-    const failed = Promise.withResolvers<void>();
-    const signedOut = Promise.withResolvers<void>();
-    let failures = cleanUpFailures;
-    const service = createCloudAccountService<CloudAccountSource>({
-      deactivate: () => log.push("deactivate"),
-      detach: () => log.push("detach"),
-      cleanUp: async ({ accountId, wasActive }) => {
-        log.push(`cleanUp:${accountId}:${wasActive}`);
-        if (failures-- > 0) {
-          queueMicrotask(failed.resolve);
-          throw new Error("cleanup failed");
-        }
-        if (service.getState()._tag === "SignedOut") signedOut.resolve();
-      },
-      activate: ({ accountId }) => {
-        log.push(`activate:${accountId}`);
-        activated.resolve();
-      },
-    });
-    const { source, emit } = makeSource();
-    service.attach(source);
-    emit({ id: "a" });
-    await activated.promise;
-    emit({ id: "b" });
-    await failed.promise;
-    expect(service.getState()).toMatchObject({ _tag: "Failed", accountId: "b" });
-    expect(log.splice(0)).toEqual(["activate:a", "deactivate", "cleanUp:a:true"]);
-    return { service, log, emit, signedOut: signedOut.promise };
-  }
-
-  it("signs out the previous account when switching away from it failed to clean up", async () => {
-    const { service, log, emit, signedOut } = await failSwitchFromAToB(1);
-    emit(null);
-    await signedOut;
-
-    expect(service.getState()).toEqual({ _tag: "SignedOut" });
-    expect(log).toEqual(["deactivate", "cleanUp:a:true"]);
   });
 
   it("releases credentials and stops observing when detached", async () => {

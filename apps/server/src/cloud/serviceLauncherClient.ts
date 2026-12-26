@@ -1,4 +1,4 @@
-import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
+import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
@@ -30,16 +30,14 @@ import {
 import {
   decodeServiceLauncherContext,
   decodeServiceLauncherParentMessage,
-  parseServiceState,
   SERVICE_LAUNCHER_CONTEXT_ENV,
-  SERVICE_STATE_FILE,
   SERVICE_UNIT_ENV,
   serviceUnitLogPathOf,
   type ServiceLauncherChildMessage,
   type ServiceLauncherParentMessage,
   type SupportedLauncherProtocol,
 } from "./serviceProtocol.ts";
-import { CLEAR_STALE_OOM_AVOID_SCRIPT, RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
+import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 
 export class ServiceLauncherClientError extends Schema.TaggedError<ServiceLauncherClientError>()(
   "ServiceLauncherClientError",
@@ -388,22 +386,20 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
   const platform = yield* HostProcess.Platform;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   if (context?.protocol === 3) yield* Effect.forkScoped(capLegacyLauncherLog());
-  // The launcher that commits a remote update is the old one; its reload after commit keeps
-  // oomd's watch only if the policy is mirrored before it, and loads a stale `avoid` unless cleared.
-  const runShell = (script: string) =>
-    spawner
-      .exitCode(
-        ChildProcess.make("/bin/sh", ["-c", script], {
-          env: environment,
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
-        }),
-      )
-      .pipe(Effect.timeout("30 seconds"), Effect.ignore);
-  const prepareForLauncherReload =
+  // The launcher that commits a remote update is the old one; its reload after commit
+  // keeps oomd's watch only if the policy is mirrored before it.
+  const keepOomdWatch =
     platform === "linux"
-      ? Effect.andThen(runShell(CLEAR_STALE_OOM_AVOID_SCRIPT), runShell(RESTORE_OOMD_WATCH_SCRIPT))
+      ? spawner
+          .exitCode(
+            ChildProcess.make("/bin/sh", ["-c", RESTORE_OOMD_WATCH_SCRIPT], {
+              env: environment,
+              stdin: "ignore",
+              stdout: "ignore",
+              stderr: "ignore",
+            }),
+          )
+          .pipe(Effect.timeout("30 seconds"), Effect.ignore)
       : Effect.void;
 
   const exchange = (
@@ -485,41 +481,29 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
   const prepareTrial = (input: { readonly baseDir: string }) =>
     pending !== undefined
       ? Effect.andThen(
-          prepareForLauncherReload,
+          keepOomdWatch,
           exchange(
             { type: "prepared", updateId: pending.id },
             (reply) => reply.type === "committed" && reply.updateId === pending.id,
           ).pipe(
-            // An older launcher may finish slow cleanup before it replies; its durable commit is the decision.
-            Effect.catchIf(
-              (error) => error.operation === "timeout",
-              (error) =>
-                fs.readFileString(path.join(input.baseDir, "runtime", SERVICE_STATE_FILE)).pipe(
-                  Effect.map(parseServiceState),
-                  Effect.orElseSucceed(() => undefined),
-                  Effect.flatMap((state) =>
-                    state?.update?.id === pending.id && state.update.status === "committed"
-                      ? Effect.void
-                      : Effect.fail(error),
+            Effect.flatMap((reply) =>
+              reply.type !== "committed"
+                ? Effect.die("service launcher returned an impossible prepared response")
+                : repointLaunchers({
+                    baseDir: input.baseDir,
+                    targetVersion: pending.targetVersion,
+                  }).pipe(
+                    Effect.provideService(FileSystem.FileSystem, fs),
+                    Effect.provideService(Path.Path, path),
+                    Effect.provideService(HostProcess.Environment, environment),
+                    Effect.provideService(HostProcess.Platform, platform),
+                    Effect.as({
+                      id: pending.id,
+                      fromVersion: pending.fromVersion,
+                      targetVersion: pending.targetVersion,
+                      status: "committed" as const,
+                    }),
                   ),
-                ),
-            ),
-            Effect.andThen(
-              repointLaunchers({
-                baseDir: input.baseDir,
-                targetVersion: pending.targetVersion,
-              }).pipe(
-                Effect.provideService(FileSystem.FileSystem, fs),
-                Effect.provideService(Path.Path, path),
-                Effect.provideService(HostProcess.Environment, environment),
-                Effect.provideService(HostProcess.Platform, platform),
-                Effect.as({
-                  id: pending.id,
-                  fromVersion: pending.fromVersion,
-                  targetVersion: pending.targetVersion,
-                  status: "committed" as const,
-                }),
-              ),
             ),
           ),
         )

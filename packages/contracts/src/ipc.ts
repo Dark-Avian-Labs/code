@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import type { DatabaseMigrationProgress, EnvironmentTheme } from "./server.ts";
+import type { DatabaseMigrationProgress } from "./server.ts";
 import type { PreviewCaptureFailureEncoded } from "./previewCapture.ts";
 
 import { SnapShotSource } from "./chatAttachment.ts";
@@ -407,12 +407,6 @@ export const DesktopEnvironmentBootstrapSchema = Schema.Struct({
   bootstrapToken: Schema.optionalKey(Schema.String),
 });
 
-export const DesktopLocalEnvironmentBearerTokenOptionsSchema = Schema.Struct({
-  rejectedToken: Schema.optionalKey(Schema.String),
-});
-export type DesktopLocalEnvironmentBearerTokenOptions =
-  typeof DesktopLocalEnvironmentBearerTokenOptionsSchema.Type;
-
 export const DesktopSshEnvironmentTargetSchema = Schema.Struct({
   alias: Schema.String,
   hostname: Schema.String,
@@ -629,13 +623,6 @@ export interface DesktopPreviewFavicon {
   capturedAt: number;
 }
 
-export interface DesktopPreviewDialog {
-  id: number;
-  type: string;
-  message: string;
-  defaultValue: string;
-}
-
 export interface DesktopPreviewTabState {
   tabId: string;
   webContentsId: number | null;
@@ -654,15 +641,7 @@ export interface DesktopPreviewTabState {
   /** A streamed viewer's panel size, which a fill tab takes while no desktop window shows it. */
   viewerSize: { readonly width: number; readonly height: number } | null;
   favicon?: DesktopPreviewFavicon;
-  dialog?: DesktopPreviewDialog;
-  /** An HTTP sign-in the page is waiting on; answer it with `respondToAuth`. */
-  authChallenge?: DesktopPreviewAuthChallenge;
   updatedAt: string;
-}
-
-export interface DesktopPreviewAuthChallenge {
-  readonly id: string;
-  readonly message: string;
 }
 
 export const DesktopPreviewTabIdSchema = Schema.String.check(Schema.isTrimmed()).check(
@@ -1055,7 +1034,6 @@ export const DesktopPortForwardSchema = Schema.Struct({
 export type DesktopPortForward = typeof DesktopPortForwardSchema.Type;
 
 export const DesktopSharesLoopbackInputSchema = Schema.Struct({ environmentId: EnvironmentId });
-export const DesktopLoopbackBeaconInputSchema = Schema.Struct({ url: Schema.String });
 
 export const DesktopPortForwardInputSchema = Schema.Struct({
   environmentId: EnvironmentId,
@@ -1095,19 +1073,6 @@ export const DesktopPreviewSetShownInputSchema = Schema.Struct({
   shown: Schema.Boolean,
 });
 
-export const DesktopPreviewRespondToAuthInputSchema = Schema.Struct({
-  tabId: DesktopPreviewTabIdSchema,
-  challengeId: Schema.String,
-  /** Null cancels the sign-in, which shows the page's own 401 response. */
-  credentials: Schema.NullOr(Schema.Struct({ username: Schema.String, password: Schema.String })),
-});
-
-export const DesktopPreviewAnswerDialogInputSchema = Schema.Struct({
-  tabId: DesktopPreviewTabIdSchema,
-  dialogId: Schema.Number,
-  accept: Schema.Boolean,
-});
-
 export const DesktopPreviewSetCaptureDrawnInputSchema = Schema.Struct({
   tabId: DesktopPreviewTabIdSchema,
   drawn: Schema.Boolean,
@@ -1143,6 +1108,27 @@ export const DesktopMediaReadSchema = Schema.Struct({
   data: Schema.Uint8Array,
 });
 export type DesktopMediaRead = typeof DesktopMediaReadSchema.Type;
+
+export const DesktopCopyFileInputSchema = Schema.Struct({
+  /** Where `path` is; both are null for media that is not a file of an environment. */
+  environmentId: Schema.NullOr(Schema.String),
+  path: Schema.NullOr(Schema.String),
+  /** Serves the same file, for one that is not on this computer. */
+  url: Schema.String,
+  name: Schema.String,
+});
+export type DesktopCopyFileInput = typeof DesktopCopyFileInputSchema.Type;
+
+/** `superseded`: a newer copy took over the clipboard before this one finished. */
+export const DesktopCopyFileResultSchema = Schema.Literals([
+  "copied",
+  "superseded",
+  "fetch-failed",
+  "web-page",
+  "write-failed",
+  "clipboard-failed",
+]);
+export type DesktopCopyFileResult = typeof DesktopCopyFileResultSchema.Type;
 
 /** `value` is the resolved locale from `prepare` and the transcript from `transcribe`. */
 export const DesktopAppleSpeechResultSchema = Schema.Union([
@@ -1184,6 +1170,8 @@ export interface DesktopBridge {
   onSystemResume: (listener: () => void) => () => void;
   onTrackpadScrollBegin: (listener: () => void) => () => void;
   onTrackpadScrollEnd: (listener: () => void) => () => void;
+  /** Chromium can hold a `localStorage` write in memory for up to a minute; this commits it to disk. */
+  flushLocalStorage?: () => Promise<void>;
   /**
    * Renderer `window.focus()` cannot raise an Electron window, and on Wayland
    * only the main process can spend a notification click's activation token.
@@ -1211,17 +1199,8 @@ export interface DesktopBridge {
   setLocalEnvironmentEnabled: (enabled: boolean) => Promise<void>;
   /** The environment ID recorded in this app's T3 home, such as its own machine's background service. */
   getHostEnvironmentId?: () => Promise<string | null>;
-  /** Windows desktop reads this machine's userdata themes even while the local environment is off. */
-  getLocalEnvironmentThemes?: () => Promise<ReadonlyArray<EnvironmentTheme>>;
-  onLocalEnvironmentThemes?: (
-    listener: (themes: ReadonlyArray<EnvironmentTheme>) => void,
-  ) => () => void;
-  readLocalThemeBackground?: (
-    themeId: string,
-  ) => Promise<{ readonly mime: string; readonly base64: string } | null>;
-  getLocalEnvironmentBearerToken: (
-    options?: DesktopLocalEnvironmentBearerTokenOptions,
-  ) => Promise<string>;
+  /** `rejectedToken` is one the local server refused: it is replaced, never returned again. */
+  getLocalEnvironmentBearerToken: (rejectedToken?: string) => Promise<string>;
   getClientSettings: () => Promise<ClientSettings | null>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   getConnectionCatalog: () => Promise<string | null>;
@@ -1292,6 +1271,10 @@ export interface DesktopBridge {
   readMedia: (url: string) => Promise<DesktopMediaRead | null>;
   /** Writes a PNG from the main process; the renderer's clipboard rejects writes while the window is unfocused. */
   writeClipboardPng: (png: Uint8Array) => Promise<void>;
+  /** Puts a file itself on the OS clipboard; absent in desktop versions without it. */
+  copyFile?: (input: DesktopCopyFileInput) => Promise<DesktopCopyFileResult>;
+  /** Consumes a native Ctrl+V in a WSL desktop window when Chromium supplied no paste data. */
+  takeWslImagePaste?: () => Promise<Uint8Array | null>;
   openSystemSettings: (pane: SystemSettingsPane) => Promise<boolean>;
   checkSystemPermission: (pane: SystemSettingsPane) => Promise<boolean>;
   probeRemoteEditors: () => Promise<readonly EditorId[]>;
@@ -1310,6 +1293,8 @@ export interface DesktopBridge {
     threadPopoutName?: string,
   ) => () => void;
   getWindowZoomFactor: () => number;
+  /** Whether the main window is minimized or hidden, which its page cannot see while a pop-out is open. */
+  onWindowHiddenStateChange: (listener: (hidden: boolean) => void) => () => void;
   getUpdateState: () => Promise<DesktopUpdateState>;
   /** `minimumVersion` is a track switch's checked release; nothing older is offered after. */
   setUpdateChannel: (
@@ -1431,12 +1416,6 @@ export interface DesktopPreviewBridge {
   goForward: (tabId: string) => Promise<void>;
   refresh: (tabId: string) => Promise<void>;
   stopLoading: (tabId: string) => Promise<void>;
-  respondToAuth: (
-    tabId: string,
-    challengeId: string,
-    credentials: { readonly username: string; readonly password: string } | null,
-  ) => Promise<void>;
-  answerDialog: (tabId: string, dialogId: number, accept: boolean) => Promise<void>;
   zoomIn: (tabId: string) => Promise<void>;
   zoomOut: (tabId: string) => Promise<void>;
   resetZoom: (tabId: string) => Promise<void>;
@@ -1450,10 +1429,13 @@ export interface DesktopPreviewBridge {
     options: { forward: boolean; newSession: boolean },
   ) => Promise<void>;
   stopFindInPage: (tabId: string) => Promise<void>;
+  /** Tells the tab's server whether its webview is on screen. */
   setShown: (tabId: string, shown: boolean) => Promise<void>;
   /** Tells the tab's server whether its webview is drawn at full detail for a capture. */
   setCaptureDrawn: (tabId: string, drawn: boolean) => Promise<void>;
+  /** Closes DevTools when they are already open. */
   openDevTools: (tabId: string) => Promise<void>;
+  closeDevTools: (tabId: string) => Promise<void>;
   clearCookies: (environmentId: EnvironmentId, profileId?: string) => Promise<void>;
   clearCache: (environmentId: EnvironmentId, profileId?: string) => Promise<void>;
   getPreviewConfig: (
@@ -1472,10 +1454,6 @@ export interface DesktopPreviewBridge {
   listPortForwards: () => Promise<ReadonlyArray<DesktopPortForward>>;
   /** Whether the environment runs on this machine, where its ports need no forward. */
   sharesLoopback: (environmentId: EnvironmentId) => Promise<boolean>;
-  /** A one-off URL on this machine's loopback; only a server on this machine can request it. */
-  openLoopbackBeacon: () => Promise<string>;
-  /** Whether a request for the beacon URL arrived, waiting a few seconds; closes the beacon. */
-  loopbackBeaconReached: (url: string) => Promise<boolean>;
   onPortForwards: (listener: (forwards: ReadonlyArray<DesktopPortForward>) => void) => () => void;
   listBrowserImportSources: () => Promise<ReadonlyArray<BrowserImportSource>>;
   importBrowserCookies: (input: {

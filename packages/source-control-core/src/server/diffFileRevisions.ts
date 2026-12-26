@@ -176,9 +176,7 @@ export function truncateLongDiffLines(patch: string, maxLength: number): string 
       if (!inBody || contentEnd <= maxLength + 1) return line;
       let end = maxLength + 1;
       if ((line.codePointAt(end - 1) ?? 0) > 0xffff) end -= 1;
-      const note = cutLineNote(contentEnd - end);
-      if (contentEnd - end <= note.length) return line;
-      return `${line.slice(0, end)}${note}${line.slice(contentEnd)}`;
+      return `${line.slice(0, end)}${cutLineNote(contentEnd - end)}${line.slice(contentEnd)}`;
     })
     .join("\n");
 }

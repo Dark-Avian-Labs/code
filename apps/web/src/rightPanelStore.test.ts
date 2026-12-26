@@ -1,13 +1,14 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { useClosedViewStore } from "./closedViewStore";
-import { selectThreadDiffPanelSelection, useDiffPanelStore } from "./diffPanelStore";
+import { createMemoryStorage } from "./lib/storage";
 import {
   hostRightPanel,
   isPreviewFileSurface,
   migratePersistedRightPanelState,
+  openPanelInPlace,
   pullRequestSurface,
   pullRequestSurfaceId,
   withPullRequestUrlHost,
@@ -15,6 +16,8 @@ import {
   selectActiveRightPanelSurface,
   selectThreadPanelOpen,
   selectThreadRightPanelState,
+  showPanelOnPage,
+  startPanelOpen,
   useRightPanelStore,
 } from "./rightPanelStore";
 
@@ -23,12 +26,6 @@ const refB = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-B"))
 
 beforeEach(() => {
   useClosedViewStore.setState({ entries: [] });
-  useDiffPanelStore.setState({
-    byThreadKey: {},
-    defaultScope: "branch",
-    branchBaseRefByThreadKey: {},
-    gitRepositoryPathByThreadKey: {},
-  });
   useRightPanelStore.setState({
     byThreadKey: {},
     threadPanelVisibilityByThreadKey: {},
@@ -64,6 +61,88 @@ describe("rightPanelStore", () => {
     expect(selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refB)?.id).toBe(
       "file:src/app.ts",
     );
+  });
+
+  it("shows a thread's page for what the user opens in its unseen panel, and only for that", () => {
+    const store = useRightPanelStore.getState();
+    const activeId = () =>
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA)?.id;
+    const startedOnThreadPage = startPanelOpen();
+    let shown = 0;
+    const stop = showPanelOnPage(refA, () => {
+      // The page reads the panel as it navigates, so the open is stored by now.
+      expect(activeId()).toBeDefined();
+      shown += 1;
+    });
+
+    store.openThread(refA, ThreadId.make("subagent"));
+    expect(shown).toBe(1);
+    // Asking for the tab that is already active still has to show it.
+    store.openThread(refA, ThreadId.make("subagent"));
+    expect(shown).toBe(2);
+    startPanelOpen()(() => store.openFile(refA, "src/late.ts"));
+    expect(shown).toBe(3);
+
+    store.openFile(refB, "src/other-thread.ts");
+    store.closeSurface(refA, "file:src/late.ts");
+    openPanelInPlace(() => store.openFile(refA, "src/reopened.ts"));
+    startedOnThreadPage(() => store.openFile(refA, "src/slow.ts"));
+    expect(activeId()).toBe("file:src/slow.ts");
+    expect(shown).toBe(3);
+
+    stop();
+    store.openFile(refA, "src/after.ts");
+    expect(shown).toBe(3);
+  });
+
+  it("keeps the panels another browser tab saved, closed or removed after this tab loaded", async () => {
+    const localStorage = createMemoryStorage();
+    vi.stubGlobal("window", { localStorage });
+    const openTab = async () => {
+      vi.resetModules();
+      return (await import("./rightPanelStore")).useRightPanelStore;
+    };
+    const refC = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-C"));
+    const saved = async () =>
+      Object.fromEntries(
+        Object.entries((await openTab()).getState().byThreadKey).map(([key, thread]) => [
+          key.slice("env-1:".length),
+          thread.surfaces.map((surface) => surface.id),
+        ]),
+      );
+    try {
+      (await openTab()).getState().openFile(refC, "src/shared.ts");
+      const first = await openTab();
+      const second = await openTab();
+
+      first.getState().openFile(refA, "src/a.ts");
+      first.getState().closeSurface(refC, "file:src/shared.ts");
+      second.getState().open(refB, "files");
+      expect(await saved()).toEqual({
+        "thread-A": ["file:src/a.ts"],
+        "thread-B": ["files"],
+      });
+
+      // Both tabs on one thread: the last change wins.
+      second.getState().open(refC, "diff");
+      expect((await saved())["thread-C"]).toEqual(["file:src/shared.ts", "diff"]);
+
+      using _failedRead = vi.spyOn(localStorage, "getItem").mockImplementationOnce(() => {
+        throw new Error("Storage temporarily unavailable");
+      });
+      second.getState().open(refB, "diff");
+      expect((await saved())["thread-B"]).toEqual(["files"]);
+
+      // Only the first tab ever held thread A's panel.
+      second.getState().removeThread(refA);
+      first.getState().open(refC, "files");
+      const after = await saved();
+      expect(after).not.toHaveProperty("thread-A");
+      expect(after["thread-B"]).toEqual(["files", "diff"]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 
   it("records single and bulk tab closes, newest first", () => {
@@ -251,12 +330,6 @@ describe("rightPanelStore", () => {
     const store = useRightPanelStore.getState();
     expect(store.openProactive(refA, completedDiff, store.getUserActionRevision(refA))).toBe(true);
     expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe("diff");
-    expect(selectThreadDiffPanelSelection(useDiffPanelStore.getState(), refA)).toEqual({
-      kind: "turn",
-      turnId: completedDiff.turnId,
-      filePath: null,
-      revealRequestId: 1,
-    });
 
     store.close(refA);
     await reloadRightPanelStore();
@@ -898,23 +971,6 @@ describe("rightPanelStore", () => {
       activeSurfaceId: null,
       surfaces: [],
     });
-  });
-
-  it("reopens split however a maximized panel was closed", () => {
-    const store = useRightPanelStore.getState();
-    const maximized = () =>
-      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).maximized;
-
-    store.openBrowser(refA, "tab-a");
-    store.setMaximized(refA, true);
-    store.close(refA);
-    store.toggleVisibility(refA);
-    expect(maximized()).toBeUndefined();
-
-    store.setMaximized(refA, true);
-    store.closeSurface(refA, "browser:tab-a");
-    store.openBrowser(refA, "tab-b");
-    expect(maximized()).toBeUndefined();
   });
 
   it("closing the active surface activates a neighboring surface", () => {

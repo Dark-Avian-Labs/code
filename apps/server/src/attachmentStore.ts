@@ -5,23 +5,17 @@ import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type ChatAttachment } from "@t3tools/contracts";
-import { classifyMarkdownImageSource } from "@t3tools/shared/markdownLinks";
-import { chatMarkdownImageSources } from "@t3tools/shared/markdownPipeline";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import {
   htmlRenderFromToolItem,
   mcpAppFromToolItem,
   previewRecordingIdFromToolItem,
-  toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 
 import {
   attachmentStoragePaths,
-  attachmentTextSidecarPaths,
   normalizeAttachmentRelativePath,
   resolveAttachmentRelativePath,
-  threadAttachmentViewDir,
-  threadAttachmentViewPath,
 } from "./attachmentPaths.ts";
 import { inferImageExtension, SAFE_IMAGE_FILE_EXTENSIONS } from "./imageMime.ts";
 
@@ -34,6 +28,8 @@ const ATTACHMENT_ID_PATTERN = new RegExp(
   `^(${ATTACHMENT_ID_THREAD_SEGMENT_PATTERN})-(${ATTACHMENT_ID_UUID_PATTERN})(?:-(${ATTACHMENT_ID_FILE_EXTENSION_PATTERN}))?$`,
   "i",
 );
+
+const THREAD_UUID_PATTERN = new RegExp(`^${ATTACHMENT_ID_UUID_PATTERN}$`);
 
 export const PENDING_ATTACHMENT_THREAD_SEGMENT = "pending";
 const PENDING_ATTACHMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -125,18 +121,6 @@ export function chatAttachmentStableKey(
   return `${messageId}:${index}:${digest}`;
 }
 
-/** Scoped to the thread so its deletion frees the file; the asset reader re-derives it from
- * the file's bytes, so an id a provider wrote into a stored row cannot reach other files. */
-export function toolOutputImageAttachmentId(
-  threadId: string,
-  bytes: Uint8Array,
-  extension: string,
-): string | null {
-  const digest = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-  const id = createDeterministicAttachmentId(threadId, `tool-output-image:${digest}`);
-  return id === null ? null : `${id}${attachmentIdExtensionSuffix(extension)}`;
-}
-
 export function parseThreadSegmentFromAttachmentId(attachmentId: string): string | null {
   const normalizedId = normalizeAttachmentRelativePath(attachmentId);
   if (!normalizedId || normalizedId.includes("/") || normalizedId.includes(".")) {
@@ -149,38 +133,24 @@ export function parseThreadSegmentFromAttachmentId(attachmentId: string): string
   return match[1]?.toLowerCase() ?? null;
 }
 
-/** A file in the thread's own attachment folder, which agents are given paths into. */
-export function isThreadAttachmentPath(input: {
-  readonly attachmentsDir: string;
-  readonly threadId: string;
-  readonly path: string;
-}): boolean {
-  const segment = toSafeThreadAttachmentSegment(input.threadId);
-  return (
-    segment !== null &&
-    NodePath.dirname(NodePath.resolve(input.path)) ===
-      threadAttachmentViewDir(input.attachmentsDir, segment)
+/** Whether the path leads to a file attached to this thread, or to the text taken from one. */
+export const canReadThreadAttachment = (
+  fileSystem: FileSystem.FileSystem,
+  attachmentsDir: string,
+) =>
+  Effect.fn("canReadThreadAttachment")(
+    function* (threadId: string, attachmentPath: string) {
+      const file = yield* fileSystem.realPath(attachmentPath);
+      return (
+        NodePath.dirname(file) === (yield* fileSystem.realPath(attachmentsDir)) &&
+        // Names hold a cleaned id. No other id the apps or server create is cleaned into a plain UUID.
+        THREAD_UUID_PATTERN.test(threadId) &&
+        parseThreadSegmentFromAttachmentId(NodePath.basename(file).split(".", 1)[0] ?? "") ===
+          threadId
+      );
+    },
+    Effect.orElseSucceed(() => false),
   );
-}
-
-/** Links a stored attachment and its text sidecars into its thread's folder and returns that path. */
-export const linkThreadAttachmentView = Effect.fn("AttachmentStore.linkThreadAttachmentView")(
-  function* (fileSystem: FileSystem.FileSystem, storedPath: string) {
-    const viewPath = threadAttachmentViewPath(storedPath);
-    if (viewPath === null) return null;
-    yield* fileSystem.makeDirectory(NodePath.dirname(viewPath), { recursive: true });
-    for (const source of [storedPath, ...attachmentTextSidecarPaths(storedPath)]) {
-      const target = threadAttachmentViewPath(source);
-      if (target === null || !(yield* fileSystem.exists(source))) continue;
-      if (yield* fileSystem.exists(target)) continue;
-      // Hard links share the stored bytes; copy where the filesystem cannot link.
-      yield* fileSystem
-        .link(source, target)
-        .pipe(Effect.catch(() => fileSystem.copyFile(source, target)));
-    }
-    return viewPath;
-  },
-);
 
 /** Only this thread's ids qualify, preserving source pages when deleting a fork. */
 export function threadHtmlRenderAttachmentIds(
@@ -199,72 +169,6 @@ export function threadHtmlRenderAttachmentIds(
       ? [attachmentId]
       : [];
   });
-}
-
-/** Only this thread's ids qualify, preserving source images when deleting a fork. */
-export function threadToolOutputImageAttachmentIds(
-  threadId: string,
-  items: Iterable<{ readonly output?: unknown }>,
-) {
-  const segment = toSafeThreadAttachmentSegment(threadId);
-  if (segment === null) return [];
-  return Array.from(items).flatMap((item) =>
-    toolOutputImages(item.output).flatMap(({ attachmentId }) =>
-      attachmentId !== undefined && parseThreadSegmentFromAttachmentId(attachmentId) === segment
-        ? [attachmentId]
-        : [],
-    ),
-  );
-}
-
-/**
- * The images a reply embeds by absolute host path, as clients ask for them. A copy of each is
- * kept, so the reply still shows it once the file is gone. Workspace-relative and network paths
- * are left out.
- */
-export function replyImageSnapshotPaths(text: string): Array<string> {
-  // Parsing is the slow part; a reply with no image syntax shows no image.
-  if (!text.includes("![") && !/<img/i.test(text)) return [];
-  const paths = new Set<string>();
-  for (const source of chatMarkdownImageSources(text)) {
-    const image = classifyMarkdownImageSource(source);
-    if (
-      image._tag === "WorkspaceFile" &&
-      SAFE_IMAGE_FILE_EXTENSIONS.has(NodePath.extname(image.path).toLowerCase())
-    ) {
-      paths.add(image.path);
-    }
-  }
-  return [...paths].slice(0, PROVIDER_SEND_TURN_MAX_ATTACHMENTS);
-}
-
-/** Keyed by path, not bytes: a reply shows the file as it is now, so its copy is the latest too. */
-export function replyImageSnapshotId(threadId: string, path: string): string | null {
-  return createDeterministicAttachmentId(threadId, `reply-image:${path}`);
-}
-
-/** The copy kept of the image at `path` for the first of `threadIds` that has one, or null. */
-export function findReplyImageSnapshot(input: {
-  readonly attachmentsDir: string;
-  readonly threadIds: Iterable<string>;
-  readonly path: string;
-}): { readonly attachmentId: string; readonly path: string } | null {
-  for (const threadId of input.threadIds) {
-    const attachmentId = replyImageSnapshotId(threadId, input.path);
-    const path =
-      attachmentId === null
-        ? null
-        : resolveAttachmentPathById({ attachmentsDir: input.attachmentsDir, attachmentId });
-    if (attachmentId !== null && path !== null) return { attachmentId, path };
-  }
-  return null;
-}
-
-/** Found from the text alone, so thread deletion can remove copies no record names. */
-export function threadReplyImageSnapshotIds(threadId: string, texts: Iterable<string>) {
-  return Array.from(texts).flatMap((text) =>
-    replyImageSnapshotPaths(text).flatMap((path) => replyImageSnapshotId(threadId, path) ?? []),
-  );
 }
 
 export function attachmentRelativePath(attachment: ChatAttachment): string | null {

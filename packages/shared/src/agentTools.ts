@@ -1,12 +1,14 @@
-import type { ServerSettings, ThreadToolOverrides } from "@t3tools/contracts";
+import type { ThreadToolOverrides } from "@t3tools/contracts/agentTools";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 
-import { mergeProjectDisabledSkills, skillNameKey } from "./projectSettings.ts";
+import { mergeProjectDisabledSkills } from "./projectSettings.ts";
 
 type EffectiveTools = Pick<ServerSettings, "disabledSkills" | "mcpServers">;
 
 export function isSkillDisabled(disabledSkills: ReadonlyArray<string>, name: string): boolean {
-  const key = skillNameKey(name);
-  return disabledSkills.some((entry) => skillNameKey(entry) === key);
+  const lowered = name.toLowerCase();
+  return disabledSkills.some((entry) => entry.toLowerCase() === lowered);
 }
 
 /** Whether T3 itself gives agents a server named `name`, on the environment or in any project. */
@@ -36,6 +38,19 @@ export function isAgentMcpServerOff(
   return settings.disabledAgentMcpServers.includes(name) && !isT3McpServer(settings, name);
 }
 
+/** Whether a command server starts with every session. A project's own server has its own choice. */
+export function mcpServerStartsEagerly(
+  settings: Pick<ServerSettings, "eagerMcpServers" | "projectSettingsOverrides">,
+  projectId: ProjectId | null | undefined,
+  name: string,
+): boolean {
+  const own =
+    projectId == null
+      ? undefined
+      : settings.projectSettingsOverrides[projectId]?.mcpServers?.[name];
+  return (own?.transport && own.eager) ?? settings.eagerMcpServers.includes(name);
+}
+
 function switchesEqual(
   left: Readonly<Record<string, boolean>> | undefined,
   right: Readonly<Record<string, boolean>> | undefined,
@@ -60,7 +75,7 @@ export function threadToolOverridesEqual(
 
 /**
  * Settings' tools with a thread's overrides applied: the thread wins. A server
- * the settings don't define is skipped; skill names match as `skillNameKey` does.
+ * the settings don't define is skipped; skill names match ignoring case.
  */
 export function applyThreadToolOverrides<Tools extends EffectiveTools>(
   effective: Tools,

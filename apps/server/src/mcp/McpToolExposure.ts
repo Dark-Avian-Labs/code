@@ -5,44 +5,20 @@ import * as Effect from "effect/Effect";
 export const TOOL_SEARCH = "tool_search";
 export const TOOL_CALL = "tool_call";
 
-// Keep in sync with the toolkits' Tool.Readonly annotations; ClaudeAdapter.test.ts checks this.
-export const READ_ONLY_T3_MCP_TOOLS: ReadonlySet<string> = new Set([
-  "orchestrator_capabilities",
-  "list_scheduled_tasks",
-  "t3_background_wait",
-  "t3_thread_list",
-  "t3_thread_wait",
-  "t3_worktree_status",
-  "t3_worktree_list",
-  "t3_project_list",
-  "t3_project_read",
-  "t3_handoff_branch_check",
-  "t3_thread_search",
-  "t3_preview_list",
-  "t3_environment_read",
-  "t3_environment_links",
-  "t3_mcp_servers_read",
-  "t3_theme_read",
-  "t3_widget_list",
-  "html_preview",
-  "html_render",
-  "send_to_user",
-  "t3_submit_output",
-]);
-
-/** What a deferring client lists before it searches. Matches Claude's alwaysLoad set plus core orchestration. */
+/** What a deferring client lists before it searches. Pi's extension declares the same three. */
 const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "orchestrator_capabilities",
   "delegate_task",
   "task_status",
-  "t3_background_wait",
-  "request_secret",
-  "send_to_user",
-  "t3_submit_output",
   TOOL_SEARCH,
 ]);
 
-const PROXY_DIRECT_TOOLS: ReadonlySet<string> = new Set([...DIRECT_TOOLS, TOOL_CALL]);
+// Listed because output requests name it: an agent with its own `tool_search` only finds listed tools.
+const PROXY_DIRECT_TOOLS: ReadonlySet<string> = new Set([
+  ...DIRECT_TOOLS,
+  TOOL_CALL,
+  "t3_submit_output",
+]);
 
 const MAX_RESULTS = 10;
 // Antigravity caps inline MCP tool results around 10 KB; stay comfortably under it so JSON schemas never truncate.
@@ -54,6 +30,12 @@ export interface ListedTool {
   readonly name: string;
   readonly description: string;
   readonly inputSchema?: unknown;
+}
+
+export interface ToolSearchResult {
+  readonly tools: ReadonlyArray<ListedTool>;
+  /** Present when more tools matched than the caps let through. */
+  readonly notice?: string;
 }
 
 export interface SearchableTool {
@@ -71,7 +53,7 @@ export class McpToolExposure extends Context.Service<
       providerSessionId: string,
       query: string,
       options?: { readonly mode?: McpToolExposureMode | undefined },
-    ) => Effect.Effect<ReadonlyArray<ListedTool>>;
+    ) => Effect.Effect<ToolSearchResult>;
     readonly isListed: (
       providerSessionId: string,
       tool: string,
@@ -93,6 +75,18 @@ const score = (
     else if (description.includes(term)) total += 1;
   }
   return total;
+};
+
+const startsWithTerm = (tool: Pick<SearchableTool, "name">, terms: ReadonlyArray<string>) =>
+  terms.some((term) => tool.name.toLowerCase().startsWith(term));
+
+const searchResult = (tools: ReadonlyArray<ListedTool>, matched: number): ToolSearchResult => {
+  const omitted = matched - tools.length;
+  if (omitted === 0) return { tools };
+  return {
+    tools,
+    notice: `More tools matched than shown (${omitted} omitted). Search a more specific name.`,
+  };
 };
 
 const utf8Bytes = (value: unknown): number => {
@@ -130,18 +124,21 @@ export const make = (
       ) {
         terms.push("schedule_task");
       }
-      const found = tools()
+      const matches = tools()
         .filter(
           (tool) =>
             tool.name !== TOOL_SEARCH &&
             tool.name !== TOOL_CALL &&
             (tool.isEnabled === undefined || tool.isEnabled()),
         )
-        .map((tool) => ({ tool, score: score(tool, terms) }))
+        .map((tool) => ({
+          tool,
+          score: score(tool, terms),
+          prefixed: startsWithTerm(tool, terms),
+        }))
         .filter((match) => match.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, MAX_RESULTS)
-        .map((match) => match.tool);
+        .sort((a, b) => b.score - a.score || Number(b.prefixed) - Number(a.prefixed));
+      const found = matches.slice(0, MAX_RESULTS).map((match) => match.tool);
       if (options?.mode === "deferred-proxy") {
         const results: Array<ListedTool> = [];
         for (const tool of found) {
@@ -167,7 +164,7 @@ export const make = (
           }
           break;
         }
-        return results;
+        return searchResult(results, matches.length);
       }
       if (found.length > 0) {
         load(
@@ -176,7 +173,10 @@ export const make = (
         );
         yield* announceListChanged();
       }
-      return found.map(({ name, description }) => ({ name, description }));
+      return searchResult(
+        found.map(({ name, description }) => ({ name, description })),
+        matches.length,
+      );
     }),
     isListed: (providerSessionId, tool, mode = "deferred") =>
       mode === "deferred-proxy"

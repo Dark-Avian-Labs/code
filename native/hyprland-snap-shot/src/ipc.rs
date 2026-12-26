@@ -31,11 +31,9 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Window {
     pub address: String,
-    #[serde(rename = "stableId")]
-    pub stable_id: Option<String>,
     pub pid: u32,
     pub title: String,
     pub class: String,
@@ -67,7 +65,6 @@ impl Window {
     /// Same window, geometry and state; only a CLI title spinner may differ.
     pub fn matches_after_capture(&self, current: &Self) -> bool {
         self.address == current.address
-            && self.stable_id == current.stable_id
             && self.pid == current.pid
             && self.class == current.class
             && self.at == current.at
@@ -75,17 +72,6 @@ impl Window {
             && self.mapped == current.mapped
             && self.hidden == current.hidden
             && capture_title(&self.title) == capture_title(&current.title)
-    }
-    /// Same window after AT-SPI finishes; stableId stays unique even if activating T3 retiles it.
-    pub fn matches_after_accessibility(&self, current: &Self) -> bool {
-        self.address == current.address
-            && self.stable_id == current.stable_id
-            && self.pid == current.pid
-            && self.class == current.class
-            && self.mapped == current.mapped
-            && self.hidden == current.hidden
-            && capture_title(&self.title) == capture_title(&current.title)
-            && (self.stable_id.is_some() || (self.at == current.at && self.size == current.size))
     }
 }
 
@@ -180,7 +166,7 @@ pub fn destination(windows: Vec<Window>, pid: u32, title: &str) -> Result<Option
         .filter(|w| w.pid == pid && w.title == title && w.mapped && !w.hidden);
     let found = matches.next();
     if matches.next().is_some() {
-        return Err("More than one DAL Code window matches the capture destination.".into());
+        return Err("More than one T3 Code window matches the capture destination.".into());
     }
     Ok(found)
 }
@@ -198,7 +184,7 @@ pub fn activate(pid: u32, title: &str) -> Result<()> {
             if request(&lua)?.trim() != "ok"
                 && request(&format!("/dispatch focuswindow address:0x{address:x}"))?.trim() != "ok"
             {
-                return Err("Hyprland could not focus DAL Code.".into());
+                return Err("Hyprland could not focus T3 Code.".into());
             }
             return Ok(());
         }
@@ -206,9 +192,9 @@ pub fn activate(pid: u32, title: &str) -> Result<()> {
     }
 }
 
-/// Waits for one Hyprland event, or explains that DAL Code never appeared before `deadline`.
+/// Waits for one Hyprland event, or explains that T3 Code never appeared before `deadline`.
 fn next_event(events: &mut BufReader<UnixStream>, deadline: Instant) -> Result<()> {
-    let not_visible = "DAL Code did not become visible.";
+    let not_visible = "T3 Code did not become visible.";
     let left = deadline.checked_duration_since(Instant::now());
     events.get_ref().set_read_timeout(Some(
         left.filter(|left| !left.is_zero()).ok_or(not_visible)?,
@@ -234,7 +220,6 @@ mod tests {
     fn window(pid: u32, title: &str) -> Window {
         Window {
             address: "0x123456789abcdef".into(),
-            stable_id: None,
             pid,
             title: title.into(),
             class: "t3".into(),
@@ -276,9 +261,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         assert_eq!(
             next_event(&mut events, deadline).unwrap_err().to_string(),
-            "DAL Code did not become visible."
+            "T3 Code did not become visible."
         );
-        hyprland.write_all(b"openwindow>>1,1,t3,DAL Code\n").unwrap();
+        hyprland.write_all(b"openwindow>>1,1,t3,T3 Code\n").unwrap();
         assert!(next_event(&mut events, deadline).is_ok());
         drop(hyprland);
         assert_eq!(

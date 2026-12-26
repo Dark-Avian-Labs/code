@@ -4,33 +4,18 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import {
-  VcsProcessExitError,
-  VcsProcessOutputLimitError,
-  VcsProcessTimeoutError,
-} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitLabCli from "./GitLabCli.ts";
 
 const mockedRun = vi.fn<SourceControlHost.SourceControlHost["Service"]["process"]["run"]>();
-const sessionBus = "unix:path=/tmp/t3-gitlab-test-bus";
 const layer = it.layer(
   GitLabCli.layer.pipe(
     Layer.provide(TestSourceControlHost.layer({ process: { run: mockedRun } })),
     Layer.provideMerge(NodeServices.layer),
-    Layer.provide(
-      Layer.effect(
-        HostProcess.Environment,
-        Effect.map(HostProcess.Environment, (environment) => ({
-          ...environment,
-          DBUS_SESSION_BUS_ADDRESS: environment.DBUS_SESSION_BUS_ADDRESS ?? sessionBus,
-        })),
-      ),
-    ),
   ),
 );
 
@@ -49,35 +34,6 @@ afterEach(() => {
 });
 
 layer("GitLabCli.layer", (it) => {
-  it.effect("shows GitLab's API message from glab's stderr without the request URL", () =>
-    Effect.gen(function* () {
-      const stderr = [
-        "Failed to create merge request.",
-        "   ERROR  ",
-        "  Post https://gitlab.com/api/v4/projects/group%2Fproject/merge_requests: 409 {message:",
-        "  [Another open merge request already exists for this source branch: !7]}.",
-      ].join("\n");
-      mockedRun.mockImplementationOnce((input) =>
-        Effect.fail(
-          new VcsProcessExitError({
-            operation: "GitLabCli.execute",
-            command: "glab",
-            cwd: "/repo",
-            exitCode: 1,
-            detail: input.failureDetail?.(stderr) ?? "Process exited with a non-zero status.",
-            failureKind: "command-failed",
-          }),
-        ),
-      );
-      const glab = yield* GitLabCli.GitLabCli;
-      const error = yield* glab.execute({ cwd: "/repo", args: ["mr", "create"] }).pipe(Effect.flip);
-      assert.strictEqual(
-        error.detail,
-        "GitLab CLI command failed: GitLab returned 409: [Another open merge request already exists for this source branch: !7]",
-      );
-    }),
-  );
-
   it.effect("parses merge request view output", () =>
     Effect.gen(function* () {
       mockedRun.mockReturnValueOnce(
@@ -143,6 +99,14 @@ layer("GitLabCli.layer", (it) => {
         "authentication",
       );
       assert.strictEqual(classifyFailure?.("glab: 404 Project Not Found (HTTP 404)"), "not-found");
+      assert.strictEqual(classifyFailure?.("glab: HTTP 404"), "not-found");
+      // GitLab's REST and GraphQL search limits, as glab prints them: neither names HTTP 429.
+      for (const refusal of [
+        "glab: map[message:map[error:This endpoint has been requested too many times. Try again later.]]",
+        "glab: This endpoint has been requested with the search argument too many times. Try again later.",
+      ]) {
+        assert.strictEqual(classifyFailure?.(refusal), "rate-limited");
+      }
       assert.strictEqual(
         classifyFailure?.(
           'Get "https://127.0.0.1:1/api/v4/projects/team404%2Frepo/merge_requests/404": dial tcp 127.0.0.1:1: connect: connection refused',
@@ -163,7 +127,7 @@ layer("GitLabCli.layer", (it) => {
       mockedRun.mockReturnValueOnce(Effect.succeed(processOutput("{}")));
 
       const glab = yield* GitLabCli.GitLabCli;
-      yield* glab.createMergeRequest({
+      const created = yield* glab.createMergeRequest({
         cwd: "/repo",
         baseBranch: "main",
         headSelector: "feature/mr",
@@ -171,6 +135,7 @@ layer("GitLabCli.layer", (it) => {
         bodyFile,
       });
 
+      assert.isUndefined(created);
       const call = mockedRun.mock.calls.at(-1)?.[0];
       expect(call?.args.join(" ")).not.toContain(bodyFile);
       expect(call?.args).toContain("description=@-");
@@ -325,19 +290,6 @@ layer("GitLabCli.layer", (it) => {
       // The environment token is the default host's login, not this host's.
       env: { GITLAB_TOKEN: "", GITLAB_ACCESS_TOKEN: "", OAUTH_TOKEN: "" },
     },
-    { repository: "group/project.git", args: ["api", "projects/group%2Fproject"], env: {} },
-    // A group may share a host's name, so the path is looked up as typed first.
-    {
-      repository: "gitlab.com/team/tools",
-      args: ["api", "projects/gitlab.com%2Fteam%2Ftools"],
-      env: {},
-    },
-    { repository: "gitlab.com/tools", args: ["api", "projects/gitlab.com%2Ftools"], env: {} },
-    {
-      repository: "git@gitlab.example.com:group/sub/project.git",
-      args: ["api", "--hostname", "gitlab.example.com", "projects/group%2Fsub%2Fproject"],
-      env: { GITLAB_TOKEN: "", GITLAB_ACCESS_TOKEN: "", OAUTH_TOKEN: "" },
-    },
   ])("looks up $repository by its project path", ({ repository, args, env }) =>
     Effect.gen(function* () {
       mockedRun.mockReturnValueOnce(
@@ -360,50 +312,6 @@ layer("GitLabCli.layer", (it) => {
         expect.objectContaining({ command: "glab", args, env }),
       );
     }),
-  );
-
-  it.effect(
-    "looks up host/namespace/project on that host when the path as typed is not found",
-    () =>
-      Effect.gen(function* () {
-        mockedRun.mockImplementation((input) =>
-          input.args.includes("--hostname")
-            ? Effect.succeed(
-                processOutput(
-                  JSON.stringify({
-                    path_with_namespace: "group/project",
-                    web_url: "https://git.example.com/group/project",
-                    http_url_to_repo: "https://git.example.com/group/project.git",
-                    ssh_url_to_repo: "git@git.example.com:group/project.git",
-                  }),
-                ),
-              )
-            : Effect.fail(
-                new VcsProcessExitError({
-                  operation: input.operation,
-                  command: input.command,
-                  cwd: input.cwd,
-                  exitCode: 1,
-                  detail: "404 Not Found",
-                  failureKind: "not-found",
-                }),
-              ),
-        );
-
-        const glab = yield* GitLabCli.GitLabCli;
-        yield* glab.getRepositoryCloneUrls({
-          cwd: "/repo",
-          repository: "git.example.com/group/project.git",
-        });
-
-        assert.deepStrictEqual(
-          mockedRun.mock.calls.map(([input]) => input.args),
-          [
-            ["api", "projects/git.example.com%2Fgroup%2Fproject"],
-            ["api", "--hostname", "git.example.com", "projects/group%2Fproject"],
-          ],
-        );
-      }),
   );
 
   it.effect.each([
@@ -457,104 +365,11 @@ layer("GitLabCli.layer", (it) => {
               },
             }),
           ),
-          Effect.provideService(HostProcess.Environment, {
-            GITLAB_TOKEN: "default-host-token",
-            DBUS_SESSION_BUS_ADDRESS: sessionBus,
-          }),
+          Effect.provideService(HostProcess.Environment, { GITLAB_TOKEN: "default-host-token" }),
         );
         yield* glab.checkoutMergeRequest({ cwd: "/repo", reference });
 
         assert.deepStrictEqual(environments, [withheld]);
       }),
   );
-
-  it.effect("does not label a failed merge request list as a missing merge request", () =>
-    Effect.gen(function* () {
-      mockedRun.mockImplementationOnce((input) =>
-        Effect.fail(
-          new VcsProcessExitError({
-            operation: "GitLabCli.execute",
-            command: "glab",
-            cwd: "/repo",
-            exitCode: 1,
-            detail: input.notFoundDetail ?? "VCS resource not found.",
-            failureKind: "not-found",
-          }),
-        ),
-      );
-
-      const glab = yield* GitLabCli.GitLabCli;
-      const error = yield* glab
-        .listMergeRequests({ cwd: "/repo", headSelector: "feature", state: "open" })
-        .pipe(Effect.flip);
-
-      expect(mockedRun.mock.calls[0]?.[0].notFoundDetail).not.toBe("Merge request not found.");
-      expect(error.detail).toMatch(/^GitLab returned 404 Not Found\./);
-    }),
-  );
-
-  it.effect("names timeouts and output limits in command error details", () =>
-    Effect.gen(function* () {
-      const glab = yield* GitLabCli.GitLabCli;
-      mockedRun.mockImplementationOnce(() =>
-        Effect.fail(
-          new VcsProcessTimeoutError({
-            operation: "GitLabCli.execute",
-            command: "glab",
-            cwd: "/repo",
-            timeoutMs: 30_000,
-          }),
-        ),
-      );
-      const timedOut = yield* glab
-        .listMergeRequests({ cwd: "/repo", headSelector: "feature", state: "open" })
-        .pipe(Effect.flip);
-      expect(timedOut.detail).toBe("GitLab CLI timed out after 30000ms.");
-
-      mockedRun.mockImplementationOnce(() =>
-        Effect.fail(
-          new VcsProcessOutputLimitError({
-            operation: "GitLabCli.execute",
-            command: "glab",
-            cwd: "/repo",
-            stream: "stdout",
-            maxBytes: 8_000_000,
-            observedBytes: 8_000_001,
-          }),
-        ),
-      );
-      const limited = yield* glab
-        .listMergeRequests({ cwd: "/repo", headSelector: "feature", state: "open" })
-        .pipe(Effect.flip);
-      expect(limited.detail).toBe("GitLab CLI stdout exceeded 8000000 bytes.");
-    }),
-  );
 });
-
-// glab reads its keyring through godbus like gh, so with no session bus to find it autolaunches
-// a `dbus-daemon` pair that outlives it.
-it.effect("turns the D-Bus session bus off for glab when godbus would autolaunch one", () =>
-  Effect.gen(function* () {
-    const envs: Array<NodeJS.ProcessEnv | undefined> = [];
-    const run: SourceControlHost.SourceControlHost["Service"]["process"]["run"] = (spawn) =>
-      Effect.sync(() => {
-        envs.push(spawn.env);
-        return processOutput("");
-      });
-    yield* Effect.gen(function* () {
-      const glab = yield* GitLabCli.GitLabCli;
-      yield* glab.execute({ cwd: "/repo", args: ["auth", "status", "--all"] });
-    }).pipe(
-      Effect.provide(
-        GitLabCli.layer.pipe(
-          Layer.provide(TestSourceControlHost.layer({ process: { run } })),
-          Layer.provide(FileSystem.layerNoop({ exists: () => Effect.succeed(false) })),
-        ),
-      ),
-      Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.UserId, 1000),
-      Effect.provideService(HostProcess.Environment, {}),
-    );
-    expect(envs.at(-1)?.DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
-  }),
-);

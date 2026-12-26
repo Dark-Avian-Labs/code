@@ -1,5 +1,4 @@
 import { parseMarkdownFileLink, SCRIPT_PUNCTUATION } from "./markdownLinks.ts";
-import { isNetworkPath } from "./path.ts";
 import { trimMessageText } from "./model.ts";
 
 export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
@@ -8,6 +7,8 @@ export type ComposerSlashCommand = "model" | "plan" | "default";
 export interface ComposerTrigger {
   kind: ComposerTriggerKind;
   query: string;
+  /** What to search for while no result shows that `query`, typed on across a space, is still a name. */
+  searchQuery?: string;
   rangeStart: number;
   rangeEnd: number;
 }
@@ -36,11 +37,6 @@ function encodeMarkdownLinkDestination(path: string): string {
 
 const DRIVE_OR_ROOTED_PATH_PATTERN = /^(?:[a-z]:[\\/]|[\\/])/i;
 const URI_SCHEME_PREFIX_PATTERN = /^[a-z][a-z\d+.-]*:/i;
-const LOCAL_FILE_URL_PREFIX = "file://";
-
-function needsFileUrlPrefix(destination: string): boolean {
-  return destination.startsWith("/") && !parseMarkdownFileLink(destination);
-}
 
 // Relative paths need `./` when the parser rejects them or reads their prefix as a URI scheme.
 function needsDotSlashPrefix(path: string): boolean {
@@ -55,23 +51,11 @@ function needsDotSlashPrefix(path: string): boolean {
 export function serializeComposerFileLink(path: string): string {
   const label = escapeMarkdownLinkLabel(composerFileLinkBasename(path));
   const destination = encodeMarkdownLinkDestination(path);
-  if (!isNetworkPath(path) && needsFileUrlPrefix(destination)) {
-    return `[${label}](${LOCAL_FILE_URL_PREFIX}${destination})`;
-  }
   return `[${label}](${needsDotSlashPrefix(path) ? `./${destination}` : destination})`;
 }
 
-/** The file a composer link names. Drops only the `./` or `file://` serializeComposerFileLink adds, not one the author wrote. */
+/** The file a composer link names. Drops only the `./` serializeComposerFileLink adds, not one the author wrote. */
 export function composerFileLinkPath(encodedDestination: string, decodedPath: string): string {
-  if (encodedDestination.startsWith(`${LOCAL_FILE_URL_PREFIX}/`)) {
-    const destination = encodedDestination.slice(LOCAL_FILE_URL_PREFIX.length);
-    const path = decodedPath.slice(LOCAL_FILE_URL_PREFIX.length);
-    return !isNetworkPath(path) &&
-      needsFileUrlPrefix(destination) &&
-      encodeMarkdownLinkDestination(path) === destination
-      ? path
-      : decodedPath;
-  }
   if (!encodedDestination.startsWith("./")) return decodedPath;
   const bare = decodedPath.slice(2);
   return needsDotSlashPrefix(bare) &&
@@ -104,9 +88,10 @@ function isPathWord(
 }
 
 // News style writes millions, billions and trillions as `$40mn`, `£1.2bn` and `$3tn`.
-const AMOUNT = String.raw`[0-9][0-9,._]*(?:[kK]|[mMbBtT]n?|[eE][0-9]+)?`;
+// The lookahead stops a long run of separators from being retried at every length.
+const AMOUNT = String.raw`\p{Nd}[\p{Nd},._٫٬]*(?![\p{Nd},._٫٬])(?:[kK]|[mMbBtT]n?|[eE]\p{Nd}+)?`;
 const CURRENCY_AMOUNT_QUERY = new RegExp(
-  String.raw`^\.?${AMOUNT}(?:[-–]\p{Sc}?(?:${AMOUNT})?)?(?:\+[A-Za-z]*|%)?(?:\/(?:[0-9]+(?:\.[0-9]+)?)?[A-Za-z]*)*[.,;:!?)*~"'«“‘‹’”»›…]*$`,
+  String.raw`^[.٫]?${AMOUNT}(?:[-–]\p{Sc}?(?:${AMOUNT})?)?(?:\+[A-Za-z]*|%)?(?:\/(?:\p{Nd}+(?:[.٫]\p{Nd}+)?)?[A-Za-z]*)*[.,;:!?\p{Pe}*~"'«“‘‹’”»›…]*$`,
   "u",
 );
 
@@ -120,13 +105,19 @@ function isCurrencyAmountQuery(query: string): boolean {
 }
 
 /** `@table.tsx:266-271` and `@terminal-1:12` already name lines, so there is no file left to search for. */
-function isLineReferenceQuery(query: string): boolean {
+export function isLineReferenceQuery(query: string): boolean {
   return /[^:]:\d+(?:-\d+)?[^\w/\\]*$/u.test(query);
 }
 
+// Pull request chips also start right after full-width punctuation, as in `请看，#123`.
+const PULL_REQUEST_TRIGGER_PATTERN = new RegExp(
+  String.raw`(?:^|\p{Ps}|${SCRIPT_PUNCTUATION.source})#([\p{L}\p{N}][\p{L}\p{M}\p{N}_-]*)?$`,
+  "u",
+);
+
 function detectComposerPullRequestTrigger(token: string, cursor: number) {
   if (/^[@\p{Sc}]/u.test(token)) return null;
-  const match = /(?:^|\p{Ps})#([\p{L}\p{N}][\p{L}\p{M}\p{N}_-]*)?$/u.exec(token);
+  const match = PULL_REQUEST_TRIGGER_PATTERN.exec(token);
   if (!match) return null;
   const query = match[1] ?? "";
   return {
@@ -144,7 +135,10 @@ const SKILL_TRIGGER_PATTERN = new RegExp(
 );
 
 // `:skill-name` expands a local skill into prompt text; `:` alone or before a letter, digit, `_` or `-`.
-const COLON_SKILL_TRIGGER_PATTERN = /^:(?=[\p{L}\p{N}_-]|$)(\S*)$/u;
+const COLON_SKILL_TRIGGER_PATTERN = new RegExp(
+  String.raw`(?:^|(?<=${SCRIPT_PUNCTUATION.source})):(?=[\p{L}\p{N}_-]|$)((?:(?!${SCRIPT_PUNCTUATION.source})\S)*)$`,
+  "u",
+);
 
 /** The skill trigger in a word, `null` for a money amount, or `undefined` when the word has none. */
 function detectComposerSkillTrigger(token: string, tokenStart: number, cursor: number) {
@@ -161,10 +155,10 @@ function detectComposerSkillTrigger(token: string, tokenStart: number, cursor: n
   };
 }
 
-// File chips also start right after full-width punctuation, as in `请看，@src`, so a later
-// `，@` begins the next mention while full-width marks inside a file name stay in the query.
+// File chips also start after a word-leading `(` or full-width punctuation, as in `请看，@src`,
+// so a later `，@` begins the next mention while full-width marks inside a file name stay in the query.
 const PATH_TRIGGER_PATTERN = new RegExp(
-  String.raw`(?:^|(?<=${SCRIPT_PUNCTUATION.source}))@((?:(?!${SCRIPT_PUNCTUATION.source}@)\S)*)$`,
+  String.raw`(?:^|(?<=^\()|(?<=${SCRIPT_PUNCTUATION.source}))@((?:(?!${SCRIPT_PUNCTUATION.source}@)\S)*)$`,
   "u",
 );
 
@@ -173,6 +167,10 @@ function detectComposerPathTrigger(token: string, tokenStart: number, cursor: nu
   if (!match) return null;
   const query = match[1] ?? "";
   if (isLineReferenceQuery(query)) return null;
+  // The `)` that closes `(@src/a.ts)` ends the mention; `(@app/(home)/a.ts` keeps its own pair.
+  if (token[match.index - 1] === "(" && query.split(")").length > query.split("(").length) {
+    return null;
+  }
   return {
     kind: "path" as const,
     query,
@@ -259,8 +257,12 @@ export function isForkComposerCommand(text: string): boolean {
   return text.trim().toLowerCase() === "/fork";
 }
 
-/** `/side [prompt]`, or its alias `/btw [prompt]`, as the whole message. */
+/**
+ * `/side [prompt]`, or its alias `/btw [prompt]`, as the whole message. A `/btw` repeated on the
+ * same line counts once: Claude Code refuses a prompt that opens with `/btw` without calling the
+ * model. After `/side` it stays in the prompt, where it may name a path such as a `/btw` route.
+ */
 export function parseSideChatCommand(text: string): { prompt: string } | null {
-  const match = /^\/(?:side|btw)(?=\s|$)[^\S\n]*([\s\S]*)$/i.exec(text.trim());
+  const match = /^\/(?:side|btw(?:[^\S\n]+\/btw)*)(?=\s|$)[^\S\n]*([\s\S]*)$/i.exec(text.trim());
   return match ? { prompt: trimMessageText(match[1] ?? "") } : null;
 }

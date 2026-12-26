@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
@@ -31,9 +31,6 @@ import {
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
   setLastConnectedRouteInCatalog,
-  markSettingsInheritedInCatalog,
-  setSettingsMasterInCatalog,
-  settingsInheritedEnvironmentIdsFromCatalog,
 } from "./storageDocument.ts";
 
 const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCatalogDocument);
@@ -259,30 +256,6 @@ describe("ConnectionCatalogDocument", () => {
 
     expect(putRemoteDpopTokenInCatalog(bearer, REMOTE_TOKEN)).toBe(bearer);
     expect(putRemoteDpopTokenInCatalog(otherRelay, REMOTE_TOKEN)).toBe(otherRelay);
-  });
-
-  it("marks the current fleet inherited when a settings master is chosen", () => {
-    const otherId = EnvironmentId.make("environment-2");
-    const registered = registerConnectionInCatalog(
-      EMPTY_CONNECTION_CATALOG_DOCUMENT,
-      new BearerConnectionRegistration({
-        target: BEARER_TARGET,
-        profile: BEARER_PROFILE,
-        credential: BEARER_CREDENTIAL,
-      }),
-    );
-    const mastered = setSettingsMasterInCatalog(registered, ENVIRONMENT_ID, [
-      ENVIRONMENT_ID,
-      otherId,
-    ]);
-    expect(mastered.settingsMasterEnvironmentId).toBe(ENVIRONMENT_ID);
-    expect(mastered.settingsInheritedEnvironmentIds).toEqual([ENVIRONMENT_ID, otherId]);
-    expect(settingsInheritedEnvironmentIdsFromCatalog(registered, [ENVIRONMENT_ID])).toEqual([]);
-    const added = markSettingsInheritedInCatalog(mastered, EnvironmentId.make("environment-3"));
-    expect(added.settingsInheritedEnvironmentIds).toContain("environment-3");
-    expect(removeConnectionFromCatalog(mastered, ENVIRONMENT_ID).settingsMasterEnvironmentId).toBe(
-      undefined,
-    );
   });
 
   it("decodes a document written before the disabled list existed", () => {

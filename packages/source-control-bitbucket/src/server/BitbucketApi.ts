@@ -7,23 +7,29 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import type { Scope } from "effect/Scope";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import {
   GitRefName,
   NonNegativeInt,
-  requireSettingsSecretLiteral,
-  SettingsSecretUnresolvedError,
-  SourceControlProviderKind,
   TrimmedNonEmptyString,
   trimAsciiWhitespace,
-  type ServerSettings,
+} from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import {
+  requireSettingsSecretLiteral,
+  SettingsSecretUnresolvedError,
+} from "@t3tools/contracts/settingsSecretValue";
+import {
+  SourceControlProviderKind,
   type SourceControlProviderAuth,
   type SourceControlProviderInfo,
   type SourceControlRepositoryCloneUrls,
   type SourceControlRepositoryVisibility,
-} from "@t3tools/contracts";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+} from "@t3tools/contracts/sourceControl";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { sanitizeBranchFragment } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { recognizeRemoteWith } from "@t3tools/source-control-core/shared/definition";
@@ -439,9 +445,6 @@ function nonEmpty(value: string | undefined): Option.Option<string> {
 
 function normalizeChangeRequestId(reference: string): string {
   const trimmed = reference.trim().replace(/^#/, "");
-  const url = URL.parse(trimmed);
-  const link = url ? definition.parseChangeRequestUrl(url) : null;
-  if (link) return String(link.number);
   const urlMatch = /(?:pull-requests|pullrequests|pull-request|pull|pr)\/(\d+)(?:\D.*)?$/i.exec(
     trimmed,
   );
@@ -1029,7 +1032,7 @@ export const make = Effect.gen(function* () {
       readonly redirects: number;
     },
     credential: BitbucketCredential | null,
-  ): Effect.Effect<HttpClientResponse.HttpClientResponse, BitbucketApiError, Scope> => {
+  ): Effect.Effect<HttpClientResponse.HttpClientResponse, BitbucketApiError, Scope.Scope> => {
     const url = trustedUrl(input.url);
     if (url === null) {
       return Effect.fail(
@@ -1122,19 +1125,7 @@ export const make = Effect.gen(function* () {
                 host: Option.some("bitbucket.org"),
                 detail: Option.none<string>(),
               })),
-              // 403 means Bitbucket accepted the credential but it cannot read the account, as
-              // with repository, project, or workspace access tokens.
-              Effect.catch((error) =>
-                (error._tag === "BitbucketResponseError" ||
-                  error._tag === "BitbucketResponseBodyReadError") &&
-                error.status === 403
-                  ? Effect.succeed<SourceControlProviderAuth>({
-                      ...authFromCredential(credential),
-                      status: "authenticated",
-                      detail: Option.none(),
-                    })
-                  : currentCredential.pipe(Effect.map(authFromCredential)),
-              ),
+              Effect.catch(() => currentCredential.pipe(Effect.map(authFromCredential))),
             ),
       ),
       Effect.catchTags({

@@ -1,24 +1,28 @@
+import type {
+  DisabledSkills,
+  DisabledSkillsProjectOverride,
+  McpServerConfig,
+  McpServerProjectOverrides,
+  McpServers,
+} from "@t3tools/contracts/agentTools";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadEnvMode } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  type DisabledSkills,
-  type DisabledSkillsProjectOverride,
-  type McpServerConfig,
-  type McpServerProjectOverrides,
-  type McpServers,
-  type ModelSelection,
-  PROJECT_FILE_BACKED_SETTINGS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
-  type ProjectFileBackedSettingKey,
-  type ProjectId,
-  type ProjectScopedServerSettingKey,
-  type ProjectSettingsOverrides,
   resolveProjectProviderInstanceEnabled,
   resolveTextGenerationSelectionEnabled,
-  type ResolvedServerSettings,
+  type ProjectScopedServerSettingKey,
+  type ProjectSettingsOverrides,
   type ServerSettings,
-  type T3ProjectFile,
-  type ThreadEnvMode,
   type WorktreeCleanupRules,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import {
+  PROJECT_FILE_BACKED_SETTINGS,
+  type ProjectFileBackedSettingKey,
+  type ResolvedServerSettings,
+  type T3ProjectFile,
+} from "@t3tools/contracts/t3ProjectFile";
 import { readCustomModelEntries } from "./model.ts";
 import { isWindowsAbsolutePath, normalizeProjectPathForComparison } from "./path.ts";
 import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
@@ -159,11 +163,14 @@ function resolveProjectOverrides(
       continue;
     }
     if (
-      (key === "textGenerationModelSelection" || key === "defaultModelSelection") &&
+      (key === "textGenerationModelSelection" ||
+        key === "sourceControlWriterModelSelection" ||
+        key === "reviewGuideModelSelection" ||
+        key === "defaultModelSelection") &&
       value !== undefined &&
       value !== null &&
       !(
-        key === "textGenerationModelSelection"
+        key === "textGenerationModelSelection" || key === "sourceControlWriterModelSelection"
           ? resolveTextGenerationSelectionEnabled
           : resolveProjectProviderInstanceEnabled
       )(settings, projectId, (value as ModelSelection).instanceId)
@@ -223,32 +230,21 @@ function mergeProjectMcpServers(
   return merged as McpServers;
 }
 
-/** Skill names match ignoring case and Unicode form; lowercasing can leave decomposed text, so NFC comes last. */
-export function skillNameKey(name: string): string {
-  return name.toLowerCase().normalize("NFC");
-}
-
 /**
  * The environment's disabled skills with a project's per-name switches
- * applied. Names match as agents and the composer match them.
+ * applied. Names match ignoring case, as agents and the composer match them.
  */
 export function mergeProjectDisabledSkills(
   environment: DisabledSkills,
   project: DisabledSkillsProjectOverride | undefined,
 ): DisabledSkills {
   if (project === undefined) return environment;
-  // Keep every exact spelling: providers such as OpenCode deny skills by literal name.
-  const disabled = new Map<string, Set<string>>();
-  const add = (name: string) => {
-    const key = skillNameKey(name);
-    disabled.set(key, (disabled.get(key) ?? new Set()).add(name));
-  };
-  environment.forEach(add);
+  const disabled = new Map(environment.map((name) => [name.toLowerCase(), name]));
   for (const [name, off] of Object.entries(project)) {
-    if (off) add(name);
-    else disabled.delete(skillNameKey(name));
+    if (off) disabled.set(name.toLowerCase(), disabled.get(name.toLowerCase()) ?? name);
+    else disabled.delete(name.toLowerCase());
   }
-  return [...disabled.values()].flatMap((names) => [...names]).sort();
+  return [...disabled.values()].sort();
 }
 
 /** New name-only projects use their checkout until the first thread, even when the default is worktree. */

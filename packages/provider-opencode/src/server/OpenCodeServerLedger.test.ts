@@ -1,7 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-// oxlint-disable effecttsgo/node-builtin-import -- spawns a real shell process group, reads its stdout, and inspects /proc for unreaped zombies
+// oxlint-disable effecttsgo/node-builtin-import -- spawns a real shell process group and reads its stdout lines with readline
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
 import * as NodeReadline from "node:readline";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -23,28 +22,9 @@ const SERVE_ARGS = ["serve", "--hostname=127.0.0.1", "--port=4096"];
 const groupExists = (pgid: number) => {
   try {
     process.kill(-pgid, 0);
-  } catch {
-    return false;
-  }
-  // kill(-pgid, 0) still succeeds when the group is only unreaped zombies.
-  if (HostProcess.Platform.defaultValue() !== "linux") return true;
-  try {
-    for (const name of NodeFS.readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
-      try {
-        const stat = NodeFS.readFileSync(`/proc/${name}/stat`, "utf8");
-        const fields = stat
-          .slice(stat.lastIndexOf(")") + 2)
-          .trim()
-          .split(/\s+/);
-        if (Number(fields[2]) === pgid && fields[0] !== "Z") return true;
-      } catch {
-        // Process exited between readdir and stat.
-      }
-    }
-    return false;
-  } catch {
     return true;
+  } catch {
+    return false;
   }
 };
 
@@ -127,9 +107,7 @@ const recordFromDeadServer = (stateDir: string, server: { readonly pid: number }
       stateDir,
       ownerPid: previousServer.pid,
     });
-    yield* Effect.asVoid(
-      previousLedger.track({ pid: server.pid, port: 4096, args: SERVE_ARGS, marker: "marker" }),
-    );
+    yield* Effect.asVoid(previousLedger.track({ pid: server.pid, port: 4096, args: SERVE_ARGS }));
     yield* killGroup(previousServer.pid);
     yield* previousServer.exited;
   });
@@ -190,12 +168,7 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-ledger-" });
       const running = yield* OpenCodeServerLedger.make({ stateDir });
       const server = yield* spawnGroup(SERVE_ARGS);
-      const forget = yield* running.track({
-        pid: server.pid,
-        port: 4096,
-        args: SERVE_ARGS,
-        marker: "marker",
-      });
+      const forget = yield* running.track({ pid: server.pid, port: 4096, args: SERVE_ARGS });
 
       const other = yield* OpenCodeServerLedger.make({ stateDir });
       yield* other.reapOrphans;

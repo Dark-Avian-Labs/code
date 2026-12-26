@@ -1,15 +1,14 @@
 import { errorDisplayMessage } from "./errors/translatable.ts";
-import {
-  type AuthMcpClientAccess,
-  type EnvironmentId,
-  type EnvironmentMachineKind,
-  type OrchestrationV2TurnItem,
-  type PeerLinkRequestAnswerInput,
-  type PeerLinkName,
-  type PeerLinkSummary,
-  resolveEnvironmentMachineKind,
-  type ServerConfig,
-} from "@t3tools/contracts";
+import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import type {
+  PeerLinkRequestAnswerInput,
+  PeerLinkName,
+  PeerLinkSummary,
+} from "@t3tools/contracts/peerLink";
+import { resolveEnvironmentMachineKind, type ServerConfig } from "@t3tools/contracts/server";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Option from "effect/Option";
 
@@ -48,10 +47,23 @@ export function linkedEnvironmentNames(input: {
   );
   return new Map(
     input.links.map(
-      (link) => [link.environmentId, names.get(link.environmentId) ?? link.label] as const,
+      (link) => [link.environmentId, linkName(link, names.get(link.environmentId))] as const,
     ),
   );
 }
+
+/** `linkedEnvironmentNames` for one machine, for callers that watch only that machine's local label. */
+export function linkedEnvironmentName(input: {
+  readonly links: ReadonlyArray<PeerLinkName>;
+  readonly environmentId: EnvironmentId;
+  readonly localLabel: string | null;
+}): string | undefined {
+  const link = input.links.findLast((entry) => entry.environmentId === input.environmentId);
+  return link === undefined ? undefined : linkName(link, input.localLabel);
+}
+
+const linkName = (link: PeerLinkName, localLabel: string | null | undefined): string =>
+  localLabel ?? link.label;
 
 /** The access a request opens with: the agent's suggestion, else supervised. */
 export const linkRequestDefaultAccess = (
@@ -67,7 +79,7 @@ const parsedUrl = (url: string) => {
 };
 
 /** The http or https origin of an address: what the server links, and nothing else in it. */
-export const originOf = (url: string) => {
+const originOf = (url: string) => {
   const parsed = parsedUrl(url);
   return parsed?.protocol === "http:" || parsed?.protocol === "https:" ? parsed.origin : undefined;
 };
@@ -278,16 +290,12 @@ export function linkRequestTarget(
   if (chosen === null) return { kind: "none" };
   if (chosen === ANOTHER_ADDRESS) return { kind: "address" };
   const machine = machines.find((candidate) => candidate.environmentId === chosen);
-  const urls = machine?.urls ?? [];
-  const isAsked = (url: string) => asked !== undefined && originOf(url) === asked;
   return {
     kind: "machine",
     environmentId: machine?.environmentId ?? (chosen as EnvironmentId),
     label: machine?.label ?? linkRequestTargetName(item, resolve),
-    urls: [...urls.filter(isAsked), ...urls.filter((url) => !isAsked(url))],
-    // A card naming a machine exists because its link is gone or allows less than the agent
-    // asks, so it links again (which replaces the link) even if this app still lists the old one.
-    linked: item.environmentId === undefined && (machine?.linked ?? false),
+    urls: machine?.urls ?? [],
+    linked: machine?.linked ?? false,
   };
 }
 
@@ -366,7 +374,9 @@ const automaticPairing = (input: LinkPairingInput): LinkPairing => {
         ? "approval"
         : connection.phase === "connecting"
           ? "connecting"
-          : connection.phase === "error" || connection.phase === "unsupported"
+          : connection.phase === "error" ||
+              connection.phase === "unsupported" ||
+              connection.signInMissing
             ? "failed"
             : "offline",
     };

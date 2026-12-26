@@ -1,4 +1,13 @@
 import {
+  BrowserImportResult,
+  BrowserImportSource,
+  DesktopPreviewImportCookiesInputSchema,
+} from "@t3tools/contracts/browserImport";
+import {
+  DEFAULT_BROWSER_PROFILE_ID,
+  INCOGNITO_BROWSER_PROFILE_ID,
+} from "@t3tools/contracts/browserProfile";
+import {
   DesktopPreviewAnnotationSendEnabledInputSchema,
   DesktopPreviewAnnotationThemeInputSchema,
   DesktopPreviewAnnotationVoiceStateSchema,
@@ -14,30 +23,21 @@ import {
   DesktopPreviewScreenshotArtifactSchema,
   DesktopPreviewSetAudioMutedInputSchema,
   DesktopPreviewSetShownInputSchema,
-  DesktopPreviewRespondToAuthInputSchema,
-  DesktopPreviewAnswerDialogInputSchema,
   DesktopPreviewSetCaptureDrawnInputSchema,
   DesktopPreviewSetColorSchemeInputSchema,
   DesktopPreviewSetZoomFactorInputSchema,
-  BrowserImportResult,
-  BrowserImportSource,
   DesktopPreviewClearDataInputSchema,
-  DesktopPreviewImportCookiesInputSchema,
   DesktopPreviewCreateTabInputSchema,
   DesktopPreviewTabInputSchema,
   DesktopPreviewTunnelAccessResolutionInputSchema,
   DesktopPortForwardInputSchema,
   DesktopPortForwardSchema,
-  DesktopLoopbackBeaconInputSchema,
   DesktopSharesLoopbackInputSchema,
   DesktopPreviewWebviewConfigSchema,
   PreviewAnnotationSubmissionResultSchema,
-  PreviewCaptureFailure,
-  DEFAULT_BROWSER_PROFILE_ID,
-  INCOGNITO_BROWSER_PROFILE_ID,
-  PreviewForwardedShortcut,
-  MAX_KEYBINDINGS_COUNT,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/ipc";
+import { PreviewForwardedShortcut, MAX_KEYBINDINGS_COUNT } from "@t3tools/contracts/keybindings";
+import { PreviewCaptureFailure } from "@t3tools/contracts/previewCapture";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
@@ -188,15 +188,6 @@ const stopLoading = tabMethod(
   "desktop.ipc.preview.stopLoading",
   (manager, tabId) => manager.stopLoading(tabId),
 );
-const respondToAuth = DesktopIpc.makeIpcMethod({
-  channel: IpcChannels.PREVIEW_RESPOND_TO_AUTH_CHANNEL,
-  payload: DesktopPreviewRespondToAuthInputSchema,
-  result: Schema.Void,
-  handler: Effect.fn("desktop.ipc.preview.respondToAuth")(function* (input) {
-    const manager = yield* PreviewManager.PreviewManager;
-    yield* manager.respondToAuth(input.tabId, input.challengeId, input.credentials);
-  }),
-});
 const zoomIn = tabMethod(
   IpcChannels.PREVIEW_ZOOM_IN_CHANNEL,
   "desktop.ipc.preview.zoomIn",
@@ -249,15 +240,6 @@ const setAudioMuted = DesktopIpc.makeIpcMethod({
     yield* manager.setAudioMuted(tabId, audioMuted);
   }),
 });
-const answerDialog = DesktopIpc.makeIpcMethod({
-  channel: IpcChannels.PREVIEW_ANSWER_DIALOG_CHANNEL,
-  payload: DesktopPreviewAnswerDialogInputSchema,
-  result: Schema.Void,
-  handler: Effect.fn("desktop.ipc.preview.answerDialog")(function* ({ tabId, dialogId, accept }) {
-    const manager = yield* PreviewManager.PreviewManager;
-    yield* manager.answerDialog(tabId, dialogId, accept);
-  }),
-});
 const setShown = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PREVIEW_SET_SHOWN_CHANNEL,
   payload: DesktopPreviewSetShownInputSchema,
@@ -280,6 +262,11 @@ const openDevTools = tabMethod(
   IpcChannels.PREVIEW_OPEN_DEVTOOLS_CHANNEL,
   "desktop.ipc.preview.openDevTools",
   (manager, tabId) => manager.openDevTools(tabId),
+);
+const closeDevTools = tabMethod(
+  IpcChannels.PREVIEW_CLOSE_DEVTOOLS_CHANNEL,
+  "desktop.ipc.preview.closeDevTools",
+  (manager, tabId) => manager.closeDevTools(tabId),
 );
 const cancelPickElement = tabMethod(
   IpcChannels.PREVIEW_CANCEL_PICK_ELEMENT_CHANNEL,
@@ -450,26 +437,6 @@ const sharesLoopback = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const openLoopbackBeacon = DesktopIpc.makeIpcMethod({
-  channel: IpcChannels.LOOPBACK_BEACON_OPEN_CHANNEL,
-  payload: Schema.Void,
-  result: Schema.String,
-  handler: Effect.fn("desktop.ipc.preview.openLoopbackBeacon")(function* () {
-    const tunnel = yield* LoopbackTunnel.LoopbackTunnel;
-    return yield* tunnel.openBeacon;
-  }),
-});
-
-const loopbackBeaconReached = DesktopIpc.makeIpcMethod({
-  channel: IpcChannels.LOOPBACK_BEACON_REACHED_CHANNEL,
-  payload: DesktopLoopbackBeaconInputSchema,
-  result: Schema.Boolean,
-  handler: Effect.fn("desktop.ipc.preview.loopbackBeaconReached")(function* ({ url }) {
-    const tunnel = yield* LoopbackTunnel.LoopbackTunnel;
-    return yield* tunnel.beaconReached(url);
-  }),
-});
-
 export const listBrowserImportSources = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PREVIEW_IMPORT_SOURCES_CHANNEL,
   payload: Schema.Void,
@@ -608,8 +575,6 @@ export const methods = [
   goForward,
   refresh,
   stopLoading,
-  respondToAuth,
-  answerDialog,
   zoomIn,
   zoomOut,
   resetZoom,
@@ -622,6 +587,7 @@ export const methods = [
   setShown,
   setCaptureDrawn,
   openDevTools,
+  closeDevTools,
   clearCookies,
   clearCache,
   getPreviewConfig,
@@ -630,8 +596,6 @@ export const methods = [
   stopPortForward,
   listPortForwards,
   sharesLoopback,
-  openLoopbackBeacon,
-  loopbackBeaconReached,
   setAnnotationTheme,
   setAnnotationSendEnabled,
   pickElement,

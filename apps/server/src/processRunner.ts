@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import type * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -29,9 +30,9 @@ export interface ProcessRunInput {
   readonly shell?: boolean | undefined;
   readonly cwd?: string | undefined;
   readonly spawnCwd?: string | undefined;
-  /** POSIX children start in their own session and process group unless this is false. */
-  readonly detached?: boolean | undefined;
   readonly timeout?: Duration.Input | undefined;
+  /** Waiting for the preceding poll counts against this call's timeout. */
+  readonly pollSemaphore?: Semaphore.Semaphore | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly stdin?: string | undefined;
   /** Receives every stdout chunk, including bytes beyond the buffered output limit. */
@@ -119,14 +120,10 @@ export class ProcessOutputLimitError extends Schema.TaggedError<ProcessOutputLim
 export class ProcessReadError extends Schema.TaggedError<ProcessReadError>()("ProcessReadError", {
   ...ProcessInvocationFields,
   stream: Schema.Literals(["stdout", "stderr", "exitCode"]),
-  // Deliberate Safe-values exception (DeviceBootError.diagnostics pattern): the tail surfaces host
-  // setup failures like dyld load errors in the UI. Capped and whitespace-normalized in `message`.
-  stderr: Schema.optional(Schema.String),
   cause: Schema.Defect(),
 }) {
   override get message(): string {
-    const detail = this.stderr?.replace(/\s+/g, " ").trim();
-    return `Failed to read ${this.stream} for process ${formatProcessInvocation(this)}${detail ? `: ${detail.slice(-800)}` : ""}`;
+    return `Failed to read ${this.stream} for process ${formatProcessInvocation(this)}`;
   }
 }
 
@@ -302,6 +299,9 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   input: ProcessRunInput,
 ): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
   yield* Effect.annotateCurrentSpan("process.command", commandName(input.command));
+  // Register first so reverse-order cleanup holds the permit until the child exits,
+  // even if the caller has already timed out and detached cleanup.
+  if (input.pollSemaphore) yield* input.pollSemaphore.takeScoped(1);
   const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const outputMode = input.outputMode ?? "error";
   const truncatedMarker = input.truncatedMarker ?? "";
@@ -333,7 +333,6 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
           extendEnv,
         }
       : {}),
-    ...(input.detached !== undefined ? { detached: input.detached } : {}),
     forceKillAfter: FORCE_KILL_AFTER,
   } satisfies ChildProcess.CommandOptions;
   const spawn = spawner
@@ -378,6 +377,16 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
                 cause,
               }),
           ),
+          // A child that exits before reading all of stdin breaks the pipe. Its exit code and
+          // stderr say why, so the write only fails the run when the child cannot report.
+          Effect.catch((error) =>
+            child.exitCode.pipe(
+              Effect.matchEffect({
+                onFailure: () => Effect.fail(error),
+                onSuccess: () => Effect.void,
+              }),
+            ),
+          ),
         );
 
   const [stdout, stderr] = yield* Effect.all(
@@ -420,7 +429,6 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
           cwd: input.cwd,
           spawnCwd: input.spawnCwd,
           stream: "exitCode",
-          stderr: stderr.text,
           cause,
         }),
     ),

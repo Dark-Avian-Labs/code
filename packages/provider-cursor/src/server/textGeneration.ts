@@ -4,11 +4,9 @@ import type { AgentOptions, RunResult, SDKModel } from "@cursor/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import {
-  type ProviderSetupError,
-  type ServerProviderModel,
-  TextGenerationError,
-} from "@t3tools/contracts";
+import { TextGenerationError } from "@t3tools/contracts/git";
+import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { CursorSettings } from "../settings.ts";
 
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -47,42 +45,6 @@ function cursorSdkResultDetail(result: RunResult): string {
     case "finished":
       return "Cursor SDK returned empty output.";
   }
-}
-
-// Sandboxing fails without cursorsandbox or after a process-wide unsupported result.
-// The SDK defaults a missing type to workspace_readwrite, the policy T3 requests; network keys leave files alone.
-const NETWORK_SANDBOX_POLICY_KEYS = new Set([
-  "networkPolicy",
-  "networkAccess",
-  "networkPolicyStrict",
-]);
-
-function sandboxPolicyKeepsFilesystemIsolation(text: string): boolean {
-  let policy: unknown;
-  try {
-    policy = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  if (typeof policy !== "object" || policy === null || Array.isArray(policy)) return false;
-  return Object.entries(policy).every(([key, value]) =>
-    key === "type"
-      ? value === "workspace_readwrite" || value === "workspace_readonly"
-      : NETWORK_SANDBOX_POLICY_KEYS.has(key),
-  );
-}
-
-function cursorSandboxUnsupported(cause: unknown): boolean {
-  const seen = new Set<object>();
-  let current = cause;
-  while (typeof current === "object" && current !== null && !seen.has(current)) {
-    seen.add(current);
-    if (current instanceof Error && current.message.includes("sandboxing is not supported")) {
-      return true;
-    }
-    current = Reflect.get(current, "cause");
-  }
-  return false;
 }
 
 const runCursorTextGenerationWithStore = <E>(input: {
@@ -146,11 +108,7 @@ const runCursorTextGenerationWithStore = <E>(input: {
       { interruptible: true },
     );
     const run = yield* Effect.tryPromise({
-      try: (signal) =>
-        agent.send(input.prompt).then((started) => {
-          if (signal.aborted) void started.cancel().catch(() => undefined);
-          return started;
-        }),
+      try: (signal) => agent.send(input.prompt, { signal }),
       catch: (cause) => input.mapError("send", cause),
     });
     yield* Effect.addFinalizer(() =>
@@ -172,7 +130,9 @@ const runCursorTextGenerationWithStore = <E>(input: {
 
   // The SDK may reject sandboxing in create or lazily in send. Empty cwd and setting
   // sources isolate the unsandboxed retry from user projects.
-  return runPrompt(true).pipe(Effect.catchIf(cursorSandboxUnsupported, () => runPrompt(false)));
+  return runPrompt(true).pipe(
+    Effect.catchIf(CursorAgentSdk.cursorSandboxUnsupported, () => runPrompt(false)),
+  );
 };
 
 export const runCursorTextGenerationInProcess = Effect.fn("CursorTextGeneration.runInProcess")(
@@ -258,14 +218,8 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
       const apiKey = yield* resolveCursorApiKey(operation);
       const sdkFailure = (detail: string) => (cause: unknown) =>
         new TextGenerationError({ operation, detail, cause });
-      // sandbox.json can expand writable paths independently of settingSources; the public API cannot override it.
-      const sandboxPolicyPath = `${yield* HostProcess.HomeDirectory}/.cursor/sandbox.json`;
-      if (
-        (yield* fs.exists(sandboxPolicyPath)) &&
-        !sandboxPolicyKeepsFilesystemIsolation(
-          yield* fs.readFileString(sandboxPolicyPath).pipe(Effect.orElseSucceed(() => "")),
-        )
-      ) {
+      // sandbox.json expands writable paths independently of settingSources; the public API cannot override it.
+      if (yield* fs.exists(`${yield* HostProcess.HomeDirectory}/.cursor/sandbox.json`)) {
         return yield* new TextGenerationError({
           operation,
           detail:
@@ -289,7 +243,6 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
           model: resolvedModel,
           cwd,
           stateRoot,
-          ...(environment === undefined ? {} : { env: environment }),
         }).pipe(Effect.mapError((error) => sdkFailure(workerTextGenerationDetail(error))(error)));
       } else {
         const { Agent } = yield* Effect.try({

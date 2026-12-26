@@ -2,7 +2,9 @@
 
 Server features are Effect services. Transports call them: WebSocket RPC handlers in
 [`ws.ts`](../../apps/server/src/ws.ts), HTTP routes, MCP tools, scheduled tasks, and the CLI. This
-page holds the rules for writing them.
+page holds the rules for writing them. The
+[Effect Service Conventions](../../.macroscope/check-run-agents/effect-service-conventions.md)
+review check enforces the same rules; keep the two in step.
 
 ## Where a feature lives
 
@@ -67,8 +69,8 @@ export const layer = Layer.effect(Foo, make);
 - **Imports.** Import Effect modules as namespaces from their subpaths:
   `import * as Effect from "effect/Effect"`, never `import { Effect } from "effect"`. Consumers use
   a service module the same way: `import * as Foo from "./Foo.ts"`, then `yield* Foo.Foo` and
-  `Foo.layer`. Never `import { layer as fooLayer }`. Named imports are fine for packages like
-  `@t3tools/contracts` and for modules used only for a pure helper, error, schema, config value, or
+  `Foo.layer`. Never `import { layer as fooLayer }`. Named imports are fine for
+  `@t3tools/contracts/*` modules and for modules used only for a pure helper, error, schema, config value, or
   type. A barrel exposes a whole service module as `export * as TokenStore from "./tokenStore.ts"`,
   not as renamed `make` and `layer` exports.
 - **Interface.** No standalone `FooShape`; name the type `Foo["Service"]`.

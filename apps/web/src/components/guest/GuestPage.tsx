@@ -1,20 +1,21 @@
 import { APP_DISPLAY_NAME } from "~/branding";
 import { useBroadcastModeEnabled } from "~/hooks/useBroadcastMode";
+import { GuestMessageId } from "@t3tools/contracts/baseSchemas";
 import {
   GUEST_MESSAGE_MAX_LENGTH,
   GUEST_HISTORY_ROUTE,
   GUEST_NAME_MAX_LENGTH,
   GUEST_ROUTE_PREFIX,
   GUEST_SHARE_PARAM,
-  GuestMessageId,
   type GuestRedeemRequest,
-  type GuestShareView,
-  type GuestThreadModel,
-  OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadProjection,
   type ThreadGuestMessage,
   type ThreadGuestMessageStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/guestShare";
+import type { GuestShareView, GuestThreadModel } from "@t3tools/contracts/guestStream";
+import {
+  OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
@@ -102,30 +103,10 @@ function writeAwaitingRowIds(ids: ReadonlySet<GuestMessageId>) {
   } catch {}
 }
 
-// The unspent invite outlives a reload of this tab only, so the name form survives it too.
-const INVITE_KEY = "t3:guest-invite";
-
-function readStoredInvite(shareId: string | null): string {
-  try {
-    const stored = sessionStorage.getItem(INVITE_KEY);
-    return stored !== null && shareId !== null && inviteShareId(stored) === shareId ? stored : "";
-  } catch {
-    return "";
-  }
-}
-
-function writeStoredInvite(credential: string | null) {
-  try {
-    if (credential === null) sessionStorage.removeItem(INVITE_KEY);
-    else sessionStorage.setItem(INVITE_KEY, credential);
-  } catch {}
-}
-
 /**
  * The invite credential travels in the URL hash so it never reaches a server log. It is read
- * once and removed from history, so it lives only in memory and this tab's session storage.
- * Opening the page never redeems it: only submitting a name does, so a reload before that leaves
- * the link usable.
+ * once and removed from history, so it lives only in memory. Opening the page never redeems it:
+ * only submitting a name does, so a reload before that leaves the link usable.
  */
 function takeGuestEntry(): GuestEntry {
   if (capturedEntry === null) {
@@ -134,14 +115,10 @@ function takeGuestEntry(): GuestEntry {
     try {
       credential = decodeURIComponent(window.location.hash.slice(1)).trim();
     } catch {}
-    let shareId: string | null;
-    if (credential !== "") {
-      shareId = inviteShareId(credential);
-      writeStoredInvite(shareId === null ? null : credential);
-    } else {
-      shareId = new URLSearchParams(window.location.search).get(GUEST_SHARE_PARAM);
-      credential = readStoredInvite(shareId);
-    }
+    const shareId =
+      credential !== ""
+        ? inviteShareId(credential)
+        : new URLSearchParams(window.location.search).get(GUEST_SHARE_PARAM);
     // The share stays in the URL, so a reload or bookmark finds this browser's session for it.
     window.history.replaceState(
       window.history.state,
@@ -242,13 +219,7 @@ export function GuestPage() {
         (): GuestAccess => "name",
       )
       .then((next) => {
-        if (!live) return;
-        // This browser already joined, so the invite is spent and must not outlive the session.
-        if (next === "session" && credential !== null) {
-          capturedEntry = { credential: null, shareId };
-          writeStoredInvite(null);
-        }
-        setAccess(next);
+        if (live) setAccess(next);
       });
     return () => {
       live = false;
@@ -275,7 +246,6 @@ export function GuestPage() {
           onJoined={() => {
             // The invite is spent; a remount must open the session, not the name form again.
             capturedEntry = { credential: null, shareId };
-            writeStoredInvite(null);
             setAccess("session");
           }}
         />
@@ -413,10 +383,10 @@ function GuestSession({ shareId }: { readonly shareId: string }) {
 
 function Notice({ title, detail }: { readonly title: string; readonly detail?: string }) {
   return (
-    <div className="m-auto flex max-w-sm flex-col gap-1 p-6 text-center">
+    <main className="m-auto flex max-w-sm flex-col gap-1 p-6 text-center">
       <p className="text-sm font-medium">{title}</p>
       {detail ? <p className="text-xs text-muted-foreground">{detail}</p> : null}
-    </div>
+    </main>
   );
 }
 
@@ -442,34 +412,35 @@ function NameForm({
     else setError(failure);
   };
   return (
-    <form className="m-auto flex w-full max-w-xs flex-col gap-3 p-6" onSubmit={submit}>
-      <h1 className="text-base font-medium">
-        <T>Join a shared thread</T>
-      </h1>
-      <label className="flex flex-col gap-1.5 text-sm" htmlFor="guest-name">
-        {gt`Your name`}
-        <Input
-          id="guest-name"
-          autoFocus
-          autoComplete="name"
-          dir="auto"
-          maxLength={GUEST_NAME_MAX_LENGTH}
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-        />
-      </label>
-      {error !== null ? (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
+    <main className="m-auto w-full max-w-xs">
+      <form className="flex flex-col gap-3 p-6" onSubmit={submit}>
+        <h1 className="text-base font-medium">
+          <T>Join a shared thread</T>
+        </h1>
+        <label className="flex flex-col gap-1.5 text-sm" htmlFor="guest-name">
+          {gt`Your name`}
+          <Input
+            id="guest-name"
+            autoFocus
+            autoComplete="name"
+            maxLength={GUEST_NAME_MAX_LENGTH}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </label>
+        {error !== null ? (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
+        <Button type="submit" disabled={submitting || name.trim() === ""}>
+          <T context="verb, join a shared thread">Join</T>
+        </Button>
+        <p className="text-xs text-muted-foreground">
+          <T>The owner sees your name and approves each message before the agent gets it.</T>
         </p>
-      ) : null}
-      <Button type="submit" disabled={submitting || name.trim() === ""}>
-        <T context="verb, join a shared thread">Join</T>
-      </Button>
-      <p className="text-xs text-muted-foreground">
-        <T>The owner sees your name and approves each message before the agent gets it.</T>
-      </p>
-    </form>
+      </form>
+    </main>
   );
 }
 
@@ -509,38 +480,39 @@ function GuestThread({
         </h1>
         <ExpiryLabel expiresAt={expiresAt} />
       </header>
-      <HostImageUrlContext value={hostImageUrl}>
-        <ReadOnlyThreadTimeline
-          // No ":" so the timeline finds no environment thread behind the key.
-          threadKey={`guest-${shareId}`}
-          projection={projection}
-          historyControls={historyControls}
-          turnItemSource={turnItemSource}
-          attachmentUrls={attachmentUrls}
-          onImageExpand={openExpandedImage}
-          onFileOpen={openFile}
-          renderHtmlRender={renderHtmlRender}
-          renderMcpApp={() => null}
-          renderFooter={(items) => {
-            const unplaced = unplacedGuestMessages(messages, items, awaitingRowIds);
-            return unplaced.length === 0 ? null : (
-              <ol className="chat-content-lane flex flex-col gap-4 pb-4">
-                {unplaced.map((message) => (
-                  <li key={message.id}>
-                    <UnplacedGuestMessage shareId={shareId} message={message} />
-                  </li>
-                ))}
-              </ol>
-            );
-          }}
-        >
-          {({ scrollToEnd }) => (
-            <div className={cn(LANE, "shrink-0 pb-4")}>
-              <GuestComposer shareId={shareId} model={model} onSent={scrollToEnd} />
-            </div>
-          )}
-        </ReadOnlyThreadTimeline>
-      </HostImageUrlContext>
+      <main className="flex min-h-0 flex-1 flex-col">
+        <HostImageUrlContext value={hostImageUrl}>
+          <ReadOnlyThreadTimeline
+            // No ":" so the timeline finds no environment thread behind the key.
+            threadKey={`guest-${shareId}`}
+            projection={projection}
+            historyControls={historyControls}
+            turnItemSource={turnItemSource}
+            attachmentUrls={attachmentUrls}
+            onImageExpand={openExpandedImage}
+            onFileOpen={openFile}
+            renderHtmlRender={renderHtmlRender}
+            renderFooter={(items) => {
+              const unplaced = unplacedGuestMessages(messages, items, awaitingRowIds);
+              return unplaced.length === 0 ? null : (
+                <ol className="chat-content-lane flex flex-col gap-4 pb-4">
+                  {unplaced.map((message) => (
+                    <li key={message.id}>
+                      <UnplacedGuestMessage shareId={shareId} message={message} />
+                    </li>
+                  ))}
+                </ol>
+              );
+            }}
+          >
+            {({ scrollToEnd }) => (
+              <div className={cn(LANE, "shrink-0 pb-4")}>
+                <GuestComposer shareId={shareId} model={model} onSent={scrollToEnd} />
+              </div>
+            )}
+          </ReadOnlyThreadTimeline>
+        </HostImageUrlContext>
+      </main>
     </OwnerMessageAuthorContext>
   );
 }

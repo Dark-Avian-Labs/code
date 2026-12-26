@@ -41,6 +41,12 @@ function parseOrdinaryMarkdown(markdown: string): TestNode {
 }
 
 describe("remarkCodexDirectives", () => {
+  it("still renders directives when the file carries no source", () => {
+    const processor = unified().use(remarkParse).use(remarkCodexDirectives);
+    const tree = processor.runSync(processor.parse(FILE_CITATION)) as TestNode;
+    expect(tree.children?.[0]?.children?.[0]).toMatchObject({ type: "link" });
+  });
+
   it("resolves a sandbox drive citation written with backslashes", () => {
     const source = String.raw`:codex-file-citation{path="sandbox:C:\Users\test\report.md" line_range_start="7"}`;
     const link = parse(source).children?.[0]?.children?.[0];
@@ -80,16 +86,6 @@ describe("remarkCodexDirectives", () => {
         start: { offset: markdown.indexOf(FILE_CITATION) },
         end: { offset: markdown.indexOf(FILE_CITATION) + FILE_CITATION.length },
       },
-    });
-  });
-
-  it("renders a follow-up whose entire label is a file citation", () => {
-    expect(
-      parse(':codex-followup[:codex-file-citation{path="src/app.ts"}]{prompt="Review app.ts"}')
-        .children?.[0]?.children?.[0],
-    ).toMatchObject({
-      data: { hName: "span" },
-      children: [{ type: "link", url: "src/app.ts", children: [{ value: "app.ts" }] }],
     });
   });
 

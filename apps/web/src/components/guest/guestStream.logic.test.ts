@@ -1,17 +1,16 @@
 import {
-  ChatAttachmentId,
   EventId,
   GuestMessageId,
   GuestShareId,
   MessageId,
-  ProviderDriverKind,
   RunId,
   TurnItemId,
-  type GuestShareView,
-  type GuestStreamEvent,
-  type OrchestrationV2TurnItem,
-  type ThreadGuestMessage,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import type { ThreadGuestMessage } from "@t3tools/contracts/guestShare";
+import type { GuestShareView, GuestStreamEvent } from "@t3tools/contracts/guestStream";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -119,7 +118,6 @@ describe("applyGuestStreamEvent", () => {
         projection,
         historyCursor: "cursor-1",
         hasMoreHistory: true,
-        latestLocalTurnOrdinal: 0,
       },
     };
     const page = (id: string, nextCursor: string | null) => ({
@@ -148,9 +146,6 @@ describe("applyGuestStreamEvent", () => {
     });
     expect(itemIds(merged)).toEqual(["o1", "a1"]);
     expect(merged.historyCursor).toBeNull();
-    // With the whole thread loaded, an item below the old window is new, not unloaded history.
-    const late = { ...reply("late", "Late"), runId: null, ordinal: 0 };
-    expect(itemIds(apply([itemEvent(3, late)], merged))).toEqual(["late", "o1", "a1"]);
   });
 
   it("keeps an approved message from a queued run waiting when the page opens after approval", () => {
