@@ -150,9 +150,11 @@ function SceneSvg({
           fill={p.fill}
           transform={`translate(${p.x} ${p.y}) scale(${p.scale}) translate(${-p.mark.x} ${-p.mark.y})`}
         >
-          {p.mark.paths.map((path) => (
-            <path key={path.d} {...path} />
-          ))}
+          <g transform={p.mark.transform}>
+            {p.mark.paths.map((path) => (
+              <path key={path.d} {...path} />
+            ))}
+          </g>
         </g>,
       );
     } else {

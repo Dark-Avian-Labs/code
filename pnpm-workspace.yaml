@@ -190,11 +190,13 @@ overrides:
   "@anthropic-ai/claude-agent-sdk>@anthropic-ai/claude-agent-sdk-win32-x64": "-"
   # Patched releases for audit findings that stay inside the same major where one exists.
   cross-spawn: 7.1.2
+  tar: 8.1.12
   "ws@8": 8.23.4
   "ws@7": 7.5.16
   parse5: 8.1.1
   http-cache-semantics: 4.3.0
   domutils: 4.1.2
+  dompurify: 3.5.2
   # The SDK always launches the user's Copilot executable, so its bundled runtimes are unused.
   "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-arm64": "-"
   "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-x64": "-"

@@ -33,6 +33,7 @@ import { readStoredCursorApiKey } from "./credentialStore.ts";
 import { makeCursorLocalSdkUsageReader } from "./localSdkUsage.ts";
 
 const CURSOR_ACCOUNT_READ_ERROR = "Cursor account usage could not be read.";
+const CURSOR_ACCOUNT_STALE_ERROR = "Cursor has not reported your recent usage history.";
 /** How far this machine's clock may run ahead of Cursor's before a run counts twice. */
 const CURSOR_CLOCK_SKEW_MS = 60_000;
 
@@ -168,7 +169,16 @@ const make = Effect.gen(function* () {
         retentionStartMs,
       );
       caches.set(credentialKey, merged.cache);
-      failures.delete(credentialKey);
+      const { usageSinceMs } = result;
+      // Cursor's usage-events RPC can stop returning recent events while the cycle shows usage.
+      if (
+        usageSinceMs !== undefined &&
+        !merged.cache.records.some((record) => record.timestampMs >= usageSinceMs)
+      ) {
+        failures.set(credentialKey, { atMs: nowMs, error: CURSOR_ACCOUNT_STALE_ERROR });
+      } else {
+        failures.delete(credentialKey);
+      }
       if (merged.changed) cacheDirty = true;
       yield* schedulePersist;
       if (merged.cache.sinceMs <= retentionStartMs && merged.cache.untilMs >= nowMs) break;

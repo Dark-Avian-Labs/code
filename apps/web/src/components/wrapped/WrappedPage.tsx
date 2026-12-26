@@ -31,7 +31,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useWrapped } from "../../state/wrapped";
 import { useNavigateToMainApp } from "../sidebar/mainAppLocation";
 import { UsageAccessDialog } from "../usage/UsageAccessDialog";
-import { T3_WORDMARK_PATH, T3_WORDMARK_VIEWBOX } from "../t3WordmarkPath";
+import { T3_WORDMARK_PATHS, T3_WORDMARK_TRANSFORM, T3_WORDMARK_VIEWBOX } from "../t3WordmarkPath";
 import { Button } from "../ui/button";
 import { ENDING } from "./slides";
 import { cssVars } from "./stage";
@@ -55,12 +55,16 @@ function Mark({ className }: { readonly className: string }) {
       aria-hidden="true"
       className={cn("block h-[clamp(132px,33vh,420px)] w-auto max-w-full fill-current", className)}
     >
-      <path d={T3_WORDMARK_PATH} />
+      <g transform={T3_WORDMARK_TRANSFORM}>
+        {T3_WORDMARK_PATHS.map((d) => (
+          <path key={d} d={d} />
+        ))}
+      </g>
     </svg>
   );
 }
 
-/** The first slide: a sentence, the T3 on its own reflection, and what to do next. */
+/** The first slide: a sentence, the DAL mark on its own reflection, and what to do next. */
 function StartSlide({
   title,
   machines,

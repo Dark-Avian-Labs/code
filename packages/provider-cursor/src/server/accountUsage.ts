@@ -11,6 +11,7 @@ import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -41,6 +42,8 @@ export interface CursorAccountUsageReadResult {
   readonly records: readonly UsageRecord[];
   readonly missing: boolean;
   readonly error: string | null;
+  /** Start of the billing cycle in which Cursor reports usage; its history should reach it. */
+  readonly usageSinceMs?: number;
 }
 
 class CursorAccountUsageInvalidError extends Schema.TaggedError<CursorAccountUsageInvalidError>()(
@@ -106,6 +109,17 @@ function boundaryOverlap(previous: readonly string[], current: readonly string[]
   }
   return lengths.at(-1) ?? 0;
 }
+
+const CursorPeriodUsageResponse = Schema.Struct({
+  billingCycleStart: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
+  planUsage: Schema.optional(
+    Schema.Struct({
+      totalPercentUsed: Schema.optional(Schema.Number),
+      autoPercentUsed: Schema.optional(Schema.Number),
+      apiPercentUsed: Schema.optional(Schema.Number),
+    }),
+  ),
+});
 
 /** Never forward the access token through a redirect. */
 const NO_REDIRECT: RequestInit = { redirect: "error" };
@@ -191,6 +205,38 @@ export const makeCursorAccountUsageReader = Effect.gen(function* () {
       const session = yield* Cache.get(sessions, credentialSource.apiKey);
       const { accessToken, teamIds, userId } = session;
       accountKey = session.accountKey;
+      const periodUsage = yield* httpClient
+        .execute(
+          HttpClientRequest.post(
+            `${DEFAULT_CURSOR_API_ENDPOINT}/aiserver.v1.DashboardService/GetCurrentPeriodUsage`,
+          ).pipe(
+            HttpClientRequest.bearerToken(accessToken),
+            HttpClientRequest.setHeaders({
+              "connect-protocol-version": "1",
+              "x-cursor-client-type": "cli",
+            }),
+            HttpClientRequest.bodyJsonUnsafe({}),
+          ),
+        )
+        .pipe(
+          Effect.flatMap(HttpClientResponse.filterStatusOk),
+          Effect.flatMap(HttpClientResponse.schemaBodyJson(CursorPeriodUsageResponse)),
+          Effect.map(({ billingCycleStart, planUsage }) => {
+            const cycleStartMs = Number(billingCycleStart);
+            const used = [
+              planUsage?.totalPercentUsed,
+              planUsage?.autoPercentUsed,
+              planUsage?.apiPercentUsed,
+            ].some((percent) => percent !== undefined && percent > 0);
+            return used && Number.isFinite(cycleStartMs) && cycleStartMs > 0
+              ? cycleStartMs
+              : undefined;
+          }),
+          Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
+          Effect.timeout(Duration.seconds(10)),
+          Effect.orElseSucceed(() => undefined),
+          Effect.forkScoped,
+        );
       const pageSlots = yield* Semaphore.make(6);
       // Omitting teamId returns personal history; team history also needs the current user filter.
       const readScope = Effect.fn("CursorAccountUsage.readScope")(function* (teamId?: number) {
@@ -440,11 +486,13 @@ export const makeCursorAccountUsageReader = Effect.gen(function* () {
       );
       const failure = results.find((result) => result.error !== null);
       if (failure !== undefined) return failure;
+      const usageSinceMs = yield* Fiber.join(periodUsage);
       return {
         accountKey,
         records: results.flatMap((result) => result.records),
         missing: false,
         error: null,
+        ...(usageSinceMs === undefined ? {} : { usageSinceMs }),
       } satisfies CursorAccountUsageReadResult;
     });
     return yield* read.pipe(
