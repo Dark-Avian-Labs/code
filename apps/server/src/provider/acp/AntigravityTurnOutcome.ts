@@ -304,7 +304,7 @@ function isInvalidMedia(text: string, httpStatus: string, message: string, statu
 
 function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
-  step: LastStep | undefined,
+  step: Pick<LastStep, "type" | "payload" | "reachedModel"> | undefined,
   now: DateTime.Utc | undefined,
 ):
   | {
@@ -436,6 +436,43 @@ const BLANK_REPLY = {
 } as const;
 
 const conversationSegments = ["antigravity-acp", "conversations"];
+
+// A wake has no prompt baseline. Only trust the native error step named by its final reply.
+export const readAntigravityWakeFailure = Effect.fn("AntigravityTurnOutcome.wake")(function* (
+  profileDirectory: string,
+  sessionId: string,
+  messageId: string,
+  receivedAt: DateTime.Utc,
+) {
+  const index = Number(/^step-(\d+)$/.exec(messageId)?.[1]);
+  if (!Number.isSafeInteger(index) || !NATIVE_SESSION_ID.test(sessionId)) return;
+  const file = yield* Effect.tryPromise({
+    try: async () => {
+      const root = await antigravityProfileRoot(profileDirectory);
+      if (root === undefined) return undefined;
+      return antigravityManagedPath(root, [...conversationSegments, `${sessionId}.db`], "file");
+    },
+    catch: sessionLogError,
+  }).pipe(Effect.orElseSucceed(() => undefined));
+  if (!file) return;
+  const payload = yield* readSteps(
+    file.path,
+    (db) =>
+      db
+        .prepare(
+          `SELECT substr(step_payload, 1, ?) AS payload FROM steps
+         WHERE idx = ? AND step_type = ? AND idx = (SELECT max(idx) FROM steps)`,
+        )
+        .get(MAX_ERROR_PAYLOAD_BYTES, index, ERROR_STEP_TYPE)?.payload,
+  ).pipe(Effect.orElseSucceed(() => undefined));
+  if (!(payload instanceof Uint8Array)) return;
+  const outcome = turnFailure(
+    "end_turn",
+    { type: ERROR_STEP_TYPE, payload, reachedModel: false },
+    receivedAt,
+  );
+  return outcome?.failure.class === "usage_limit" ? outcome : undefined;
+});
 
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,

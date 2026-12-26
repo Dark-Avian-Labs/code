@@ -26,16 +26,14 @@
         object-fit: contain;
         user-select: none;
         -webkit-user-drag: none;
+        cursor: default;
       }
     </style>
   </head>
   <body>
-    <img id="preview-frame" alt="Live browser preview" />
+    <img id="preview-frame" alt="Live browser preview" tabindex="0" />
     <script>
-      const frame = document.getElementById("preview-frame");
-      window.previewPictureInPicture.onFrame((next) => {
-        frame.src = "data:image/jpeg;base64," + next.data;
-      });
+      /*__PIP_SCRIPT__*/
     </script>
   </body>
 </html>

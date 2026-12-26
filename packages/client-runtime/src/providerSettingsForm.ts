@@ -104,6 +104,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["API key", msg("API key")],
   ["Google Cloud project", msg("Google Cloud project")],
   ["Google Cloud region", msg("Google Cloud region")],
+  ["Use AI credits", msg("Use AI credits")],
   ["Agent source", msg("Agent source")],
   ["Agent ID", msg("Agent ID")],
   ["Server URL", msg("Server URL")],
@@ -131,6 +132,12 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Gemini or Vertex AI express key.", msg("Gemini or Vertex AI express key.")],
   ["The project's ID, not its name.", msg("The project's ID, not its name.")],
   ["Needed together with the project.", msg("Needed together with the project.")],
+  [
+    "Spend personal AI credits after the plan quota for a window is gone. Written into this instance's Antigravity settings on every launch.",
+    msg(
+      "Spend personal AI credits after the plan quota for a window is gone. Written into this instance's Antigravity settings on every launch.",
+    ),
+  ],
   ["From the ACP Registry, such as devin.", msg("From the ACP Registry, such as devin.")],
   ["Runs instead of the registry's program.", msg("Runs instead of the registry's program.")],
   ["ID of a sign-in method the agent offers.", msg("ID of a sign-in method the agent offers.")],

@@ -74,7 +74,7 @@ export function applyThemeBackground(themeId: string | undefined): void {
           ?.background;
   const desktopBackground =
     environmentId === null &&
-    window.desktopBridge?.getClientPlatform() === "win32" &&
+    window.desktopBridge?.getClientPlatform?.() === "win32" &&
     window.desktopBridge.readLocalThemeBackground !== undefined;
   const key =
     themeId === undefined ||

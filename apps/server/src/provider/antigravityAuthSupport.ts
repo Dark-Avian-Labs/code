@@ -49,8 +49,12 @@ const ProfileSettingsFile = Schema.Struct({
       location: Schema.optional(Schema.String),
     }),
   ),
+  useG1Credits: Schema.Boolean,
 });
 const encodeProfileSettings = Schema.encodeSync(Schema.fromJsonString(ProfileSettingsFile));
+const ProfileSettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+const decodeStoredProfileSettings = Schema.decodeUnknownOption(ProfileSettingsJson);
+const encodeProfileSettingsRecord = Schema.encodeSync(ProfileSettingsJson);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -143,16 +147,34 @@ export function antigravityAuthConfigIssue(auth: AntigravityAuthConfig): string 
 
 /**
  * `auth.type` names the selected method so a native logout clears only that method's credentials
- * instead of every stored token. Never holds a credential.
+ * instead of every stored token. Never holds a credential. T3 owns `auth`, `gcp`, and
+ * `useG1Credits`; every other key of an existing file (such as `permissions` rules saved by the
+ * user or Antigravity) is kept.
  */
-function antigravityProfileSettings(auth: AntigravityAuthConfig): string {
+function antigravityProfileSettings(
+  auth: AntigravityAuthConfig,
+  stored: string | undefined,
+  useG1Credits: boolean,
+): string {
   const gcp = {
     ...(auth.gcpProject ? { project: auth.gcpProject } : {}),
     ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
   };
-  return `${encodeProfileSettings({
+  const owned = encodeProfileSettings({
     auth: { type: auth.authMethod },
     ...(Object.keys(gcp).length > 0 ? { gcp } : {}),
+    useG1Credits,
+  });
+  const {
+    auth: _auth,
+    gcp: _gcp,
+    useG1Credits: _useG1Credits,
+    ...kept
+  } = stored === undefined ? {} : Option.getOrElse(decodeStoredProfileSettings(stored), () => ({}));
+  if (Object.keys(kept).length === 0) return `${owned}\n`;
+  return `${encodeProfileSettingsRecord({
+    ...kept,
+    ...Option.getOrElse(decodeStoredProfileSettings(owned), () => ({})),
   })}\n`;
 }
 
@@ -641,8 +663,10 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
+  readonly useG1Credits?: boolean;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
+  const useG1Credits = input.useG1Credits ?? false;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -760,8 +784,12 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         );
     }
   }
+  const settingsPath = path.join(acpDirectory, "settings.json");
+  const storedSettings = yield* fs
+    .readFileString(settingsPath)
+    .pipe(Effect.orElseSucceed((): string | undefined => undefined));
   yield* fs
-    .writeFileString(path.join(acpDirectory, "settings.json"), antigravityProfileSettings(auth))
+    .writeFileString(settingsPath, antigravityProfileSettings(auth, storedSettings, useG1Credits))
     .pipe(
       Effect.mapError(() =>
         authSupportError("The Antigravity profile settings could not be written."),

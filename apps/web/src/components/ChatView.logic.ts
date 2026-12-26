@@ -31,6 +31,7 @@ import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   findProviderHandoffAtRewindBoundary,
+  type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ProviderTurn,
 } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -41,6 +42,11 @@ import {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
 import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
+import {
+  CHATGPT_USAGE_LIMIT_CODE,
+  CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+} from "@t3tools/shared/usageLimits";
+import { getThreadErrorBannerMessage } from "./chat/ThreadErrorBanner";
 import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
 import { COMPACT_COMMAND_PATTERN } from "@t3tools/client-runtime/state/context-window";
@@ -63,6 +69,7 @@ import type {
   ThreadRunSummary,
   ThreadStructure,
   ThreadStructureRuntime,
+  ThreadStructureVisibleTurnItem,
 } from "@t3tools/client-runtime/state/shell";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import * as DateTime from "effect/DateTime";
@@ -1396,6 +1403,29 @@ export function resolveThreadErrorBanner(input: {
       source: input.runtimeErrorSource,
     },
   };
+}
+
+export function isThreadErrorShownInTimeline(input: {
+  readonly threadError: string | null;
+  readonly threadErrorIsServerRuntimeError: boolean;
+  readonly errorCode: string | null;
+  readonly turnItems: ReadonlyArray<
+    OrchestrationV2ProjectedTurnItem | ThreadStructureVisibleTurnItem
+  >;
+}): boolean {
+  if (input.threadError === null || !input.threadErrorIsServerRuntimeError) return false;
+  if (
+    input.errorCode === CHATGPT_USAGE_LIMIT_CODE ||
+    input.errorCode === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE
+  ) {
+    return false;
+  }
+  const latestError = input.turnItems.findLast((row) => row.item.type === "error");
+  if (!latestError || latestError.item.type !== "error") return false;
+  const shownMessage = latestError.item.failure.message.trim();
+  const rawError = input.threadError.trim();
+  const parsedError = getThreadErrorBannerMessage(input.threadError).trim();
+  return shownMessage === rawError || shownMessage === parsedError;
 }
 
 export function releaseChatTimelineAnchor<T extends { readonly messageId: MessageId | null }>(

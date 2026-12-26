@@ -776,12 +776,53 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       expect(decodeJson(first)).toEqual({
         auth: { type: "agent-platform" },
         gcp: { project: "proj", location: "us-central1" },
+        useG1Credits: false,
       });
       expect(first).not.toContain("vertex-secret");
 
       yield* prepareAntigravityProfile({ profileDirectory: temporaryDirectory });
       expect(decodeJson(yield* fs.readFileString(settingsPath))).toEqual({
         auth: { type: "oauth-personal" },
+        useG1Credits: false,
+      });
+    }),
+  );
+
+  it.effect("keeps unowned settings.json keys and overwrites useG1Credits", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-antigravity-settings-",
+      });
+      const profile = yield* prepareAntigravityProfile({ profileDirectory: temporaryDirectory });
+      const settingsPath = path.join(profile.acpDirectory, "settings.json");
+      const permissions = { allow: ["mcp(docs/search)"], deny: ["mcp(mail/send)"] };
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          auth: { type: "stale" },
+          gcp: { project: "old" },
+          permissions,
+          useG1Credits: false,
+        }),
+      );
+
+      yield* prepareAntigravityProfile({
+        profileDirectory: temporaryDirectory,
+        useG1Credits: true,
+      });
+      expect(decodeJson(yield* fs.readFileString(settingsPath))).toEqual({
+        permissions,
+        auth: { type: "oauth-personal" },
+        useG1Credits: true,
+      });
+
+      yield* fs.writeFileString(settingsPath, "not json");
+      yield* prepareAntigravityProfile({ profileDirectory: temporaryDirectory });
+      expect(decodeJson(yield* fs.readFileString(settingsPath))).toEqual({
+        auth: { type: "oauth-personal" },
+        useG1Credits: false,
       });
     }),
   );

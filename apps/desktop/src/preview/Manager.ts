@@ -62,7 +62,13 @@ import {
   MENU_ACTION_CHANNEL,
   PREVIEW_ANNOTATION_VOICE_EVENT_CHANNEL,
   PREVIEW_PICTURE_IN_PICTURE_FRAME_CHANNEL,
+  PREVIEW_PICTURE_IN_PICTURE_INPUT_CHANNEL,
 } from "../ipc/channels.ts";
+import {
+  PICTURE_IN_PICTURE_WINDOW_SCRIPT,
+  applyPictureInPictureInput,
+  parsePictureInPictureInput,
+} from "./pictureInPictureInput.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 import { flattenBitmapOntoWhite } from "./flattenOntoWhite.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
@@ -163,7 +169,9 @@ const DEFAULT_ANNOTATION_THEME: DesktopPreviewAnnotationTheme = {
   fontMono: "ui-monospace, monospace",
 };
 
-const pictureInPictureDataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(pictureInPictureHtml)}`;
+const pictureInPictureDataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(
+  pictureInPictureHtml.replace("/*__PIP_SCRIPT__*/", () => PICTURE_IN_PICTURE_WINDOW_SCRIPT),
+)}`;
 
 const fitPictureInPictureContentSize = (
   current: ReadonlyArray<number>,
@@ -374,7 +382,73 @@ interface PictureInPictureSession {
   readonly webContentsId: number;
   readonly ready: Deferred.Deferred<void, PreviewManagerError>;
   readonly initializationScope: Scope.Closeable;
+  guestSize: { width: number; height: number };
+  lastFrameSize: { width: number; height: number } | null;
+  displayScale: number;
 }
+
+const refreshPictureInPictureGuestSize = (
+  wc: Electron.WebContents,
+  session: PictureInPictureSession,
+  frameSize?: { readonly width: number; readonly height: number },
+): void => {
+  if (frameSize) {
+    if (
+      session.lastFrameSize?.width === frameSize.width &&
+      session.lastFrameSize?.height === frameSize.height
+    ) {
+      return;
+    }
+    session.lastFrameSize = { width: frameSize.width, height: frameSize.height };
+    session.guestSize = {
+      width: frameSize.width / session.displayScale,
+      height: frameSize.height / session.displayScale,
+    };
+  }
+  void wc
+    .executeJavaScript("({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})")
+    .then((measured: unknown) => {
+      if (
+        wc.isDestroyed() ||
+        typeof measured !== "object" ||
+        measured === null ||
+        !("width" in measured) ||
+        !("height" in measured) ||
+        typeof measured.width !== "number" ||
+        typeof measured.height !== "number" ||
+        !(measured.width > 0 && measured.height > 0)
+      ) {
+        return;
+      }
+      const rawZoom = wc.getZoomFactor();
+      const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+      const dpr =
+        "dpr" in measured &&
+        typeof measured.dpr === "number" &&
+        Number.isFinite(measured.dpr) &&
+        measured.dpr > 0
+          ? measured.dpr
+          : null;
+      if (dpr !== null) {
+        const displayScale = dpr / zoom;
+        if (Number.isFinite(displayScale) && displayScale > 0) {
+          session.displayScale = displayScale;
+          if (session.lastFrameSize) {
+            session.guestSize = {
+              width: session.lastFrameSize.width / displayScale,
+              height: session.lastFrameSize.height / displayScale,
+            };
+            return;
+          }
+        }
+      }
+      session.guestSize = {
+        width: measured.width * zoom,
+        height: measured.height * zoom,
+      };
+    })
+    .catch(() => undefined);
+};
 
 interface PendingRecording {
   readonly tabId: string;
@@ -3064,10 +3138,16 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       height: size.height,
       receivedAt,
     };
-    const pictureInPictureWindow = (yield* SynchronizedRef.get(pictureInPictureSessionsRef)).get(
+    const pictureInPictureSession = (yield* SynchronizedRef.get(pictureInPictureSessionsRef)).get(
       tabId,
-    )?.window;
-    if (!pictureInPictureWindow || pictureInPictureWindow.isDestroyed()) return;
+    );
+    const pictureInPictureWindow = pictureInPictureSession?.window;
+    if (!pictureInPictureSession || !pictureInPictureWindow || pictureInPictureWindow.isDestroyed())
+      return;
+    refreshPictureInPictureGuestSize(wc, pictureInPictureSession, {
+      width: frame.width,
+      height: frame.height,
+    });
     yield* Effect.gen(function* () {
       const previousAspectRatio = (yield* Ref.get(pictureInPictureAspectRatiosRef)).get(tabId);
       const aspectRatio = frame.width / frame.height;
@@ -3350,6 +3430,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           webContentsId: wc.id,
           ready,
           initializationScope,
+          guestSize: { width: 1280, height: 720 },
+          lastFrameSize: null,
+          displayScale: 1,
         };
         const onClosed = () => {
           runFork(
@@ -3369,6 +3452,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
             }),
           );
         };
+        const onPictureInPictureInput = (_event: unknown, channel: unknown, raw: unknown) => {
+          if (channel !== PREVIEW_PICTURE_IN_PICTURE_INPUT_CHANNEL) return;
+          const input = parsePictureInPictureInput(raw);
+          if (!input || wc.isDestroyed()) return;
+          applyPictureInPictureInput(wc, input, session.guestSize);
+        };
+        refreshPictureInPictureGuestSize(wc, session);
         const pipWebContents = pictureInPictureWindow.webContents;
         yield* attempt(
           {
@@ -3390,6 +3480,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
               });
             }
             pipWebContents.on("did-finish-load", onDidFinishLoad);
+            pipWebContents.on("ipc-message", onPictureInPictureInput);
           },
         ).pipe(
           Effect.onError(() =>
@@ -3408,6 +3499,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           initializationScope,
           Effect.sync(() => {
             pipWebContents.off("did-finish-load", onDidFinishLoad);
+            pipWebContents.off("ipc-message", onPictureInPictureInput);
           }).pipe(Effect.ignore),
         );
         yield* SynchronizedRef.update(pictureInPictureSessionsRef, (sessions) =>

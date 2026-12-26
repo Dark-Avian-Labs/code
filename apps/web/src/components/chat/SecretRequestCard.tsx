@@ -143,11 +143,12 @@ function useSecretRequestSources(environmentId: EnvironmentId) {
     : NO_SOURCES;
 }
 
-function PendingSecretRequestForm(props: {
+export function PendingSecretRequestForm(props: {
   readonly environmentId: EnvironmentId;
   readonly item: SecretRequestItem;
+  readonly embedded?: boolean;
 }) {
-  const { item } = props;
+  const { item, embedded = false } = props;
   const messages = useMessages();
   const formId = useId();
   const errorId = useId();
@@ -264,11 +265,49 @@ function PendingSecretRequestForm(props: {
     />
   );
 
+  const privacyPopover = (
+    <>
+      <span id={privacyId} className="sr-only">
+        {privacyNote}
+      </span>
+      <Popover>
+        <PopoverTrigger
+          type="button"
+          openOnHover
+          aria-describedby={privacyId}
+          className="-mx-1 max-w-3/5"
+        >
+          <span className="flex min-h-6 cursor-pointer items-center gap-1.5 px-1 text-xs text-muted-foreground hover:text-foreground">
+            <ShieldCheckIcon className="size-3.5 shrink-0" aria-hidden />
+            <span className="truncate">{secretRequestPrivacyLabel(item, messages)}</span>
+          </span>
+        </PopoverTrigger>
+        <PopoverPopup
+          aria-label={item.label}
+          side="top"
+          align="end"
+          width="sm"
+          padding="compact"
+          touchBackdrop
+        >
+          <p dir={labelDirection} className="text-sm font-medium wrap-anywhere">
+            {item.label}
+          </p>
+          <p className="text-xs text-muted-foreground">{privacyNote}</p>
+        </PopoverPopup>
+      </Popover>
+    </>
+  );
+
   return (
     <form
       ref={formRef}
       data-v2-item-type={item.type}
-      className="flex min-w-0 flex-col rounded-xl border border-border/60 bg-card p-1"
+      className={
+        embedded
+          ? "flex min-w-0 flex-col p-3"
+          : "flex min-w-0 flex-col rounded-xl border border-border/60 bg-card p-1"
+      }
       onSubmit={onSubmit}
       autoComplete="off"
       // On click, not pointerdown: the mousedown that follows a pointerdown
@@ -284,52 +323,53 @@ function PendingSecretRequestForm(props: {
         ownerDocument.getElementById(inputId(Math.max(empty, 0)))?.focus();
       }}
     >
-      <div className="flex min-h-9 min-w-0 items-center gap-2 px-2.5 py-1.5">
-        <KeyRoundIcon aria-hidden className="size-4 shrink-0 text-warning" />
-        {multiple ? (
-          <p dir={labelDirection} className="flex-1 truncate text-sm font-medium text-foreground">
-            {item.label}
-          </p>
-        ) : (
-          <label
-            dir={labelDirection}
-            htmlFor={inputId(0)}
-            className="flex-1 truncate text-sm font-medium text-foreground"
-          >
-            {item.label}
-          </label>
-        )}
-        <span id={privacyId} className="sr-only">
-          {privacyNote}
-        </span>
-        <Popover>
-          <PopoverTrigger
-            type="button"
-            openOnHover
-            aria-describedby={privacyId}
-            className="-mx-1 max-w-3/5"
-          >
-            <span className="flex min-h-6 cursor-pointer items-center gap-1.5 px-1 text-xs text-muted-foreground hover:text-foreground">
-              <ShieldCheckIcon className="size-3.5 shrink-0" aria-hidden />
-              <span className="truncate">{secretRequestPrivacyLabel(item, messages)}</span>
-            </span>
-          </PopoverTrigger>
-          <PopoverPopup
-            aria-label={item.label}
-            side="top"
-            align="end"
-            width="sm"
-            padding="compact"
-            touchBackdrop
-          >
-            <p dir={labelDirection} className="text-sm font-medium wrap-anywhere">
+      {embedded ? null : (
+        <div className="flex min-h-9 min-w-0 items-center gap-2 px-2.5 py-1.5">
+          <KeyRoundIcon aria-hidden className="size-4 shrink-0 text-warning" />
+          {multiple ? (
+            <p dir={labelDirection} className="flex-1 truncate text-sm font-medium text-foreground">
               {item.label}
             </p>
-            <p className="text-xs text-muted-foreground">{privacyNote}</p>
-          </PopoverPopup>
-        </Popover>
-      </div>
-      <div className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-background px-2.5 pt-2 pb-2.5">
+          ) : (
+            <label
+              dir={labelDirection}
+              htmlFor={inputId(0)}
+              className="flex-1 truncate text-sm font-medium text-foreground"
+            >
+              {item.label}
+            </label>
+          )}
+          {privacyPopover}
+        </div>
+      )}
+      <div
+        className={
+          embedded
+            ? "flex min-w-0 flex-col gap-2.5"
+            : "flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-background px-2.5 pt-2 pb-2.5"
+        }
+      >
+        {embedded ? (
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            {multiple ? (
+              <p
+                dir={labelDirection}
+                className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
+              >
+                {item.label}
+              </p>
+            ) : (
+              <label
+                dir={labelDirection}
+                htmlFor={inputId(0)}
+                className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
+              >
+                {item.label}
+              </label>
+            )}
+            {privacyPopover}
+          </div>
+        ) : null}
         {reason.before !== "" || reason.link !== null ? (
           <p
             dir={textDirection(item.reason)}

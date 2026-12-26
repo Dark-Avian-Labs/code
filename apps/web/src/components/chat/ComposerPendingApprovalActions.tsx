@@ -21,6 +21,7 @@ interface ComposerPendingApprovalActionsProps {
   isResponding: boolean;
   canRespond: boolean;
   disabled?: boolean;
+  layout?: "default" | "pill";
   options?: ReadonlyArray<ProviderApprovalOption> | undefined;
   onRespondToApproval: (
     requestId: RuntimeRequestId,
@@ -50,6 +51,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
   isResponding,
   canRespond,
   disabled = false,
+  layout = "default",
   options: providerOptions,
   onRespondToApproval,
 }: ComposerPendingApprovalActionsProps) {
@@ -88,16 +90,27 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
             <span>{option.label}</span>
           </>
         );
-        const button = (
-          <Button
-            key={option.decision}
-            {...buttonProps}
-            size="sm-multiline"
-            variant={option.decision === "accept" ? "default" : "outline"}
-          >
-            {content}
-          </Button>
-        );
+        const button =
+          layout === "pill" ? (
+            <Button
+              key={option.decision}
+              {...buttonProps}
+              className="min-w-0 flex-1"
+              size="sm-pill"
+              variant="soft"
+            >
+              {content}
+            </Button>
+          ) : (
+            <Button
+              key={option.decision}
+              {...buttonProps}
+              size="sm-multiline"
+              variant={option.decision === "accept" ? "default" : "outline"}
+            >
+              {content}
+            </Button>
+          );
         return option.warning ? (
           <SharedTooltipTrigger key={option.decision} render={button} label={option.warning} />
         ) : (
@@ -109,7 +122,11 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
           <MenuTrigger
             disabled={disabled || isResponding || !canRespond}
             render={
-              <Button size="icon-sm" variant="outline" aria-label={gt`More approval options`} />
+              <Button
+                size={layout === "pill" ? "icon-sm-pill" : "icon-sm"}
+                variant={layout === "pill" ? "soft" : "outline"}
+                aria-label={gt`More approval options`}
+              />
             }
           >
             <EllipsisIcon />

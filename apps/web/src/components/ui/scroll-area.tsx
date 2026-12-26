@@ -28,6 +28,7 @@ function ScrollArea({
   hideScrollbars = false,
   chainVerticalScroll = false,
   observeContent = false,
+  contentClassName,
   radius = "inherit",
   viewportTabIndex,
   focusRing = true,
@@ -43,6 +44,8 @@ function ScrollArea({
   hideScrollbars?: boolean;
   chainVerticalScroll?: boolean;
   observeContent?: boolean;
+  /** Classes for the measured content wrapper. Percentage heights resolve against the viewport. */
+  contentClassName?: string;
   radius?: "inherit" | "none";
   viewportTabIndex?: number;
   /**
@@ -87,7 +90,7 @@ function ScrollArea({
       >
         {observeContent ? (
           // Base UI only observes content resizes through Content; minWidth overrides its fit-content default.
-          <ScrollAreaPrimitive.Content style={{ minWidth: 0 }}>
+          <ScrollAreaPrimitive.Content className={contentClassName} style={{ minWidth: 0 }}>
             {children}
           </ScrollAreaPrimitive.Content>
         ) : (

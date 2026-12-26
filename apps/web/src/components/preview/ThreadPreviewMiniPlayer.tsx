@@ -178,9 +178,7 @@ function BrowserMiniPlayer({
       : null;
   const loadFailed = snapshot.navStatus._tag === "LoadFailed" ? snapshot.navStatus : null;
   const poppedOut = serverTab ? serverPictureInPicture : Boolean(desktopOverlay?.pictureInPicture);
-  const canPopOut = serverTab
-    ? poppedOut || (pdfUrl === null && supportsServerPictureInPicture())
-    : true;
+  const canPopOut = serverTab ? poppedOut || supportsServerPictureInPicture() : true;
 
   return (
     <MiniPlayerShell
@@ -226,6 +224,7 @@ function BrowserMiniPlayer({
               pdfUrl={pdfUrl}
               visible
               followSize={false}
+              interactive={!serverPictureInPicture}
               controlPosition="bottom"
               onViewport={(viewport) =>
                 useStreamedSourceSize.setState(
