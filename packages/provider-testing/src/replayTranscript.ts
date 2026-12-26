@@ -50,6 +50,27 @@ export type ProviderReplayNdjsonParseError = typeof ProviderReplayNdjsonParseErr
 export type ProviderReplayTranscriptMetadata = Omit<ProviderReplayTranscript, "entries">;
 
 const REPLAY_TRANSCRIPT_WORKSPACE_PLACEHOLDER = "<workspace>";
+// Upstream replay recordings carry the upstream brand name in wire frames; normalize them on
+// load so the fork keeps upstream transcripts mergeable without per-fixture brand diffs.
+const UPSTREAM_APP_NAME = "T3 Code";
+const FORK_APP_NAME = "DAL Code";
+
+function normalizeReplayBrandStrings(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value.includes(UPSTREAM_APP_NAME)
+      ? value.replaceAll(UPSTREAM_APP_NAME, FORK_APP_NAME)
+      : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(normalizeReplayBrandStrings);
+  }
+  if (typeof value !== "object" || value === null) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, normalizeReplayBrandStrings(entry)]),
+  );
+}
 
 function materializeWorkspacePlaceholder(value: unknown, workspace: string): unknown {
   if (value === REPLAY_TRANSCRIPT_WORKSPACE_PLACEHOLDER) {
@@ -154,7 +175,11 @@ export function decodeProviderReplayNdjson(
 
     return decodeTranscript({
       ...metadata,
-      entries,
+      entries: entries.map((entry) =>
+        entry.type === "runtime_exit"
+          ? entry
+          : { ...entry, frame: normalizeReplayBrandStrings(entry.frame) },
+      ),
     });
   });
 }
