@@ -43,6 +43,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { cn } from "~/lib/utils";
+import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "~/workspaceTitlebar";
 import { refreshPreviewStreamAccess, usePreviewStreamAccess } from "~/state/previewStream";
 import { observeResize } from "~/lib/observeResize";
 import { useOwnerWindow } from "~/lib/ownerWindow";
@@ -208,7 +209,7 @@ export function ServerBrowserSurface(props: {
   readonly visible: boolean;
   readonly followSize?: boolean;
   readonly interactive?: boolean;
-  readonly controlPosition?: "top" | "bottom";
+  readonly controlPosition?: "top" | "bottom" | "titlebar";
   readonly onFirstFrame?: () => void;
   readonly onNoFrames?: () => void;
   readonly onViewport?: (viewport: PreviewStreamViewport) => void;
@@ -999,6 +1000,9 @@ export function ServerBrowserSurface(props: {
         className={cn(
           "visible relative z-20 flex shrink-0 items-center justify-between gap-2 border-border bg-background px-2 py-1",
           controlPosition === "bottom" ? "order-last border-t" : "border-b",
+          controlPosition === "titlebar" &&
+            "drag-region min-h-(--workspace-topbar-height) wco:pr-(--workspace-native-controls-inset)",
+          controlPosition === "titlebar" && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
         )}
       >
         <span role="status" className="text-xs text-muted-foreground">
