@@ -1,5 +1,7 @@
-# build-t3 is a root Debian x86_64 runner with 10 CPUs and 24 GiB RAM shared with active T3 work.
-# /root persists across runs, so Vite+, Playwright, and the task/knip/Vitest caches live there.
+# build-t3 is a Debian x86_64 runner with 10 CPUs and 24 GiB RAM shared with active T3 work.
+# It runs as root today and as node (UID 1000, HOME=/home/node) after the image switch.
+# HOME persists across runs, so Vite+, Playwright, and the task/knip/Vitest caches live there.
+# Job-level env: values are static YAML and do not expand $HOME. Cache paths are set in a step.
 name: PR checks
 
 on:
@@ -13,10 +15,15 @@ jobs:
   validate:
     runs-on: build-t3
     timeout-minutes: 120
-    env:
-      VITE_CACHE_PATH: /root/.cache/t3-vite-task
-      T3_KNIP_CACHE_DIR: /root/.cache/t3-knip-check
     steps:
+      - name: Set cache paths
+        run: |
+          set -euo pipefail
+          {
+            echo "VITE_CACHE_PATH=$HOME/.cache/t3-vite-task"
+            echo "T3_KNIP_CACHE_DIR=$HOME/.cache/t3-knip-check"
+          } >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,12 +132,10 @@ jobs:
       - name: Ensure build libraries
         run: |
           set -euo pipefail
-          if command -v python3 gcc g++ make pkg-config git >/dev/null 2>&1 && pkg-config --exists libsecret-1; then
-            echo "Build libraries already installed."
-            exit 0
-          fi
-          apt-get update
-          apt-get install -y python3 build-essential pkg-config libsecret-1-dev ca-certificates git
+          for cmd in python3 gcc g++ make pkg-config git; do
+            command -v "$cmd" >/dev/null
+          done
+          pkg-config --exists libsecret-1
 
       - name: Check cached Vite+
         id: vp_cache
@@ -141,9 +146,10 @@ jobs:
           pnpm_ver="$(node -p 'require("./package.json").packageManager')"
           stamp="${vp_ver}|${node_ver}|${pnpm_ver}"
           echo "stamp=${stamp}" >> "$GITHUB_OUTPUT"
-          if [[ -x /root/.vite-plus/bin/vp && -f /root/.vite-plus/.t3-setup-stamp && "$(cat /root/.vite-plus/.t3-setup-stamp)" == "$stamp" ]]; then
-            echo "/root/.vite-plus/bin" >> "$GITHUB_PATH"
-            /root/.vite-plus/bin/vp env use "$node_ver"
+          vp_home="$HOME/.vite-plus"
+          if [[ -x "$vp_home/bin/vp" && -f "$vp_home/.t3-setup-stamp" && "$(cat "$vp_home/.t3-setup-stamp")" == "$stamp" ]]; then
+            echo "$vp_home/bin" >> "$GITHUB_PATH"
+            "$vp_home/bin/vp" env use "$node_ver"
             echo "hit=true" >> "$GITHUB_OUTPUT"
           else
             echo "hit=false" >> "$GITHUB_OUTPUT"
@@ -163,8 +169,8 @@ jobs:
           VP_STAMP: ${{ steps.vp_cache.outputs.stamp }}
         run: |
           set -euo pipefail
-          if [[ -x /root/.vite-plus/bin/vp ]]; then
-            printf '%s' "$VP_STAMP" > /root/.vite-plus/.t3-setup-stamp
+          if [[ -x "$HOME/.vite-plus/bin/vp" ]]; then
+            printf '%s' "$VP_STAMP" > "$HOME/.vite-plus/.t3-setup-stamp"
           fi
 
       - name: Install and prepare caches
@@ -173,7 +179,7 @@ jobs:
           vp i --frozen-lockfile
           mkdir -p "$VITE_CACHE_PATH" "$T3_KNIP_CACHE_DIR"
           lock_hash="$(sha256sum pnpm-lock.yaml | cut -c1-16)"
-          vitest_root="/root/.cache/t3-vitest-cache"
+          vitest_root="$HOME/.cache/t3-vitest-cache"
           vitest_dir="$vitest_root/$lock_hash"
           mkdir -p "$vitest_dir"
           for entry in "$vitest_root"/*; do
@@ -208,7 +214,9 @@ jobs:
           fi
           test -n "$browser"
           if ldd "$browser" | grep -q '=> not found'; then
-            node apps/web/node_modules/playwright/cli.js install-deps chromium
+            echo "Chromium is missing shared libraries. build-t3 should already include Playwright Chromium deps." >&2
+            ldd "$browser" | grep '=> not found' >&2 || true
+            exit 1
           fi
 
       - name: Test server

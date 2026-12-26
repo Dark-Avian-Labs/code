@@ -4,6 +4,36 @@ This fork builds two artifacts. A Windows x64 desktop installer, and a Linux x86
 
 Origin is Forgejo at `git.darkavianlabs.com/Dark-Avian-Labs/code`. CI lives in `.forgejo/workflows`. Pull requests run format, lint, typecheck, and the server, web, desktop, and package tests. A release is a manual dispatch of `release.yml` on the `build-t3` runner. It publishes one Forgejo release containing the Linux archive and the Windows installer.
 
+## Permanent Fork Features
+
+Keep these fork features, design changes, and bugfixes across upstream merges. Inspect a commit with `git show <hash>`.
+
+### Config changes
+
+- PR #4: Master Machine Config Setting (`50949e45a3`, `e7dc7614c3`)
+- PR #14: Antigravity "Use AI Credits" Setting (`0878ac35ab`)
+- PR #13: Cursor Cloud Agent Setup (`cf35f8002e`)
+
+### Features
+
+- PR #8: Popout preview window retains controls (`a6aa72da5b`)
+- PR #14: Heatmap (`39d24cb8af`)
+- PR #17, #20: Code Kitty (`a620f91a33`, `510c0acec9`)
+
+### Rebranding and design
+
+- PR #7, #20, #22: Use 2 SVG Logos to create all the branding icons and logos (`812b95a51c`, `1eb7f16f4d`, `983e757793`, `8565c15212`, `77129ab137`)
+- PR #22: Change notification number to white circle (`d343957873`)
+- PR #15: Chat UI redesign (`df7074b438`, `3f053d34ed`)
+- PR #18: DAL Rebrand (`addc62ee0c`, `d939e614ac`, `f796549b73`, `cee4ddd4f6`)
+- PR #19: Point URLs to DAL/code (`cb47750548`)
+
+### Bugfixes (may be added upstream later)
+
+- PR #16: Stop Hover from stealing enter when adding new Project (`ea2e852c2a`)
+- PR #12: Quota Warnings from background agents marked runs complete (`ec1895a954`, `5ce5f66eaf`)
+- Cursor usageAccess flag was ignored (`8483db7ccb`). No Forgejo PR. The v0.1.18 merge restored it in `de7a0208f9`.
+
 ## Terminology
 
 - **you** = the agent reading this file. **user** = the person driving this fork. **agent** = a coding agent running inside DAL Code.
