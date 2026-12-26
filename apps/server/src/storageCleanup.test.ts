@@ -4202,6 +4202,9 @@ describe("worktrees kept for local changes", () => {
   ] as const)("when %s, keeps what that protects", ([protection, reason, protectedFolders]) =>
     runCleanupTest(
       Effect.gen(function* () {
+        if (protection === "one install folder cannot be emptied" && process.getuid?.() === 0) {
+          return;
+        }
         let onWalk: Effect.Effect<unknown> = Effect.void;
         const fixture = yield* installedFixture(() => onWalk);
         const { service, fs, repo, worktree, command } = fixture;

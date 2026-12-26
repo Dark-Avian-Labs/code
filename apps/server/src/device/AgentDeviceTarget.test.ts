@@ -2,6 +2,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeUtil from "node:util";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -384,9 +385,30 @@ if (process.env.AGENT_DEVICE_DAEMON_BASE_URL) process.exit(2);`,
               } catch {}
             }),
         );
+        const isAlive = (pid: number) => {
+          try {
+            process.kill(pid, 0);
+          } catch {
+            return false;
+          }
+          // kill(0) still succeeds for an unreaped Linux zombie until PID 1 reaps it.
+          if (HostProcess.Platform.defaultValue() !== "linux") return true;
+          try {
+            const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
+            return (
+              stat
+                .slice(stat.lastIndexOf(")") + 2)
+                .trim()
+                .split(/\s+/)[0] !== "Z"
+            );
+          } catch {
+            return false;
+          }
+        };
+
         launcher.kill("SIGTERM");
         expect(yield* Effect.promise(() => exited)).toEqual({ code: null, signal: "SIGTERM" });
-        expect(() => process.kill(childPid, 0)).toThrow();
+        expect(isAlive(childPid)).toBe(false);
       }).pipe(
         Effect.scoped,
         Effect.provideService(HostProcess.IsExecutable, false),

@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- spawns a real sleep process for the ledger to track and reap
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -14,7 +15,19 @@ import * as RelayClientLedger from "./RelayClientLedger.ts";
 const isAlive = (pid: number) => {
   try {
     process.kill(pid, 0);
-    return true;
+  } catch {
+    return false;
+  }
+  // kill(0) still succeeds for an unreaped Linux zombie until PID 1 reaps it.
+  if (HostProcess.Platform.defaultValue() !== "linux") return true;
+  try {
+    const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return (
+      stat
+        .slice(stat.lastIndexOf(")") + 2)
+        .trim()
+        .split(/\s+/)[0] !== "Z"
+    );
   } catch {
     return false;
   }
