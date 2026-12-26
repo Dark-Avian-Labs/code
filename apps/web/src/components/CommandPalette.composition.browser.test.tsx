@@ -1,3 +1,5 @@
+import "~/index.css";
+
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
@@ -30,6 +32,7 @@ const scopes = vi.hoisted(() => ({
   hasRemote: false,
   projects: [] as EnvironmentProject[],
   remoteProviders: [] as ServerProvider[],
+  localBrowseEntries: [] as Array<{ name: string; fullPath: string }>,
   browse: vi.fn().mockResolvedValue({ _tag: "Success", value: { entries: [] } }),
   moveWorkspace: vi.fn().mockResolvedValue({ _tag: "Success" }),
   createNewProject: vi.fn<() => Promise<typeof createdProject>>(),
@@ -49,6 +52,7 @@ const setup = (deniedScope?: string, sourceControl?: unknown, isBrowsePending = 
   scopes.hasRemote = false;
   scopes.projects = [];
   scopes.remoteProviders = [];
+  scopes.localBrowseEntries = [];
   scopes.browse.mockClear();
   scopes.moveWorkspace.mockClear();
   scopes.createNewProject.mockReset().mockResolvedValue(createdProject);
@@ -188,17 +192,23 @@ vi.mock("../state/filesystem", async (original) => ({
 vi.mock("../state/query", async (original) => ({
   ...(await original<typeof import("../state/query")>()),
   useEnvironmentQuery: (atom: unknown) => {
+    const localBrowse = filesystemEnvironment.browse({
+      environmentId: EnvironmentId.make("local"),
+      input: { partialPath: "/workspace/" },
+    });
     const remoteBrowse = (partialPath: string) =>
       filesystemEnvironment.browse({
         environmentId: EnvironmentId.make("remote"),
         input: { partialPath },
       });
     const data =
-      scopes.hasRemote && atom === remoteBrowse("/remote/")
-        ? { parentPath: "/remote", entries: [{ name: "app", fullPath: "/remote/app" }] }
-        : scopes.hasRemote && atom === remoteBrowse("/remote/app/")
-          ? { parentPath: "/remote/app", entries: [] }
-          : scopes.sourceControl;
+      scopes.localBrowseEntries.length > 0 && atom === localBrowse
+        ? { parentPath: "/workspace", entries: scopes.localBrowseEntries }
+        : scopes.hasRemote && atom === remoteBrowse("/remote/")
+          ? { parentPath: "/remote", entries: [{ name: "app", fullPath: "/remote/app" }] }
+          : scopes.hasRemote && atom === remoteBrowse("/remote/app/")
+            ? { parentPath: "/remote/app", entries: [] }
+            : scopes.sourceControl;
     return { data, isLoading: false, isPending: scopes.isBrowsePending };
   },
 }));
@@ -350,4 +360,72 @@ it("starts a grouped project's thread on the checkout whose machine has a usable
 
   await vi.waitFor(() => expect(scopes.openDraft).toHaveBeenCalledOnce());
   expect(scopes.openDraft).toHaveBeenCalledWith(scopeProjectRef(usable.environmentId, usable.id));
+});
+
+it("drops a hovered folder highlight when the pointer leaves so Enter submits the typed path", async () => {
+  setup();
+  scopes.localBrowseEntries = [{ name: "alpha", fullPath: "/workspace/alpha" }];
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+  await act(() => openCommandPalette({ open: "add-project" }));
+  await page.getByText("Local folder", { exact: true }).click();
+  const folderOption = page.getByRole("option", { name: /alpha/ });
+  await expect.element(folderOption).toBeVisible();
+
+  await folderOption.hover();
+  await expect.element(folderOption).toHaveAttribute("data-active");
+
+  await page.getByRole("combobox").hover();
+  await expect.element(folderOption).not.toHaveAttribute("data-active");
+
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(scopes.addProject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        environmentId,
+        input: expect.objectContaining({ workspaceRoot: "/workspace" }),
+      }),
+    ),
+  );
+});
+
+it("keeps an ArrowDown folder selection so Enter opens that folder", async () => {
+  setup();
+  scopes.localBrowseEntries = [{ name: "alpha", fullPath: "/workspace/alpha" }];
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+  await act(() => openCommandPalette({ open: "add-project" }));
+  await page.getByText("Local folder", { exact: true }).click();
+  const input = page.getByRole("combobox");
+  const folderOption = page.getByRole("option", { name: /alpha/ });
+  await expect.element(input).toHaveValue("/workspace/");
+  await expect.element(folderOption).toBeVisible();
+
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+  await expect.element(folderOption).toHaveAttribute("data-active");
+
+  await userEvent.keyboard("{Enter}");
+  await expect.element(input).toHaveValue("/workspace/alpha/");
+  expect(scopes.addProject).not.toHaveBeenCalled();
+});
+
+it("drops a hovered new-project option highlight when the pointer leaves so Enter creates the project", async () => {
+  setup();
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+  await act(() => openCommandPalette({ open: "add-project" }));
+  await page.getByText("New project", { exact: true }).click();
+  const input = page.getByRole("combobox");
+  await input.fill("demo-app");
+  const existingOption = page.getByRole("option", { name: /Add existing project/ });
+  await expect.element(existingOption).toBeVisible();
+
+  await existingOption.hover();
+  await expect.element(existingOption).toHaveAttribute("data-active");
+
+  await input.hover();
+  await expect.element(existingOption).not.toHaveAttribute("data-active");
+
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(scopes.createNewProject).toHaveBeenCalledOnce());
 });

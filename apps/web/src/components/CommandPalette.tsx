@@ -3242,7 +3242,7 @@ function OpenCommandPaletteDialog(props: {
     if (
       newProjectFlow !== null &&
       event.key === "Enter" &&
-      (!hasHighlightedNewProjectItem || isPrimaryModifierPressed(event)) &&
+      (highlightedItemValue === null || isPrimaryModifierPressed(event)) &&
       // Enter that confirms an IME composition is part of typing the name.
       !event.nativeEvent.isComposing &&
       event.keyCode !== 229
@@ -3257,7 +3257,7 @@ function OpenCommandPaletteDialog(props: {
     const shouldSubmitBrowsePath =
       canSubmitBrowsePath &&
       event.key === "Enter" &&
-      (!hasHighlightedBrowseItem || isPrimaryModifierPressed(event));
+      (!highlightedItemValue?.startsWith("browse:") || isPrimaryModifierPressed(event));
 
     if (shouldSubmitBrowsePath) {
       event.preventDefault();
@@ -3617,6 +3617,8 @@ function OpenCommandPaletteDialog(props: {
       key={`${viewStack.length}-${browseGeneration}-${isBrowsing}-${newProjectFlow ? "new-project" : (addProjectCloneFlow?.step ?? "none")}`}
       aria-label={gt`Command palette`}
       autoHighlight={autoHighlightsFirstRow ? "always" : false}
+      // Enter submits the typed path unless a row is highlighted, so a hover must not stick.
+      keepHighlight={autoHighlightsFirstRow}
       footerActionLabel={footerActionLabel}
       footerTrailing={footerTrailing}
       inputAccessory={inputAccessory}
