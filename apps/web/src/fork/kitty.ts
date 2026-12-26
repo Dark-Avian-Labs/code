@@ -41,12 +41,16 @@ function layout(doc: Document, scale: number) {
     const left = Math.max(0, rect.left);
     const right = Math.min(width, rect.right);
     const y = element.hasAttribute("data-preview-panel-mode") ? rect.bottom : rect.top;
-    if (rect.height > 0 && right - left >= 56 * scale && y >= 36 * scale && y <= height) {
+    if (
+      rect.height > 0 &&
+      right - left >= 56 * scale &&
+      y >= 36 * scale &&
+      y < height - 8 * scale
+    ) {
       ledges.push({ left, right, y, element });
     }
   }
-  if (!ledges.length)
-    ledges.push({ left: 0, right: width, y: height, element: doc.documentElement });
+  ledges.push({ left: 0, right: width, y: height, element: doc.documentElement });
   return { ledges, watched };
 }
 
@@ -113,7 +117,7 @@ export function startKitty(
       return;
     }
     const asleep = mode === "sleep";
-    pose(asleep ? "SLEEP" : "IDLE", 2);
+    pose(asleep ? "SLEEP" : "IDLE", asleep ? Infinity : 2, asleep ? 1500 : undefined);
     if (!asleep && !reduced) timer = window.setTimeout(explore, 3000 + Math.random() * 5000);
   }
 
@@ -143,7 +147,12 @@ export function startKitty(
         ? Math.max(1, Math.round(duration / (frames[name] * 110)))
         : 1;
     pose(name, cycles, duration / cycles);
-    const path = name === "JUMP" ? jumpPath(feet, move, scale) : [feet, move];
+    const path =
+      name === "JUMP"
+        ? jumpPath(feet, move, scale)
+        : name === "CLIMB"
+          ? [feet, feet]
+          : [feet, move];
     motion = cat.animate({ transform: path.map(translate) }, { duration, fill: "forwards" });
     motion.onfinish = () => {
       motion?.cancel();
@@ -157,7 +166,7 @@ export function startKitty(
     if (measure()) return;
     const roll = Math.random();
     if (roll < 0.15) {
-      pose("SLEEP", 3, 1500);
+      pose("SLEEP", Infinity, 1500);
       timer = window.setTimeout(() => {
         pose("WAKE", 1, 500);
         timer = window.setTimeout(rest, 500);
@@ -165,12 +174,27 @@ export function startKitty(
     } else if (mode === "stay" || roll < 0.3) {
       pose("LICK", 1);
       timer = window.setTimeout(rest, 1650);
-    } else if (ledges.length > 1 && roll < 0.7) {
-      const others = ledges.filter((ledge) => ledge !== perch);
-      const target = others[Math.floor(Math.random() * others.length)]!;
-      travel(target, trip(feet, perch, target, scale));
     } else {
-      const direction = feet.x > (perch.left + perch.right) / 2 ? -1 : 1;
+      if (ledges.length > 1 && roll < 0.7) {
+        const routes = ledges
+          .filter((ledge) => ledge !== perch)
+          .map((target) => ({ target, moves: trip(feet, perch, target, scale, ledges) }))
+          .filter((route) => route.moves.length > 0);
+        if (routes.length) {
+          const { target, moves } = routes[Math.floor(Math.random() * routes.length)]!;
+          travel(target, moves);
+          return;
+        }
+      }
+      const margin = Math.min(120 * scale, (perch.right - perch.left) / 3);
+      const direction =
+        feet.x < perch.left + margin
+          ? 1
+          : feet.x > perch.right - margin
+            ? -1
+            : Math.random() < 0.5
+              ? -1
+              : 1;
       const end = footing(perch, feet.x + direction * (60 + Math.random() * 180) * scale, scale);
       travel(perch, [walk(feet, end, scale)]);
     }
