@@ -80,9 +80,21 @@ const versions = () => {
 const running = (pid) => {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return error.code === "EPERM";
+  }
+  // kill(0) still succeeds for a zombie until the parent reaps it.
+  if (process.platform !== "linux") return true;
+  try {
+    const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+    return (
+      stat
+        .slice(stat.lastIndexOf(")") + 2)
+        .trim()
+        .split(/\s+/)[0] !== "Z"
+    );
+  } catch {
+    return false;
   }
 };
 // Callers delete or replace the hub's record next, so a hub still running after stop could never be found again.

@@ -3,6 +3,8 @@ import { defineConfig } from "vite-plus";
 
 import { testWorkerLimit } from "../shared/src/testing/workerLimit.ts";
 
+const vitestCacheDir = process.env.T3_VITEST_CACHE_DIR?.trim() || undefined;
+
 export default defineConfig({
   run: {
     tasks: {
@@ -12,13 +14,14 @@ export default defineConfig({
           // Vitest reads and rewrites these caches while running otherwise unchanged tests.
           input: [{ auto: true }, "!**/node_modules/.vite/**", "!**/node_modules/.vitest-cache/**"],
           output: [],
-          untrackedEnv: ["GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY"],
+          untrackedEnv: ["GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "T3_VITEST_CACHE_DIR"],
         },
       },
     },
   },
   test: {
     ...testWorkerLimit(),
+    ...(vitestCacheDir ? { fsModuleCachePath: vitestCacheDir } : {}),
     environment: "node",
     include: ["src/**/*.test.ts", "stories/**/*.story.ts", "benchmarks/**/*.test.ts"],
     setupFiles: [

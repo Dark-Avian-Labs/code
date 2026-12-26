@@ -798,6 +798,12 @@ managed_server_running() {
       *" serve --host 127.0.0.1 --port "[0-9]*) return 0 ;;
     esac
     return 1
+  elif [ -r "/proc/$1/cmdline" ]; then
+    MANAGED_ARGS="$(tr '\\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true)"
+    case "$MANAGED_ARGS" in
+      *" serve --host 127.0.0.1 --port "[0-9]*) return 0 ;;
+    esac
+    return 1
   fi
   ! ps -ww -o args= -p "$$" >/dev/null 2>&1
 }`;
