@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -8,6 +9,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
@@ -21,7 +23,6 @@ import {
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
-  antigravityAuthConfigIssue,
   antigravityLoginResponse,
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
@@ -132,16 +133,8 @@ describe("Antigravity process environment", () => {
       gcpProject: "",
       gcpLocation: "",
     });
-    expect(vertexKey.GOOGLE_API_KEY).toBeUndefined();
+    expect(vertexKey.GOOGLE_API_KEY).toBe("vertex-secret");
     expect(vertexKey.GEMINI_API_KEY).toBeUndefined();
-    expect(
-      antigravityAuthConfigIssue({
-        authMethod: "agent-platform",
-        apiKey: "vertex-secret",
-        gcpProject: "proj",
-        gcpLocation: "global",
-      }),
-    ).not.toBeNull();
 
     const business = spawnFor({
       authMethod: "oauth-business",
@@ -406,6 +399,29 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     ),
   );
 
+  it.effect("keeps the OS error code when the browser helper cannot be launched", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const spawnError = PlatformError.systemError({
+        _tag: "Unknown",
+        module: "ChildProcess",
+        method: "spawn",
+        cause: Object.assign(new Error("spawn node EAGAIN"), { code: "EAGAIN", syscall: "spawn" }),
+      });
+      const error = yield* prepareAntigravityProfile({
+        profileDirectory: yield* fs.makeTempDirectoryScoped(),
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.fail(spawnError)),
+        ),
+        Effect.flip,
+      );
+      // The trace renders failures this way.
+      expect(Cause.pretty(Cause.fail(error))).toContain("EAGAIN");
+    }),
+  );
+
   it.effect("preflights the no-browser helper and creates private directories only", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -577,33 +593,6 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         yield* fs.symlink(external, path.dirname(configLink));
         yield* prepareAntigravityProfile({ profileDirectory, userHome });
         expect(yield* fs.readDirectory(external)).toEqual([]);
-      }),
-  );
-
-  it.effect.skipIf(!symlinksSupported)(
-    "replaces a stray file where a skill directory link belongs",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
-        const userHome = path.join(temporaryDirectory, "home");
-        const profileDirectory = path.join(temporaryDirectory, "profile");
-        const configSkills = path.join(userHome, ".gemini", "config", "skills");
-        const cliSkills = path.join(userHome, ".gemini", "antigravity-cli", "skills");
-        const configLink = path.join(profileDirectory, "config", "skills");
-        const cliLink = path.join(profileDirectory, "antigravity-cli", "skills");
-        yield* fs.makeDirectory(configSkills, { recursive: true });
-        yield* fs.makeDirectory(cliSkills, { recursive: true });
-        yield* fs.makeDirectory(path.dirname(configLink), { recursive: true });
-        yield* fs.makeDirectory(path.dirname(cliLink), { recursive: true });
-        // A Cygwin-style fake symlink, as left by tools without native symlink support.
-        yield* fs.writeFileString(configLink, `!<symlink>\uFEFF${configSkills}\0`);
-        yield* fs.writeFileString(cliLink, "");
-
-        yield* prepareAntigravityProfile({ profileDirectory, userHome });
-        expect(yield* fs.readLink(configLink)).toBe(configSkills);
-        expect(yield* fs.readLink(cliLink)).toBe(cliSkills);
       }),
   );
 
@@ -799,11 +788,13 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
-  it.effect("keeps user settings such as permission rules across launches", () =>
+  it.effect("keeps unowned settings.json keys and overwrites useG1Credits", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+      const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-antigravity-settings-",
+      });
       const profile = yield* prepareAntigravityProfile({ profileDirectory: temporaryDirectory });
       const settingsPath = path.join(profile.acpDirectory, "settings.json");
       const permissions = { allow: ["mcp(docs/search)"], deny: ["mcp(mail/send)"] };

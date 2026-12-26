@@ -1,8 +1,8 @@
-import {
-  ProjectId,
-  type ThreadPullRequestLink,
-  type ThreadPullRequestSnapshot,
-} from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type {
+  ThreadPullRequestLink,
+  ThreadPullRequestSnapshot,
+} from "@t3tools/contracts/threadPullRequest";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 
@@ -175,6 +175,31 @@ describe("resolveThreadPullRequestChains", () => {
       ["derived", [8]],
     ]);
   });
+
+  it("nests a follow-up under the open PR when a closed PR shares its head branch", () => {
+    const chains = resolveThreadPullRequestChains([
+      link(1, { snapshot: snapshot({ state: "closed", headBranch: "feat", baseBranch: "main" }) }),
+      link(2, { snapshot: snapshot({ state: "open", headBranch: "feat", baseBranch: "main" }) }),
+      link(3, { snapshot: snapshot({ state: "open", headBranch: "feat2", baseBranch: "feat" }) }),
+    ]);
+    expect(chains.map((chain) => [chain.kind, chain.layers.map((layer) => layer.number)])).toEqual([
+      ["derived", [1]],
+      ["derived", [2, 3]],
+    ]);
+  });
+
+  it("keeps a follow-up flat when two open PRs share its base branch", () => {
+    const chains = resolveThreadPullRequestChains([
+      link(1, { snapshot: snapshot({ state: "open", headBranch: "feat", baseBranch: "main" }) }),
+      link(2, { snapshot: snapshot({ state: "open", headBranch: "feat", baseBranch: "main" }) }),
+      link(3, { snapshot: snapshot({ state: "open", headBranch: "feat2", baseBranch: "feat" }) }),
+    ]);
+    expect(chains.map((chain) => chain.layers.map((layer) => layer.number))).toEqual([
+      [1],
+      [2],
+      [3],
+    ]);
+  });
 });
 
 describe("chain selection and badge state", () => {
@@ -214,26 +239,6 @@ describe("chain selection and badge state", () => {
       state: "open",
     });
     expect(resolveThreadPullRequestBadge([link(3, { source: "stack-dismissed" })])).toBeNull();
-  });
-
-  it("shows draft when every open link is a draft, whatever closed or merged links remain", () => {
-    const draft = (number: number) =>
-      link(number, {
-        snapshot: snapshot({ state: "open", isDraft: true, headBranch: `draft-${number}` }),
-      });
-    const closed = link(1, { snapshot: snapshot({ state: "closed", headBranch: "closed-1" }) });
-    expect(resolveThreadPullRequestBadge([closed, draft(2), draft(3), draft(4)])).toEqual({
-      kind: "pull-request",
-      others: 3,
-      state: "draft",
-    });
-    expect(
-      resolveThreadPullRequestBadge([
-        closed,
-        draft(2),
-        link(5, { snapshot: snapshot({ state: "open", headBranch: "ready-5" }) }),
-      ]),
-    ).toMatchObject({ state: "open" });
   });
 });
 
@@ -295,16 +300,10 @@ describe("isBranchPullRequestLinkedElsewhere", () => {
   it("leaves a shared checkout's branch pull request to the thread that linked it", () => {
     const owner = thread([link(42)]);
     const bystander = thread([]);
-    const worktreeOwner = thread([link(42)], "/worktrees/feature");
-    const worktreeFork = thread([], "/worktrees/feature");
     expect(elsewhere(bystander, owner)).toBe(true);
     expect(elsewhere(owner, bystander)).toBe(false);
     expect(elsewhere(bystander)).toBe(false);
-    expect(elsewhere(worktreeFork, owner)).toBe(false);
-    expect(elsewhere(bystander, worktreeOwner)).toBe(false);
-    expect(elsewhere(worktreeFork, worktreeOwner)).toBe(true);
-    expect(elsewhere(worktreeOwner, worktreeFork)).toBe(false);
-    expect(elsewhere(thread([], "/worktrees/other"), worktreeOwner)).toBe(false);
+    expect(elsewhere(thread([], "/worktrees/feature"), owner)).toBe(false);
     expect(elsewhere(bystander, { ...owner, projectId: "other" })).toBe(false);
     expect(elsewhere(bystander, thread([link(42, { source: "stack" })]))).toBe(false);
     expect(elsewhere(bystander, thread([link(42, { source: "stack-dismissed" })]))).toBe(false);

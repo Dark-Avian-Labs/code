@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { act, fakeTimers, render, stubGlobal } from "../../test/render";
+import { render, stubGlobal } from "../../test/render";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 
 const navigateHistory = vi.hoisted(() => vi.fn());
@@ -77,6 +77,59 @@ describe("HistorySwipeNavigation", () => {
     expect(navigateHistory).toHaveBeenCalledTimes(navigates ? 1 : 0);
   });
 
+  it.each([
+    [
+      "a macOS trackpad swipe opening with one native pixel at 299% zoom navigates",
+      1.2 ** 6,
+      [[-1 / 1.2 ** 6, 1], ...Array.from({ length: 6 }, () => [-60 / 1.2 ** 6, 60] as const)],
+      true,
+    ],
+    [
+      "a macOS trackpad swipe opening on a wheel-notch multiple navigates",
+      1,
+      [
+        [-40, 120],
+        [-60, 180],
+        [-60, 180],
+      ],
+      true,
+    ],
+    [
+      "slow macOS mouse wheel notches keep the thread",
+      1,
+      [
+        [-40, 120],
+        [-40, 120],
+        [-40, 120],
+      ],
+      false,
+    ],
+    [
+      "two mouse wheel notches at 120% zoom keep the thread",
+      1.2,
+      [
+        [-100, 99],
+        [-100, 99],
+      ],
+      false,
+    ],
+  ] as const)("%s", async (_name, zoomFactor, events, navigates) => {
+    navigateHistory.mockReset();
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    using _bridge = stubGlobal("desktopBridge", {
+      getWindowZoomFactor: () => zoomFactor,
+      onTrackpadScrollBegin: () => () => {},
+      onTrackpadScrollEnd: () => () => {},
+    });
+    await using screen = await render(<HistorySwipeNavigation />);
+    const target = screen.container.appendChild(document.createElement("div"));
+    for (const [deltaX, wheelDeltaX] of [...events, [0, 0]]) {
+      const init = { deltaX, wheelDeltaX, bubbles: true };
+      target.dispatchEvent(new WheelEvent("wheel", init));
+    }
+    expect(navigateHistory).toHaveBeenCalledTimes(navigates ? 1 : 0);
+  });
+
   it("a horizontal mouse wheel tick off macOS keeps the thread", async () => {
     navigateHistory.mockReset();
     using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
@@ -145,107 +198,5 @@ describe("HistorySwipeNavigation", () => {
     }
 
     expect(navigateHistory).toHaveBeenCalledTimes(navigates ? 1 : 0);
-  });
-
-  function stubTrackpadBridge() {
-    let onBegin: (() => void) | undefined;
-    let onEnd: (() => void) | undefined;
-    const bridge = stubGlobal("desktopBridge", {
-      onTrackpadScrollBegin: (listener: () => void) => {
-        onBegin = listener;
-        return () => {
-          onBegin = undefined;
-        };
-      },
-      onTrackpadScrollEnd: (listener: () => void) => {
-        onEnd = listener;
-        return () => {
-          onEnd = undefined;
-        };
-      },
-    });
-    return {
-      begin: () => onBegin?.(),
-      end: () => onEnd?.(),
-      [Symbol.dispose]: () => bridge[Symbol.dispose](),
-    };
-  }
-
-  function swipeIndicator(container: HTMLElement) {
-    const overlay = container.querySelector<HTMLElement>('[aria-hidden="true"]');
-    const pill = overlay?.firstElementChild as HTMLElement | null;
-    return { overlay, pill };
-  }
-
-  it("does not stick the indicator on a trailing wheel after scroll end or when scroll end never arrives", async () => {
-    navigateHistory.mockReset();
-    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-    using trackpad = stubTrackpadBridge();
-    await using screen = await render(<HistorySwipeNavigation />);
-    using _timers = fakeTimers();
-
-    // Trailing passive wheel buffered past gestureScrollEnd stays ignored and does not stick.
-    await act(() => {
-      trackpad.begin();
-      screen.container.dispatchEvent(new WheelEvent("wheel", { deltaX: -20, bubbles: true }));
-    });
-    expect(swipeIndicator(screen.container).pill?.style.opacity).toBe("1");
-    await act(() => {
-      trackpad.end();
-      screen.container.dispatchEvent(new WheelEvent("wheel", { deltaX: -20, bubbles: true }));
-    });
-    expect(swipeIndicator(screen.container).pill?.style.opacity).toBe("0");
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(250);
-    });
-    expect(swipeIndicator(screen.container).overlay).toBeNull();
-
-    // A later swipe still navigates normally.
-    await act(() => {
-      trackpad.begin();
-      screen.container.dispatchEvent(new WheelEvent("wheel", { deltaX: -130, bubbles: true }));
-      trackpad.end();
-    });
-    expect(navigateHistory).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(250);
-    });
-    expect(swipeIndicator(screen.container).overlay).toBeNull();
-
-    // If scroll end never arrives, the idle watchdog hides and unmounts without navigating.
-    await act(() => {
-      screen.container.dispatchEvent(new WheelEvent("wheel", { deltaX: -130, bubbles: true }));
-    });
-    expect(swipeIndicator(screen.container).pill?.style.opacity).toBe("1");
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_200);
-    });
-    expect(swipeIndicator(screen.container).overlay).toBeNull();
-    expect(navigateHistory).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps a vertical scroll ignored on delayed scroll begin and recovers after a dropped scroll end", async () => {
-    navigateHistory.mockReset();
-    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-    using trackpad = stubTrackpadBridge();
-    await using screen = await render(<HistorySwipeNavigation />);
-    using _timers = fakeTimers();
-
-    // Delayed scroll-begin after the first vertical wheel must not un-ignore the current scroll.
-    await act(() => {
-      screen.container.dispatchEvent(new WheelEvent("wheel", { deltaY: 30, bubbles: true }));
-      trackpad.begin();
-      screen.container.dispatchEvent(new WheelEvent("wheel", { deltaX: -130, bubbles: true }));
-    });
-    expect(swipeIndicator(screen.container).overlay).toBeNull();
-    expect(navigateHistory).not.toHaveBeenCalled();
-
-    // A second scroll-begin after a dropped scroll-end starts a fresh gesture instead of swallowing it.
-    await act(() => {
-      trackpad.begin();
-      screen.container.dispatchEvent(new WheelEvent("wheel", { deltaX: -130, bubbles: true }));
-      trackpad.end();
-    });
-    expect(navigateHistory).toHaveBeenCalledTimes(1);
   });
 });

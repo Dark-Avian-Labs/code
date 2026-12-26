@@ -43,6 +43,8 @@ export interface CollectComposerInlineTokensOptions {
   readonly preserveTrailingFrom?: ReadonlyArray<ComposerInlineToken>;
   /** Formulas keep their literal tokens; without it, nothing is read as math. */
   readonly findMath?: FindMathRanges;
+  /** The text's own `collectComposerContextReferences` result, when the caller already has it. */
+  readonly contextReferences?: ReadonlyArray<{ start: number; end: number }>;
 }
 
 export const SKILL_TRAILING_PUNCTUATION = `*~.,;:!?…)]}"'’”»`;
@@ -64,7 +66,7 @@ export const SKILL_MENTION_PATTERN = new RegExp(
 // Markers that wrap a formula from the left: `($x$)`, `（$x$）`, `**$a + b$**`.
 const FORMULA_OPEN_MARKERS = "(（*~";
 const WRAPPED_FORMULA_REGEX = /\$\$[^$]+\$\$|\$(?!\s)[^$\r\n]*[^$\s]\$/y;
-const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"(?=[.,!?;:)]*\s)|([^\s@"]+)(?=\s))/g;
+const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"]+))(?=\s)/g;
 // Bound unmatched-bracket rescans to avoid quadratic work; only basenames survive, and common filesystems cap them at 255.
 const MAX_FILE_LINK_LABEL_LENGTH = 512;
 // Sentence punctuation typed after a chip, as in `[a.md](a.md). Thanks`, is not part of the link, nor are bold, italic or strikethrough markers (`**[a.md](a.md)**`) or wrapping parentheses (`([a.md](a.md))`) or guillemets, single guillemets and German or Danish quotes (`«[a.md](a.md)»`, `‹[a.md](a.md)›`, `„[a.md](a.md)“`).
@@ -163,10 +165,8 @@ function collectMentionTokens(text: string): ComposerInlineToken[] {
     try {
       path = decodeURIComponent(encodedPath);
     } catch {}
-    const decodedPath = path;
+    const hasExternalScheme = URI_SCHEME_REGEX.test(path) && !WINDOWS_DRIVE_PATH_REGEX.test(path);
     path = composerFileLinkPath(encodedPath, path);
-    const hasExternalScheme =
-      path === decodedPath && URI_SCHEME_REGEX.test(path) && !WINDOWS_DRIVE_PATH_REGEX.test(path);
     const separatorIndex = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
     const basename = separatorIndex >= 0 ? path.slice(separatorIndex + 1) : path;
     if (!path || hasExternalScheme || label !== basename) {
@@ -226,10 +226,14 @@ export function composerMathRanges(
   text: string,
   findMath: FindMathRanges,
   mentions: ReadonlyArray<ComposerInlineToken> = collectMentionTokens(text),
+  contextReferences: ReadonlyArray<{
+    start: number;
+    end: number;
+  }> = collectComposerContextReferences(text),
 ) {
   const links = [
     ...mentions.filter((mention) => mention.type === "mention" && mention.source.startsWith("[")),
-    ...collectComposerContextReferences(text),
+    ...contextReferences,
   ];
   let masked = "";
   let maskedThrough = 0;
@@ -355,13 +359,11 @@ export function collectComposerInlineTokens(
   // Confirmed trailing file links are masked too, so a kept chip is not read as TeX.
   const math =
     matches.length > 0 && options.findMath
-      ? composerMathRanges(text, options.findMath, matches)
+      ? composerMathRanges(text, options.findMath, matches, options.contextReferences)
       : [];
-  const sorted = matches
-    .filter(
-      (match) => !math.some((formula) => match.start < formula.end && match.end > formula.start),
-    )
-    .sort((left, right) => left.start - right.start || right.end - left.end);
+  const sorted = excludeOverlappingRanges(matches, math).sort(
+    (left, right) => left.start - right.start || right.end - left.end,
+  );
   const resolved: ComposerInlineToken[] = [];
   let cursor = 0;
   for (const token of sorted) {
@@ -372,6 +374,37 @@ export function collectComposerInlineTokens(
     cursor = token.end;
   }
   return resolved;
+}
+
+/** Items that overlap none of the `excluded` ranges, in their original order. */
+export function excludeOverlappingRanges<
+  T extends { readonly start: number; readonly end: number },
+>(
+  items: ReadonlyArray<T>,
+  excluded: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): T[] {
+  if (items.length === 0 || excluded.length === 0) return [...items];
+  const sorted = [...excluded].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const range of sorted) {
+    const last = merged.at(-1);
+    if (last && range.start < last.end) {
+      if (range.end > last.end) last.end = range.end;
+    } else {
+      merged.push({ start: range.start, end: range.end });
+    }
+  }
+  return items.filter((item) => {
+    let low = 0;
+    let high = merged.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (merged[mid]!.end > item.start) high = mid;
+      else low = mid + 1;
+    }
+    const range = merged[low];
+    return range === undefined || range.start >= item.end;
+  });
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { RuntimeRequestId, TurnItemId, type ThreadId } from "@t3tools/contracts";
+import { RuntimeRequestId, TurnItemId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { SecretRequestItem } from "@t3tools/client-runtime/secret-request";
 import type { PendingApproval, PendingUserInput } from "../../session-logic";
 import { resolveComposerActivityPill } from "./composerActivityPill.logic";

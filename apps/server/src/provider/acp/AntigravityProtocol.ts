@@ -1,8 +1,8 @@
 import type {
   ProviderApprovalOption,
   ProviderUserInputAnswers,
-  UserInputQuestion,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
+import type { UserInputQuestion } from "@t3tools/contracts/providerRuntime";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
@@ -66,33 +66,21 @@ const decodeSingleAnswer = Schema.decodeUnknownOption(
 );
 const decodeToolCallContent = Schema.decodeUnknownOption(AcpWireSchema.ToolCallContent);
 
-// agy keeps its own `schedule` call in progress until the wake fires and its `run_workflow` call
-// in progress until the workflow ends, then replies by itself.
+// agy keeps its own `schedule` call in progress until the wake fires, then replies by itself.
 const ANTIGRAVITY_SCHEDULE_TITLES = new Set(["Run schedule", "Running schedule"]);
-const ANTIGRAVITY_SELF_REPORTING_TITLES = new Set([
-  ...ANTIGRAVITY_SCHEDULE_TITLES,
-  "Run run_workflow",
-]);
-
-export function isAntigravityScheduleTool(toolCall: AcpToolCallState): boolean {
-  return toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title);
-}
-
-function isAntigravitySelfReportingTool(toolCall: AcpToolCallState): boolean {
-  return toolCall.title !== undefined && ANTIGRAVITY_SELF_REPORTING_TITLES.has(toolCall.title);
-}
 
 /**
- * The agent goes on running a command, a workflow or a scheduled wake after its prompt ends, and
- * replies by itself when it finishes. A daemon may never finish.
+ * The agent goes on running a command or a scheduled wake after its prompt ends, and replies by
+ * itself when it finishes. A daemon may never finish.
  */
 export function antigravityToolOutlivesPrompt(toolCall: AcpToolCallState): boolean {
-  return isAntigravitySelfReportingTool(toolCall) || antigravityCommandOutlivesPrompt(toolCall);
+  if (toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title)) return true;
+  return antigravityCommandOutlivesPrompt(toolCall);
 }
 
 /** A non-daemon command the agent awaits; unlike a schedule, it reports progress while it runs. */
 export function antigravityCommandOutlivesPrompt(toolCall: AcpToolCallState): boolean {
-  if (isAntigravitySelfReportingTool(toolCall)) return false;
+  if (toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title)) return false;
   const input = toolCall.data.rawInput;
   return toolCall.kind === "execute" && !(Predicate.isObject(input) && input.IsDaemon === true);
 }
@@ -128,7 +116,6 @@ function antigravitySecurityWarning(option: EffectAcpSchema.PermissionOption): s
 
 export function antigravityApprovalOptions(
   request: EffectAcpSchema.RequestPermissionRequest,
-  canRememberTool = false,
 ): ReadonlyArray<ProviderApprovalOption> {
   if (isAntigravityUserInputRequest(request)) return [];
   const options: ProviderApprovalOption[] = [];
@@ -139,8 +126,8 @@ export function antigravityApprovalOptions(
     options.push({ decision: "accept", label: "Allow once" });
   }
   const always = optionWithKind("allow_always");
-  if (always || (once && canRememberTool)) {
-    const warning = always && antigravitySecurityWarning(always);
+  if (always) {
+    const warning = antigravitySecurityWarning(always);
     options.push({
       decision: "acceptForSession",
       label: "Allow for this thread",
@@ -487,7 +474,7 @@ function boundText(text: string, limit = TOOL_TEXT_LIMIT): string {
     : copyBoundedText(`${TOOL_TEXT_TRUNCATED}${text.slice(-limit)}`);
 }
 
-function boundDisplayText(text: string, limit = TOOL_TEXT_LIMIT): string {
+function boundCommandText(text: string, limit = TOOL_TEXT_LIMIT): string {
   if (
     text.length <= limit ||
     (text.length <= limit + TOOL_TEXT_TRUNCATED.length && text.startsWith(TOOL_TEXT_TRUNCATED))
@@ -512,13 +499,12 @@ function boundCommandLine(text: string, limit = TOOL_TEXT_LIMIT): string {
 
 const COMMAND_LINE_FIELDS = new Set(["CommandLine", "command_line", "commandLine", "command"]);
 
-const DISPLAY_TEXT_FIELDS = new Set([
+const COMMAND_TEXT_FIELDS = new Set([
   "aggregatedOutput",
   "combinedOutput",
   "combined_output",
   "output",
   "text",
-  "title",
 ]);
 
 /** Keeps the tail of long tool text, as every bounded tool payload does. */
@@ -560,8 +546,8 @@ function sanitizeToolValue(
         ? boundText
         : COMMAND_LINE_FIELDS.has(field)
           ? boundCommandLine
-          : DISPLAY_TEXT_FIELDS.has(field)
-            ? boundDisplayText
+          : COMMAND_TEXT_FIELDS.has(field)
+            ? boundCommandText
             : boundText;
     const text = bound(value, Math.min(TOOL_TEXT_LIMIT, budget.text));
     budget.text -= text.length;
@@ -839,7 +825,7 @@ export function normalizeAntigravitySessionUpdate(
     ...notification,
     update: {
       ...update,
-      ...(typeof update.title === "string" ? { title: boundDisplayText(update.title) } : {}),
+      ...(typeof update.title === "string" ? { title: boundText(update.title) } : {}),
       ...(update.rawInput !== undefined
         ? {
             rawInput: withSentPendingCommand(
@@ -1093,7 +1079,6 @@ export function antigravityApprovalPresentation(
   request: EffectAcpSchema.RequestPermissionRequest,
   parsed: AcpPermissionRequest,
   tracked?: AcpToolCallState,
-  sessionTool?: string,
 ): AcpApprovalPresentation | undefined {
   if (
     request.subject?.type === "command" &&
@@ -1116,14 +1101,6 @@ export function antigravityApprovalPresentation(
       : requestCommand;
   if (command !== undefined) {
     return { prompt: command };
-  }
-  if (sessionTool !== undefined) {
-    const reason = request.description?.trim();
-    return {
-      requestKind: "permission",
-      prompt: sessionTool,
-      ...(reason ? { reason: boundQuestionText(reason, QUESTION_LABEL_LIMIT) } : {}),
-    };
   }
   if (
     (parsed.kind === "edit" || parsed.kind === "delete" || parsed.kind === "move") &&
@@ -1169,7 +1146,7 @@ export function normalizeAntigravityToolCall(
     output?.working_dir;
   const cwd = nativeCwd?.trim() ? boundText(nativeCwd.trim()) : undefined;
   const nativeOutput = output?.combinedOutput ?? output?.combined_output;
-  const aggregatedOutput = nativeOutput === undefined ? undefined : boundDisplayText(nativeOutput);
+  const aggregatedOutput = nativeOutput === undefined ? undefined : boundCommandText(nativeOutput);
   const exitCode = output?.exitCode ?? output?.exit_code;
   const imagePath = localImagePath(output?.imagePath);
   const sanitizedData = sanitizeAntigravityToolPayload(toolCall.data);
@@ -1238,7 +1215,7 @@ export function normalizeAntigravityToolCall(
     ...(kind !== undefined ? { kind } : {}),
     ...(command !== undefined ? { command } : {}),
     ...(approvalCommand !== undefined ? { approvalCommand } : {}),
-    ...(toolCall.title !== undefined ? { title: boundDisplayText(toolCall.title) } : {}),
+    ...(toolCall.title !== undefined ? { title: boundText(toolCall.title) } : {}),
     ...(command !== undefined
       ? { detail: command }
       : toolCall.detail !== undefined
@@ -1471,7 +1448,7 @@ function normalizeAntigravitySwarmToolPresentation(toolCall: AcpToolCallState): 
   return {
     ...toolCall,
     kind: presentation.kind,
-    title: boundDisplayText(presentation.title),
+    title: boundText(presentation.title),
     data: {
       ...toolCall.data,
       meta: {
@@ -1566,6 +1543,9 @@ export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
   let replyEndsInText = false;
   // That answer is final, so the adapter no longer reports it as a reply a new steer follows.
   let answeredSteer = false;
+  // `usage_update` precedes the tool calls of its own model step, so a reply that ended in text is
+  // complete only once the next step starts without one.
+  let awaitingOwnToolCall = false;
   return {
     onSteerQueued: ({ previousPromptSettled, hasPendingSteers, hasAssistantReply }) => {
       if (!replyOpen && !hasPendingSteers && (hasAssistantReply || answeredSteer)) {
@@ -1590,7 +1570,10 @@ export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
         replyOpen = false;
         const answered = replyEndsInText;
         replyEndsInText = false;
+        const previousReplyComplete = awaitingOwnToolCall && !answered;
+        awaitingOwnToolCall = answered;
         if (hasPendingSteers) return "mark_reply_complete";
+        if (previousReplyComplete) return "finalize_substantive_reply";
         if (!answeringSteer || !answered) return "none";
         answeringSteer = false;
         answeredSteer = true;
@@ -1610,7 +1593,14 @@ export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         replyEndsInText = false;
       }
-      if (!hasCompletedPreSteerReply || !hasPendingSteers) return "none";
+      const previousReplyComplete =
+        awaitingOwnToolCall &&
+        (update.sessionUpdate === "agent_message_chunk" ||
+          update.sessionUpdate === "agent_thought_chunk");
+      awaitingOwnToolCall = false;
+      if (!hasCompletedPreSteerReply || !hasPendingSteers) {
+        return previousReplyComplete ? "finalize_substantive_reply" : "none";
+      }
       answeringSteer = true;
       return "release_deferred";
     },
@@ -1628,6 +1618,7 @@ export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
       }
       replyOpen = true;
       answeredSteer = false;
+      awaitingOwnToolCall = false;
       if (!hasCompletedPreSteerReply || !hasPendingSteers) return "none";
       answeringSteer = true;
       return "release_deferred";
@@ -1635,11 +1626,22 @@ export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
     onUserInputRequest: ({ hasPendingSteers, hasCompletedPreSteerReply }) => {
       replyOpen = true;
       answeredSteer = false;
+      awaitingOwnToolCall = false;
       if (!hasCompletedPreSteerReply || !hasPendingSteers) return "none";
       answeringSteer = true;
       return "release_deferred";
     },
-    onReplyResumed: () => {
+    onReplyResumed: (answeredRequest) => {
+      // Answering a background subagent's request resumes that subagent, not this reply.
+      if (
+        answeredRequest !== undefined &&
+        antigravityChildToolSessionId(
+          answeredRequest.toolCall.toolCallId,
+          answeredRequest.sessionId,
+        ) !== undefined
+      ) {
+        return;
+      }
       replyOpen = true;
       answeredSteer = false;
     },

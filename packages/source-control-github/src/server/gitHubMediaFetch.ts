@@ -4,12 +4,10 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpClientRequest,
-  type HttpClientResponse,
-} from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import {
   GITHUB_CREDENTIALED_MEDIA_HOSTS,
@@ -215,7 +213,9 @@ export const make = Effect.gen(function* () {
     const target = URL.parse(request.url);
     const release = target === null ? null : gitHubReleaseAsset(target);
     if (release !== null) {
-      let held = yield* Effect.option(rest.credential("github.com"));
+      // The release's own repository picks the account, as a legacy upload's does.
+      const repository = `${release.owner}/${release.repo}`;
+      let held = yield* Effect.option(rest.credential("github.com", { repository }));
       while (Option.isSome(held)) {
         const viaApi = yield* fetchReleaseAsset(release, request.headers, held.value).pipe(
           Effect.orElseSucceed(() => null),
@@ -224,7 +224,7 @@ export const make = Effect.gen(function* () {
         // The app reaches only repositories it is installed on; the user's own token may see more.
         held =
           held.value.source === "app"
-            ? yield* Effect.option(rest.credential("github.com", { personal: true }))
+            ? yield* Effect.option(rest.credential("github.com", { personal: true, repository }))
             : Option.none();
       }
       // A public release loads without the token, which a release download never needs.

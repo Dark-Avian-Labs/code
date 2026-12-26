@@ -1,5 +1,5 @@
-import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
-import { useState, type ReactNode } from "react";
+import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -9,7 +9,6 @@ import { render } from "../../../test/render";
 import type { PendingUserInput } from "../../session-logic";
 import type { ChatComposerHandle } from "./ChatComposer";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
-import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { useChatShortcuts } from "./useChatShortcuts";
 
 const threadRef = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
@@ -30,14 +29,10 @@ const prompt: PendingUserInput = {
   ],
 };
 
-function panel(
-  onToggleOption: (questionId: string, optionValue: string) => boolean,
-  onReveal?: () => void,
-) {
+function panel(onToggleOption: (questionId: string, optionValue: string) => boolean) {
   return (
     <ComposerPendingUserInputPanel
       pendingUserInputs={[prompt]}
-      onReveal={onReveal}
       cwd={undefined}
       threadRef={threadRef}
       respondingRequestIds={[]}
@@ -49,46 +44,6 @@ function panel(
     />
   );
 }
-
-it("keeps a held question collapsed and its shortcuts inactive until opened", async () => {
-  const toggle = vi.fn(() => true);
-  function Draft() {
-    const [draft, setDraft] = useState("");
-    const questions = draft ? [prompt.requestId] : [];
-    const guard = useComposerTypingGuard("thread", questions, questions);
-    return (
-      <>
-        <input
-          aria-label="Draft"
-          value={draft}
-          onFocus={guard.onFocus}
-          onBlur={guard.onBlur}
-          onChange={(event) => {
-            guard.onDraftChange();
-            setDraft(event.target.value);
-          }}
-        />
-        {draft &&
-          panel(
-            toggle,
-            guard.heldRequestIds.has(prompt.requestId)
-              ? () => guard.onReveal(questions)
-              : undefined,
-          )}
-      </>
-    );
-  }
-  await using screen = await render(<Draft />);
-  const draft = screen.getByLabelText("Draft");
-  await userEvent.click(draft);
-  await userEvent.keyboard("step 1{Alt>}1{/Alt}");
-  expect(toggle).not.toHaveBeenCalled();
-  await expect.element(draft).toHaveFocus();
-  await expect.element(draft).toHaveValue("step 1");
-  await expect.element(screen.getByText("Incremental")).not.toBeInTheDocument();
-  await userEvent.click(screen.getByText("How should this ship?"));
-  await expect.element(screen.getByText("Incremental")).toBeVisible();
-});
 
 it.each<{ focus: string; control: ReactNode; toggles: boolean }>([
   { focus: "a page button", control: <button type="button" aria-label="Focused" />, toggles: true },

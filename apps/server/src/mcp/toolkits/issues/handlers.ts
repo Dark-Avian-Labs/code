@@ -1,12 +1,11 @@
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   IssueOperationError,
   threadIssueKeysEqual,
   type IssueDetail,
   type IssueRef,
-  type OrchestrationV2ThreadShell,
-  type ProjectId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -14,6 +13,7 @@ import * as Option from "effect/Option";
 import * as IssueService from "../../../issue/IssueService.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueService.ts";
+import { endedNote } from "../../../sourceControl/mergedListPage.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -119,11 +119,16 @@ const make = Effect.gen(function* () {
       return { ...resolved, url: input.url } satisfies ResolvedTarget;
     }
     if (input.key === undefined) return yield* new IssueTargetIncompleteError();
-    const scope = yield* requireProjectScope(input.projectId, { key: input.key });
+    // Every tracker's keys are numbers, shown as #7, or case-insensitive like ENG-7; links store them
+    // canonical.
+    const key = input.key
+      .trim()
+      .replace(/^#(?=\d+$)/, "")
+      .toUpperCase();
+    const scope = yield* requireProjectScope(input.projectId, { key });
     return {
       ...scope,
-      // Every tracker's keys are numbers or case-insensitive like ENG-7; links store them canonical.
-      key: input.key.trim().toUpperCase(),
+      key,
       url: null,
       writable: true,
     } satisfies ResolvedTarget;
@@ -147,20 +152,10 @@ const make = Effect.gen(function* () {
     key: target.key,
   });
 
-  /** The thread's links to the target's key under any scope: one may be stored under the project's. */
-  const sameKeyLinks = (
-    thread: Pick<OrchestrationV2ThreadShell, "issues">,
-    target: ResolvedTarget,
-  ) =>
-    (thread.issues ?? []).filter(
-      (link) =>
-        link.tracker === target.tracker &&
-        link.host.toLowerCase() === target.host.toLowerCase() &&
-        link.key.trim() === target.key.trim(),
-    );
-
   const readIssue = (target: ResolvedTarget) =>
-    target.issue === undefined ? issues.detail(refOf(target)) : Effect.succeed(target.issue);
+    target.issue === undefined
+      ? issues.detail({ ...refOf(target), brief: true })
+      : Effect.succeed(target.issue);
 
   /** A link needs the issue's URL, which a key-only reference does not carry; one read fills it. */
   const linkFailure = <E>(cause: Cause.Cause<E>) =>
@@ -182,6 +177,7 @@ const make = Effect.gen(function* () {
           state: input.state ?? "open",
           ...(input.query === undefined ? {} : { query: input.query }),
           ...(input.limit === undefined ? {} : { limit: input.limit }),
+          cutToLimit: true,
           ...(input.cursors === undefined ? {} : { cursors: input.cursors }),
         });
         return {
@@ -202,10 +198,26 @@ const make = Effect.gen(function* () {
             commentCount: entry.commentCount,
           })),
           nextCursors: result.nextCursors,
-          errors: result.errors.map((error) => ({
-            projectId: error.projectId,
-            message: error.message,
-          })),
+          errors: [
+            ...result.errors.map((error) => ({
+              projectId: error.projectId,
+              message: error.message,
+            })),
+            ...(result.ended ?? []).map(({ projectId, host, scope }) => ({
+              projectId,
+              message: endedNote({
+                name: scope,
+                rows: "issues",
+                cursorField: Object.keys(result.nextCursors).length === 0 ? null : "nextCursors",
+                searches:
+                  result.trackers.find((tracker) => tracker.host === host)?.capabilities?.search ===
+                  true,
+                query: input.query,
+                state: input.state,
+                limit: input.limit,
+              }),
+            })),
+          ],
         };
       }),
     ),
@@ -294,50 +306,25 @@ const make = Effect.gen(function* () {
             detail: `Project ${projectId} has no ${target.host} issue tracker for ${target.scope}.`,
           });
         }
+        // The linked row already has its name, and linking again changes nothing.
+        const linked = thread.issues?.find((link) => threadIssueKeysEqual(link, target));
+        if (linked !== undefined) {
+          return { ...identityOf(target), url: target.url ?? linked.url, alreadyLinked: true };
+        }
         // Reading the issue proves it exists and names it for the thread's row.
         const issue = target.issue ?? (yield* issues.linkMetadata(refOf(target)));
         const url = target.url ?? issue.url;
-        // A Linear or Jira issue's URL names its own team or project, whichever this project
-        // binds, and its workspace, which the link's identity does not: team keys repeat.
-        const parse = yield* issues.issueUrlParser(target.tracker);
-        const own = parse?.(url) ?? null;
-        const ref = { ...refOf(target), scope: own?.scope ?? target.scope };
-        const links = sameKeyLinks(thread, target);
-        const exact = links.find((link) => threadIssueKeysEqual(link, ref));
-        if (
-          exact !== undefined &&
-          own !== null &&
-          parse?.(exact.url)?.workspace !== own.workspace
-        ) {
-          return yield* new IssueOperationError({
-            operation: "link",
-            detail: `This thread already links ${exact.displayKey} from another workspace: ${exact.url}`,
-          });
-        }
-        const existing =
-          exact ??
-          (own === null
-            ? undefined
-            : links.find((link) => parse?.(link.url)?.workspace === own.workspace));
-        if (existing !== undefined) {
-          return {
-            ...identityOf(target),
-            scope: existing.scope,
-            url: existing.url,
-            alreadyLinked: true,
-          };
-        }
         const { alreadyLinked } = yield* threadIssues
           .link({
             threadId: thread.id,
-            ref,
+            ref: refOf(target),
             url,
             displayKey: issue.displayKey,
             title: issue.title,
             source: "agent",
           })
           .pipe(Effect.catchCause(linkFailure));
-        return { ...identityOf(target), scope: ref.scope, url, alreadyLinked };
+        return { ...identityOf(target), url, alreadyLinked };
       }),
     ),
     unlink_issue: writesThread((input) =>
@@ -347,24 +334,12 @@ const make = Effect.gen(function* () {
           ...input,
           projectId: input.projectId ?? thread.projectId,
         });
-        const parse = yield* issues.issueUrlParser(target.tracker);
-        const targetUrl = target.url;
-        // A Linear or Jira key's link may sit under its own team rather than the project's. Without
-        // a URL, the link's workspace is the account of the project it was read through.
-        const existing =
-          sameKeyLinks(thread, target).find((link) => threadIssueKeysEqual(link, target)) ??
-          (parse === null
-            ? undefined
-            : sameKeyLinks(thread, target).find((link) =>
-                targetUrl === null
-                  ? link.projectId === target.projectId && parse(link.url) !== null
-                  : parse(link.url)?.workspace === parse(targetUrl)?.workspace,
-              ));
+        const existing = (thread.issues ?? []).find((link) => threadIssueKeysEqual(link, target));
         if (existing === undefined) return { ...identityOf(target), wasLinked: false };
         const { wasLinked } = yield* threadIssues
-          .unlink({ threadId: thread.id, key: existing })
+          .unlink({ threadId: thread.id, key: target })
           .pipe(Effect.catchCause(linkFailure));
-        return { ...identityOf(target), scope: existing.scope, url: existing.url, wasLinked };
+        return { ...identityOf(target), url: existing.url, wasLinked };
       }),
     ),
     list_thread_issues: McpToolAccess.reads((input) =>

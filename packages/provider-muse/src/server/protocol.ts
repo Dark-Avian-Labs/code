@@ -1,4 +1,4 @@
-import type { ProviderApprovalDecision } from "@t3tools/contracts";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import * as Schema from "effect/Schema";
 
 const NonEmptyString = Schema.String.check(Schema.isMinLength(1));
@@ -14,8 +14,6 @@ const MuseUsage = Schema.Struct({
 
 export const MuseItem = Schema.Struct({
   entryId: Schema.optional(Schema.String),
-  /** `toolCall`: set once Muse moved the call to the background, where it outlives its turn. */
-  background: Schema.optional(Schema.Boolean),
   children: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -162,10 +160,6 @@ export const MuseTurnCompleted = Schema.Struct({
     }),
   ),
   usage: Schema.optional(MuseUsage),
-});
-/** `task/list`: the background work Muse still runs. A tool row's `taskId` is its tool call's item id. */
-export const MuseTaskList = Schema.Struct({
-  tasks: Schema.Array(Schema.Struct({ taskId: NonEmptyString, status: Schema.String })),
 });
 /** The latest instant a JavaScript Date holds; formatting a later one throws. */
 export const LATEST_DATE_MS = 8.64e15;

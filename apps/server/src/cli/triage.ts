@@ -12,7 +12,8 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Command, Flag } from "effect/cli";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
@@ -57,11 +58,8 @@ const TRIAGE_AGENTS: ReadonlyArray<TriageAgent> = [
   },
 ];
 
-const resolveAgentStateDir = (agent: TriageAgent) => {
-  const inherited = process.env[agent.stateDirEnv];
-  const configured = agent.id === "claude" ? inherited : inherited?.trim();
-  return configured || NodePath.join(NodeOS.homedir(), agent.defaultStateDir);
-};
+const resolveAgentStateDir = (agent: TriageAgent) =>
+  process.env[agent.stateDirEnv]?.trim() || NodePath.join(NodeOS.homedir(), agent.defaultStateDir);
 
 export class TriageAgentUnavailableError extends Schema.TaggedError<TriageAgentUnavailableError>()(
   "TriageAgentUnavailableError",

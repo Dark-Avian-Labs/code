@@ -5,20 +5,20 @@ import {
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2DelegatedFrom,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DelegatedFrom } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -191,28 +191,6 @@ const seedLiveThread = (name: string, delegatedFrom?: OrchestrationV2DelegatedFr
     return { threadId, runId, rootNodeId };
   });
 
-const completeSeededRun = (threadId: ThreadId, runId: RunId) =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const sink = yield* EventSink.EventSinkV2;
-    const now = yield* DateTime.now;
-    const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-      (candidate) => candidate.id === runId,
-    )!;
-    yield* sink.write({
-      events: [
-        {
-          id: EventId.make(`event:complete:${runId}`),
-          type: "run.updated",
-          threadId,
-          runId,
-          occurredAt: now,
-          payload: { ...run, status: "completed", completedAt: now },
-        },
-      ],
-    });
-  });
-
 const remoteChild = {
   environmentId: EnvironmentId.make("environment:box"),
   threadId: ThreadId.make("thread:on-the-box"),
@@ -253,8 +231,7 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       const index = yield* (yield* ProjectionStore.ProjectionStoreV2).listActiveShellIndex();
       assert.isTrue(index.find((entry) => entry.id === parent.threadId)?.hasRemoteTasks);
       assert.isFalse(index.find((entry) => entry.id === other.threadId)?.hasRemoteTasks);
-      // Nothing here can cancel the task there, so it must not block archiving once the parent turn ends.
-      yield* completeSeededRun(parent.threadId, parent.runId);
+      // Nothing here can cancel the task there, so it must not block archiving.
       yield* orchestrator.dispatch({
         type: "thread.archive",
         commandId: CommandId.make("command:archive:records"),
@@ -264,6 +241,56 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       assert.isNotNull(archived.thread.archivedAt);
       assert.equal(archived.runs[0]?.delegatedCompletion?.disposition, "disposed");
       assert.equal(archived.subagents[0]?.completionDelivery?.state, "disposed");
+    }),
+  );
+
+  // It already runs there, so an old run that no longer decodes must not leave it untracked.
+  it.effect("is recorded when a finished run of its parent cannot be read", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const parent = yield* seedLiveThread("broken-history");
+      const now = yield* DateTime.now;
+      const { runs } = yield* orchestrator.getThreadProjection(parent.threadId);
+      const finishedRunId = RunId.make("run:broken-history:finished");
+      yield* sink.write({
+        commandId: CommandId.make("command:seed:broken-history:finished"),
+        events: [
+          {
+            id: EventId.make("event:seed-run:broken-history:finished"),
+            type: "run.updated",
+            threadId: parent.threadId,
+            runId: finishedRunId,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: {
+              ...runs[0]!,
+              id: finishedRunId,
+              ordinal: 2,
+              rootNodeId: null,
+              status: "completed",
+              completedAt: now,
+            },
+          },
+        ],
+      });
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{}'
+        WHERE run_id = ${finishedRunId}`;
+
+      const recorded = yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("command:remote-delegate:broken-history"),
+        parentThreadId: parent.threadId,
+        parentRunId: parent.runId,
+        parentNodeId: parent.rootNodeId,
+        task: "Run the suite there.",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild,
+        completionWake: "always",
+      });
+      assert.isTrue(recorded.storedEvents.some(({ event }) => event.type === "subagent.updated"));
     }),
   );
 
@@ -333,7 +360,6 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       assert.equal(offered[0]?.threadId, parent.threadId);
 
       // The task has finished, but the parent has not acknowledged its result yet.
-      yield* completeSeededRun(parent.threadId, parent.runId);
       yield* orchestrator.dispatch({
         type: "thread.archive",
         commandId: CommandId.make("command:archive:completes"),

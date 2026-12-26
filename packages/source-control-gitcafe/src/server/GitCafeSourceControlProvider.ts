@@ -1,17 +1,15 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { GitRefName, PositiveInt, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import {
+  SourceControlProviderKind,
+  SourceControlProviderError,
+  type ChangeRequest,
+} from "@t3tools/contracts/sourceControl";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
-import {
-  GitRefName,
-  PositiveInt,
-  SourceControlProviderError,
-  TrimmedNonEmptyString,
-  type ChangeRequest,
-} from "@t3tools/contracts";
 import {
   probeSourceControlProvider,
   providerAuth,
@@ -343,11 +341,8 @@ export const make = Effect.gen(function* () {
               reference: `https://${target.host}/${target.repository}/pulls/${pull.number}`,
             });
             if (
-              (!source?.repository ||
-                detail.headRepositoryNameWithOwner.toLowerCase() ===
-                  source.repository.toLowerCase()) &&
-              (!source?.owner ||
-                detail.headRepositoryOwnerLogin?.toLowerCase() === source.owner.toLowerCase())
+              (!source?.repository || detail.headRepositoryNameWithOwner === source.repository) &&
+              (!source?.owner || detail.headRepositoryOwnerLogin === source.owner)
             )
               items.push(detail);
           }
@@ -368,12 +363,6 @@ export const make = Effect.gen(function* () {
           (source?.owner
             ? `${source.owner}/${target.repository.split("/")[1]}`
             : target.repository);
-        if (!GitCafeHosts.isGitCafeRepositoryPath(sourceRepository))
-          return yield* error(
-            "createChangeRequest",
-            input.cwd,
-            "A GitCafe repository is named owner/name or by its git.cafe URL.",
-          );
         const branch = SourceControlProvider.sourceBranch(input);
         // GitCafe names the head by its repository's id, so the head repository is looked up first.
         const head = yield* read(

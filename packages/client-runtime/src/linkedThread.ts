@@ -1,12 +1,11 @@
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
-  PeerLinkClientPairingResult,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { PeerLinkClientPairingResult } from "@t3tools/contracts/peerLink";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -271,8 +270,6 @@ export interface LinkedThreadView {
   readonly loadEarlier: () => void;
 }
 
-const linkedThreadDeleted = { _tag: "PeerLinkThreadReadError", reason: "thread_not_found" };
-
 /**
  * What a view keeps once its stream shows `next`. A stream that was opened again has read nothing
  * until its snapshot arrives, so the thread read before stays, with the new stream's state beside
@@ -282,10 +279,7 @@ export const keepLinkedThreadView = (
   kept: LinkedThreadView | null,
   next: LinkedThreadView,
 ): LinkedThreadView =>
-  next.error === linkedThreadDeleted ||
-  next.thread.projection !== null ||
-  kept === null ||
-  kept.thread.projection === null
+  next.thread.projection !== null || kept === null || kept.thread.projection === null
     ? next
     : {
         ...next,
@@ -343,20 +337,6 @@ export const followLinkedThread = <E, R, E2, R2>(source: {
       };
 
       const onItem = (item: OrchestrationV2ThreadStreamItem): LinkedThreadView | null => {
-        if (
-          item.kind === "event" &&
-          item.event.type === "thread.deleted" &&
-          item.sequence > view.thread.sequence &&
-          item.event.threadId === view.thread.projection?.thread.id
-        ) {
-          snapshotWindow = null;
-          return show({
-            thread: { ...initialThreadStreamState, sequence: item.sequence },
-            loadedHistory: null,
-            history: { loading: false, failed: false },
-            error: linkedThreadDeleted,
-          });
-        }
         let thread = applyThreadStreamItem(view.thread, item);
         if (
           item.kind === "text-delta" &&
@@ -572,7 +552,6 @@ export const followLinkedThread = <E, R, E2, R2>(source: {
             }),
           );
         }),
-        Stream.takeUntil((next) => next.error === linkedThreadDeleted),
       );
     }),
   );

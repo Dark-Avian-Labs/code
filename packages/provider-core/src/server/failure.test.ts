@@ -2,21 +2,17 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   NodeId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
-  ProviderSetupError,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 
 import {
@@ -26,7 +22,6 @@ import {
   MAX_PROVIDER_FAILURE_MESSAGE_LENGTH,
   ContextHandoffBudgetError,
   ContextHandoffBackgroundWorkError,
-  sleepWhileAwake,
 } from "./failure.ts";
 import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -109,23 +104,6 @@ it("does not expose arbitrary cause messages and preserves explicit messages", (
   }
 });
 
-it("tells the user to reinstall a provider that exits on a missing shared library, without its output", () => {
-  const message = makeProviderFailure({
-    cause: {
-      _tag: "CodexAppServerProcessExitedError",
-      code: 127,
-      stderr:
-        "node: error while loading shared libraries: libsimdjson.so.37: cannot open shared object file: No such file or directory",
-    },
-  }).message;
-  assert.include(
-    message,
-    "The provider process exited with code 127. It could not load a system library",
-  );
-  assert.include(message, "Reinstall or update the provider CLI or its runtime");
-  assert.notInclude(message, "libsimdjson");
-});
-
 it("preserves actionable T3 errors wrapped by turn startup", () => {
   for (const error of [
     new ContextHandoffBudgetError(),
@@ -157,14 +135,20 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
   );
 });
 
-it("tells the user to sign in only when an ACP agent answers auth_required", () => {
+it("explains ACP sign-in and MCP startup failures without exposing agent details", () => {
   const providerSessionId = ProviderSessionId.make("provider-session:private-id");
-  const sessionOpenFailure = (code: number) => ({
+  const sessionOpenFailure = (code: number, details?: string, method = "session/new") => ({
     _tag: "ProviderSessionOpenError",
     cause: new ProviderAdapter.ProviderAdapterOpenSessionError({
       driver: ProviderDriverKind.make("acpRegistry"),
       providerSessionId,
-      cause: Cause.fail({ _tag: "AcpRequestError", code, errorMessage: "Private agent text" }),
+      cause: Cause.fail({
+        _tag: "AcpRequestError",
+        method,
+        code,
+        errorMessage: "Private agent text",
+        data: { details },
+      }),
     }),
   });
 
@@ -173,6 +157,19 @@ it("tells the user to sign in only when an ACP agent answers auth_required", () 
     "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
   );
   assert.isUndefined(knownProviderFailureMessage(sessionOpenFailure(-32603)));
+  assert.isUndefined(knownProviderFailureMessage(sessionOpenFailure(-32603, "fetch failed")));
+  const details = "MCP private-name initialize failed: HTTP 401: private details";
+  for (const method of ["session/new", "session/load", "session/resume", "session/fork"]) {
+    assert.equal(
+      makeProviderFailure({
+        cause: Cause.fail(sessionOpenFailure(-32603, details, method)),
+      }).message,
+      "The agent could not initialize an MCP server. Check the agent's MCP server settings and reconnect.",
+    );
+  }
+  assert.isUndefined(
+    knownProviderFailureMessage(sessionOpenFailure(-32603, details, "session/prompt")),
+  );
 });
 
 it("surfaces Codex managed requirements rejections for simple and compound policy variants", () => {
@@ -322,29 +319,4 @@ it.effect("keys terminal failure items by provider turn across retries and fallb
     assert.equal(firstAttempt.id, ingestorFallback.id);
     assert.equal(firstAttempt.ordinal, 101);
   }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
-);
-
-it.effect("does not count time the host spent suspended toward a stall deadline", () =>
-  TestClock.testClockWith((testClock) =>
-    Effect.gen(function* () {
-      let suspendedMillis = 0;
-      const wallClock: Clock.Clock = {
-        ...testClock,
-        currentTimeMillisUnsafe: () => testClock.currentTimeMillisUnsafe() + suspendedMillis,
-        currentTimeMillis: Effect.sync(() => testClock.currentTimeMillisUnsafe() + suspendedMillis),
-      };
-      const done = yield* Deferred.make<void>();
-      yield* sleepWhileAwake(60_000).pipe(
-        Effect.andThen(Deferred.succeed(done, undefined)),
-        Effect.provideService(Clock.Clock, wallClock),
-        Effect.forkChild({ startImmediately: true }),
-      );
-      yield* TestClock.adjust(20_000);
-      suspendedMillis = 60 * 60_000;
-      yield* TestClock.adjust(69_000);
-      assert.isFalse(yield* Deferred.isDone(done), "the wait ended at the first wake");
-      yield* TestClock.adjust(1_000);
-      assert.isTrue(yield* Deferred.isDone(done));
-    }),
-  ),
 );

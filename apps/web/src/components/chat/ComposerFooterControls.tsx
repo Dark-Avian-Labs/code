@@ -1,5 +1,7 @@
-import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "@t3tools/contracts";
-import { createModelSelection } from "@t3tools/shared/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { createModelSelection, normalizeSelectionOptions } from "@t3tools/shared/model";
 import { T, useGT, useMessages } from "gt-react";
 import { type ComponentProps, memo, use, useId, useRef, useState } from "react";
 
@@ -11,6 +13,7 @@ import { focusRequestedPermission, useComposerMenuProps } from "./composerEventS
 import { ComposerPrimaryActions, type ComposerStopHandle } from "./ComposerPrimaryActions";
 import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
 import { ProviderModelPicker } from "./ProviderModelPicker";
+import { rememberedModelOptions } from "./useComposerSelection";
 import { resolveRuntimeModeOption } from "./runtimeModeConfig";
 import { useComposerMenuState } from "./useComposerMenuState";
 import {
@@ -161,7 +164,7 @@ export function ComposerPermissionsSection(props: {
               onPointerLeave={() => setPreviewMode(null)}
               onFocus={() => setPreviewMode(option.mode)}
               onBlur={() => setPreviewMode(null)}
-              className="flex h-6 flex-1 cursor-pointer items-center justify-center text-muted-foreground outline-none rounded-md data-disabled:cursor-not-allowed data-disabled:opacity-40 data-checked:bg-background data-checked:text-foreground data-checked:shadow-xs/10 dark:data-checked:bg-foreground/16 data-highlighted:text-foreground not-data-checked:data-highlighted:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset forced-colors:data-checked:outline-2 forced-colors:data-checked:outline-solid forced-colors:data-checked:-outline-offset-2 not-data-checked:data-highlighted:text-accent-foreground"
+              className="flex h-6 flex-1 cursor-pointer items-center justify-center text-muted-foreground outline-none first:rounded-l-md last:rounded-r-md data-disabled:cursor-not-allowed data-disabled:opacity-40 data-checked:bg-input/72 data-checked:text-foreground data-highlighted:text-foreground not-data-checked:data-highlighted:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset forced-colors:data-checked:outline-2 forced-colors:data-checked:outline-solid forced-colors:data-checked:-outline-offset-2"
             >
               <OptionIcon aria-hidden="true" className="size-3.5" />
             </MenuPrimitive.RadioItem>
@@ -301,9 +304,9 @@ export function ComposerModelPicker({
   const { instanceEntries, modelOptionsByInstance } = pickerProps;
   const toggleModel = (instanceId: ProviderInstanceId, model: string) => {
     const current = multipleModelSelections ?? [selectedModelSelection];
+    const entry = instanceEntries.find((entry) => entry.instanceId === instanceId);
     const matchesModel = (selection: ModelSelection) => {
       if (selection.instanceId !== instanceId) return false;
-      const entry = instanceEntries.find((entry) => entry.instanceId === selection.instanceId);
       const resolvedModel = resolveModelPickerSelectedModel({
         driverKind: entry?.driverKind,
         model: selection.model,
@@ -314,7 +317,14 @@ export function ComposerModelPicker({
     const exists = current.some(matchesModel);
     const next = exists
       ? current.filter((selection) => !matchesModel(selection))
-      : [...current, createModelSelection(instanceId, model)];
+      : [
+          ...current,
+          normalizeSelectionOptions(
+            createModelSelection(instanceId, model, rememberedModelOptions(instanceId, model)),
+            entry?.driverKind,
+            entry?.models.find((candidate) => candidate.slug === model)?.capabilities,
+          ),
+        ];
     if (next.length > 1) {
       onMultipleModelSelectionsChange(next);
     } else {

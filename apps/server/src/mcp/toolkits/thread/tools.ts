@@ -1,32 +1,42 @@
 import {
-  OrchestratorMcpEnvironmentTarget,
   ScheduledTaskId,
-  ScheduledTask,
-  OrchestrationSearchThreadsInput,
-  OrchestrationThreadSearchMatch,
-  OrchestrationV2ThreadForkSourcePoint,
-  OrchestrationV2ContextTransfer,
   TrimmedNonEmptyString,
-  ModelSelection,
-  RuntimeMode,
-  ProviderInteractionMode,
   RuntimeRequestId,
-  ProviderUserInputAnswers,
   IsoDateTime,
-  OrchestratorMcpFailure,
-  OrchestratorMcpModelSelection,
-  OrchestrationV2DispatchCommandResult,
-  ThreadGroup,
   ThreadId,
   RunId,
   NonNegativeInt,
   PositiveInt,
   ProjectId,
+} from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  OrchestrationV2ThreadForkSourcePoint,
+  OrchestrationV2ContextTransfer,
+  OrchestrationV2DispatchCommandResult,
+  ThreadGroup,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpEnvironmentTarget,
+  OrchestratorMcpFailure,
+  OrchestratorMcpModelSelection,
   clampedPositiveInt,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import {
+  RuntimeMode,
+  ProviderInteractionMode,
+  ProviderUserInputAnswers,
+} from "@t3tools/contracts/providerPolicy";
+import { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import {
+  OrchestrationSearchThreadsInput,
+  OrchestrationThreadSearchMatch,
+} from "@t3tools/contracts/threadSearch";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
@@ -36,7 +46,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread, `snoozedUntil` to never wake. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",
+    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread, `snoozedUntil` to never wake. This thread settles or archives at turn end; a failed turn or queued message cancels it.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -56,6 +66,7 @@ const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   success: Schema.Union([
     OrchestrationV2DispatchCommandResult,
     Schema.Struct({ settlesWhenTurnEnds: Schema.Literal(true) }),
+    Schema.Struct({ archivesWhenTurnEnds: Schema.Literal(true) }),
   ]),
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
@@ -177,7 +188,7 @@ const threadConfiguration = Schema.Struct({
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`: `{instanceId, model, options:[{id, value}]}`, all three. Omit `threadId` for this thread. On a delegate's `childThreadId`, running or resumed, it changes model or effort and keeps the delegate's work; the change applies by its next turn. Permission modes stay. Values from `orchestrator_capabilities`.",
+    "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -217,7 +228,7 @@ const ThreadTransferTool = Tool.make("t3_thread_transfer", {
 const ThreadSearchTool = Tool.make("t3_thread_search", {
   ...commandTool,
   description:
-    "Search active threads by title, branch, PR, project, then message text. Skips subagent threads. `projectId`: one project, else yours, else all outside a thread. Not exhaustive.",
+    "Search active non-subagent threads by title, branch, PR, project, then messages. `projectId`: one project, else yours, else all outside a thread. Not exhaustive.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     ...OrchestrationSearchThreadsInput.fields,
@@ -268,20 +279,15 @@ const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
 const SubmitOutputTool = Tool.make("t3_submit_output", {
   ...commandTool,
   description:
-    "Return this turn's result as data when asked, with the message's `turn` and `json`. A rejection says what did not fit; fix it and call again.",
-  parameters: Schema.Struct({
-    turn: Schema.optional(Schema.Int),
-    // Stored on the run, which every client of the thread holds.
-    json: Schema.String.check(Schema.isMaxLength(200000)),
-  }),
+    "Return this turn's result as data, when the message asked for one. `json`: JSON text matching the schema it gave. A rejection says what did not fit; fix it and call again.",
+  // Stored on the run, which every client of the thread holds.
+  parameters: Schema.Struct({ json: Schema.String.check(Schema.isMaxLength(200000)) }),
   success: Schema.Struct({ runId: RunId }),
 })
   // It writes only the caller's own run, so a read-only or plan-mode agent can still answer.
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients)
-  // The turn's prompt names it, so Claude Code must not hide it behind ToolSearch.
-  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true });
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 export const ThreadToolkit = Toolkit.make(
   ScheduledTaskRunTool,

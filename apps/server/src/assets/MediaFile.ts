@@ -4,7 +4,6 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
 import * as NodeStream from "@effect/platform-node/NodeStream";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
@@ -12,8 +11,6 @@ import {
   readImageDimensions,
   type ImageDimensions,
 } from "@t3tools/shared/imageDimensions";
-
-import { isCloudPlaceholder } from "../workspace/cloudOnlyFile.ts";
 
 class MediaFileOpenError extends Schema.TaggedError<MediaFileOpenError>()("MediaFileOpenError", {
   path: Schema.String,
@@ -116,19 +113,14 @@ export const readFileRevision = (filePath: string) =>
   );
 
 const readMediaFileHeader = (filePath: string, file: OpenMediaFile, byteCount: number) =>
-  Effect.flatMap(HostProcess.Platform, (platform) =>
-    // Image dimensions are not worth downloading a cloud placeholder for.
-    isCloudPlaceholder(platform, file.info.size, file.info.blocks)
-      ? Effect.succeed(new Uint8Array(0))
-      : Effect.tryPromise({
-          try: async () => {
-            const buffer = new Uint8Array(byteCount);
-            const { bytesRead } = await file.handle.read(buffer, 0, byteCount, 0);
-            return buffer.subarray(0, bytesRead);
-          },
-          catch: (cause) => new MediaFileReadError({ path: filePath, cause }),
-        }),
-  );
+  Effect.tryPromise({
+    try: async () => {
+      const buffer = new Uint8Array(byteCount);
+      const { bytesRead } = await file.handle.read(buffer, 0, byteCount, 0);
+      return buffer.subarray(0, bytesRead);
+    },
+    catch: (cause) => new MediaFileReadError({ path: filePath, cause }),
+  });
 
 export const HEADER_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 

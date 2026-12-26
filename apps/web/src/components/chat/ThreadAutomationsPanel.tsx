@@ -7,13 +7,9 @@ import type { MessageResolver } from "~/i18n/messages";
 import { CalendarClockIcon, PencilIcon, PlayIcon, Settings2Icon } from "lucide-react";
 import { useState } from "react";
 import { textDirection } from "~/textDirection";
-import {
-  AuthOrchestrationOperateScope,
-  type EnvironmentId,
-  type ScheduledTask,
-  type ThreadId,
-  reportedScheduledRunStatus,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type ScheduledTask, reportedScheduledRunStatus } from "@t3tools/contracts/scheduledTask";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
   isAtomCommandInterrupted,
@@ -52,28 +48,25 @@ function taskScheduleLine(
   timeZone: string | undefined,
   resolve: MessageResolver,
 ) {
-  const label = scheduleLabel(task.schedule, timestampFormat, timeZone, task.nextRunAt, resolve);
-  if (task.blockedByPolicy !== undefined) {
-    return (
-      <span className="overflow-hidden text-ellipsis">{`${label} · ${task.blockedByPolicy}`}</span>
-    );
-  }
-  // The next-run and paused labels keep their width; the cadence truncates first.
   return (
     <>
-      <span className="overflow-hidden text-ellipsis">{label}</span>
-      {task.enabled && task.nextRunAt !== null ? (
-        <span className="max-w-full shrink-0 overflow-hidden text-ellipsis">
+      {scheduleLabel(task.schedule, timestampFormat, timeZone, task.nextRunAt, resolve)}
+      {task.blockedByPolicy !== undefined ? (
+        ` · ${task.blockedByPolicy}`
+      ) : task.enabled && task.nextRunAt !== null ? (
+        <>
           {" · "}
           <T>
             next <ScheduledRelativeLabel value={task.nextRunAt} />
           </T>
-        </span>
-      ) : task.enabled ? null : (
-        <span className="max-w-full shrink-0 overflow-hidden text-ellipsis">
+        </>
+      ) : task.enabled ? (
+        ""
+      ) : (
+        <>
           {" · "}
           <T context="automation state">paused</T>
-        </span>
+        </>
       )}
     </>
   );
@@ -222,7 +215,7 @@ export function ThreadAutomationsPanel(props: {
               >
                 {task.title}
               </span>
-              <p className="flex whitespace-pre text-2xs text-muted-foreground">
+              <p className="truncate text-2xs text-muted-foreground">
                 {taskScheduleLine(task, timestampFormat, tasksQuery.data?.timeZone, m)}
               </p>
             </SharedTooltipTrigger>

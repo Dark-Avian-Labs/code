@@ -12,7 +12,8 @@ import * as Scope from "effect/Scope";
 import { createModelSelection } from "@t3tools/shared/model";
 import { expect } from "vite-plus/test";
 
-import { CodexSettings, ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { CodexSettings } from "@t3tools/contracts/settings";
 
 import * as ServerConfig from "../config.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
@@ -34,7 +35,6 @@ interface FakeCodexInput {
   output: string;
   lifecyclePort?: number;
   requireArg?: string;
-  requireApprovalPolicy?: string;
   forbidArg?: string;
   mcpServers?: ReadonlyArray<{ name: string; enabled: boolean }> | number;
   requiredCwd?: string;
@@ -47,7 +47,6 @@ interface FakeCodexInput {
 function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
   const check = JSON.stringify({
     requireArg: input.requireArg ?? null,
-    requireApprovalPolicy: input.requireApprovalPolicy ?? null,
     forbidArg: input.forbidArg ?? null,
     mcpServers: input.mcpServers ?? [],
     requiredCwd: input.requiredCwd ?? null,
@@ -88,14 +87,12 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
         'const originalArgs = ` ${args.join(" ")} `;',
         "let outputPath = null;",
         "let daybreak = true;",
-        'let seenApprovalPolicy = "";',
         'let instructions = "";',
         "for (let index = 0; index < args.length; index += 1) {",
         '  if (args[index] === "--config") {',
         "    index += 1;",
         '    const value = args[index] ?? "";',
         '    if (value.startsWith("daybreak=")) daybreak = JSON.parse(value.slice("daybreak=".length));',
-        '    if (value.startsWith("approval_policy=")) seenApprovalPolicy = value;',
         '    if (value.startsWith("developer_instructions=")) instructions = JSON.parse(value.slice("developer_instructions=".length));',
         '  } else if (args[index] === "--output-last-message") {',
         "    index += 1;",
@@ -129,12 +126,6 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
         '  if (!hasTransport) fail("Error loading config.toml: invalid transport in `mcp_servers." + name + "`", 12);',
         "}",
         'if (check.requireDaybreakOff && daybreak) fail("Daybreak is unavailable for this model", 15);',
-        "if (",
-        "  check.requireApprovalPolicy !== null &&",
-        '  seenApprovalPolicy !== `approval_policy="${check.requireApprovalPolicy}"`',
-        ") {",
-        '  fail("unexpected approval policy config: " + seenApprovalPolicy, 17);',
-        "}",
         'if (check.requiredCwd !== null && process.cwd() !== check.requiredCwd) fail("cannot inspect checkout", 10);',
         "if (check.requireCanonicalOutputPath && outputPath !== null && NodeFS.realpathSync(outputPath) !== outputPath) {",
         '  fail("output path is not canonical: " + outputPath, 16);',
@@ -239,7 +230,6 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
           models,
           ...(defaultModel ? { defaultModel } : {}),
           requireArg: `--model ${expected}`,
-          requireApprovalPolicy: "never",
         },
         (textGeneration) =>
           Effect.gen(function* () {
@@ -423,24 +413,6 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
             .pipe(Effect.provideService(Scope.Scope, closedScope));
 
           expect(generated.branch).toBe("feat/background-generation");
-        }),
-    ),
-  );
-
-  it.effect("keeps the user's notify command off", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ title: "Quiet title" }),
-        requireArg: "--config notify=[]",
-      },
-      (textGeneration) =>
-        Effect.gen(function* () {
-          const result = yield* textGeneration.generateThreadTitle({
-            cwd: process.cwd(),
-            message: "Describe this change",
-            modelSelection: DEFAULT_TEST_MODEL_SELECTION,
-          });
-          expect(result.title).toBe("Quiet title");
         }),
     ),
   );

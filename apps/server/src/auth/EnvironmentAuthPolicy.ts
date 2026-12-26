@@ -2,7 +2,7 @@ import {
   AuthEnvironmentMaintainScope,
   type ServerAuthDescriptor,
   type ServerAuthPolicy,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -33,7 +33,11 @@ export const make = Effect.gen(function* () {
   const policy = resolveServerAuthPolicy(config);
 
   const bootstrapMethods: ServerAuthDescriptor["bootstrapMethods"] =
-    config.mode === "desktop" ? ["desktop-bootstrap", "one-time-token"] : ["one-time-token"];
+    policy === "desktop-managed-local"
+      ? ["desktop-bootstrap"]
+      : config.mode === "desktop" && policy === "remote-reachable"
+        ? ["desktop-bootstrap", "one-time-token"]
+        : ["one-time-token"];
 
   const descriptor: ServerAuthDescriptor = {
     policy,

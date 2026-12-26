@@ -5,18 +5,16 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import {
-  VcsRepositoryDetectionError,
-  VcsUnsupportedOperationError,
-  type ReviewBranchCommitsInput,
-  type ReviewBranchCommitsResult,
-  type ReviewDiffFileContentsInput,
-  type ReviewDiffFileContentsResult,
-  type ReviewDiffPreviewError,
-  type ReviewDiffPreviewInput,
-  type ReviewDiffPreviewResult,
-  type ReviewFetchBaseInput,
-} from "@t3tools/contracts";
+import type {
+  ReviewBranchCommitsInput,
+  ReviewBranchCommitsResult,
+  ReviewDiffFileContentsInput,
+  ReviewDiffFileContentsResult,
+  ReviewDiffPreviewError,
+  ReviewDiffPreviewInput,
+  ReviewDiffPreviewResult,
+} from "@t3tools/contracts/review";
+import { VcsRepositoryDetectionError, VcsUnsupportedOperationError } from "@t3tools/contracts/vcs";
 
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -27,7 +25,6 @@ const WORKSPACE_BOUND_SUBJECTS = {
   "ReviewService.getBranchCommits": "commit list",
   "ReviewService.getDiffPreview": "diff preview",
   "ReviewService.getDiffFileContents": "diff file contents",
-  "ReviewService.fetchBase": "base fetch",
 } as const;
 
 export class ReviewService extends Context.Service<
@@ -42,9 +39,6 @@ export class ReviewService extends Context.Service<
     readonly getDiffFileContents: (
       input: ReviewDiffFileContentsInput,
     ) => Effect.Effect<ReviewDiffFileContentsResult, ReviewDiffPreviewError>;
-    readonly fetchBase: (
-      input: ReviewFetchBaseInput,
-    ) => Effect.Effect<void, ReviewDiffPreviewError>;
   }
 >()("t3/review/ReviewService") {}
 
@@ -149,20 +143,10 @@ export const make = Effect.gen(function* () {
     return yield* git.getReviewDiffFileContents(input);
   });
 
-  const fetchBase: ReviewService["Service"]["fetchBase"] = Effect.fn("ReviewService.fetchBase")(
-    function* (input) {
-      yield* assertWorkspaceBoundCwd("ReviewService.fetchBase", input.cwd);
-      const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
-      if (handle?.kind !== "git") return;
-      yield* git.fetchReviewBase(input);
-    },
-  );
-
   return ReviewService.of({
     getBranchCommits,
     getDiffPreview,
     getDiffFileContents,
-    fetchBase,
   });
 });
 

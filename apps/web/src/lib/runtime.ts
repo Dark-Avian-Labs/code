@@ -3,6 +3,7 @@ import type * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Socket from "effect/socket/Socket";
 
+import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import * as RelayTracing from "@t3tools/shared/relayTracing";
 import * as PrimaryEnvironmentHttpClient from "../environments/primary/httpClient";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
@@ -10,7 +11,7 @@ import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer"
 import * as Dpop from "../cloud/dpop";
 import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
 import {
-  relayTelemetryEnabled,
+  relayTracingConsent,
   resolveCloudPublicConfig,
   resolveRelayTracingConfig,
 } from "../cloud/publicConfig";
@@ -20,9 +21,7 @@ function configuredRelayUrl(): string {
   return resolveCloudPublicConfig().relayUrl ?? "http://relay.invalid";
 }
 
-const layerHttpClient = PrimaryEnvironmentHttpLayer.layerWithDesktopPrimaryBearerHandle(
-  (input, init) => globalThis.fetch(input, init),
-);
+const layerHttpClient = layerRemoteHttpClient((input, init) => globalThis.fetch(input, init));
 const layerRelayTracing = RelayTracing.layer(
   resolveRelayTracingConfig(),
   {
@@ -32,7 +31,7 @@ const layerRelayTracing = RelayTracing.layer(
     serviceInstanceId: ClientTracer.serviceInstanceId,
     client: typeof window !== "undefined" && window.desktopBridge ? "desktop" : "web",
   },
-  { isEnabled: () => relayTelemetryEnabled() === true },
+  { consent: relayTracingConsent },
 ).pipe(Layer.provide(layerHttpClient));
 
 type RuntimeLayerSource =
@@ -43,9 +42,13 @@ type RuntimeLayerSource =
   | typeof ClientTracer.layer
   | ReturnType<typeof ManagedRelayLayer.layer>;
 
-const primaryHttpRuntime = ManagedRuntime.make(
-  PrimaryEnvironmentHttpClient.layer.pipe(Layer.provide(PrimaryEnvironmentHttpLayer.layer)),
+// A ManagedRuntime keeps a failed build forever. Provide this layer directly where a later attempt
+// must recover, such as after the desktop app had no address for its server yet.
+export const primaryHttpLayer = PrimaryEnvironmentHttpClient.layer.pipe(
+  Layer.provide(PrimaryEnvironmentHttpLayer.layer),
 );
+
+const primaryHttpRuntime = ManagedRuntime.make(primaryHttpLayer);
 
 export type PrimaryHttpEffectRunner = <A, E>(
   effect: Effect.Effect<A, E, PrimaryEnvironmentHttpClient.PrimaryEnvironmentHttpClient>,

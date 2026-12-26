@@ -4,7 +4,7 @@ import {
   type WorktreeRepositoryChoice,
 } from "@t3tools/client-runtime/state/thread-repositories";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { trimAsciiWhitespace } from "@t3tools/contracts";
+import { trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
 import { foldSearchText } from "@t3tools/shared/path";
 import { FolderGitIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
@@ -136,7 +136,6 @@ export const WorktreeRepositoriesControl = memo(function WorktreeRepositoriesCon
               <MenuCheckboxItem
                 key={choice.repositoryPath}
                 checked={selected.has(choice.repositoryPath)}
-                disabled={!selection.canSelectMore && !selected.has(choice.repositoryPath)}
                 closeOnClick={false}
                 onCheckedChange={(next) =>
                   choose(
@@ -169,6 +168,7 @@ export const WorktreeRepositoriesControl = memo(function WorktreeRepositoriesCon
                   <T>Start from this branch where a repository has it</T>
                 </MenuGroupLabel>
                 <MenuSearchInput
+                  dir="ltr"
                   value={baseBranch}
                   onChange={(event) =>
                     setWorktreeBaseBranch(
@@ -185,7 +185,7 @@ export const WorktreeRepositoriesControl = memo(function WorktreeRepositoriesCon
           <MenuSeparator />
           <MenuItem
             closeOnClick={false}
-            disabled={!selection.canSelectAll}
+            disabled={selected.size === choices.length}
             onClick={() => choose(choices.map((choice) => choice.repositoryPath))}
           >
             <T>Select all</T>

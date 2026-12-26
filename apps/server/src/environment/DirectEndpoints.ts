@@ -1,17 +1,20 @@
-import type { ServerDirectEndpoint } from "@t3tools/contracts";
+import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
 import {
   buildTailscaleHttpsBaseUrl,
   probeTailscaleHttpsEndpoint,
   readTailscaleStatus,
 } from "@t3tools/tailscale";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
-import { HttpClient } from "effect/http";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -19,21 +22,27 @@ import * as NodeOS from "node:os";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   formatHostForUrl,
+  isBenchmarkingAddressHost,
   isTailnetHost,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
 
+import * as ManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts";
 import * as ServerConfig from "../config.ts";
+import * as PrivateNetworkListener from "./PrivateNetworkListener.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
+import { isLinuxVirtualMachine } from "./ServerEnvironmentMachine.ts";
 import {
   isLoopbackHost,
   isPrivateNetworkAddress,
   isVirtualInterface,
-  isVpnTunnelAddress,
   WINDOWS_HOST_ADAPTER_MAC,
 } from "../startupAccess.ts";
 
 type NetworkInterfacesMap = ReturnType<typeof NodeOS.networkInterfaces>;
+
+// Stay below the config discovery timeout so slow Tailscale drops only the tailnet name.
+const TAILSCALE_ENDPOINT_TIMEOUT = Duration.seconds(3);
 
 export class DirectEndpoints extends Context.Service<
   DirectEndpoints,
@@ -47,9 +56,6 @@ export class DirectEndpoints extends Context.Service<
 // Wildcard binds stay IPv4: the private-network listener check accepts only IPv4 peers.
 const isAdvertisableAddress = (address: string): boolean =>
   NodeNet.isIPv4(address) && !address.startsWith("127.") && isPrivateNetworkAddress(address);
-
-const canonicalizeAddress = (address: string): string =>
-  NodeNet.isIPv6(address) ? new URL(`http://[${address}]/`).hostname.slice(1, -1) : address;
 
 // macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
 const isTailscaleInterface = (
@@ -71,9 +77,7 @@ export function resolveBoundEndpoints(input: {
   if (isLoopbackHost(input.host)) return [];
   const tailscaleAddresses = new Set(
     Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
-      isTailscaleInterface(name, entries)
-        ? entries.map((entry) => canonicalizeAddress(entry.address))
-        : [],
+      isTailscaleInterface(name, entries) ? entries.map((entry) => entry.address) : [],
     ),
   );
   const addresses = isWildcardHost(input.host)
@@ -88,16 +92,15 @@ export function resolveBoundEndpoints(input: {
             !entry.internal &&
             entry.family === "IPv4" &&
             isAdvertisableAddress(entry.address) &&
-            !isVpnTunnelAddress(entry.address) &&
+            // VPN and proxy clients number their tunnels here, so it is never a LAN.
+            !isBenchmarkingAddressHost(entry.address) &&
             !(input.platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)),
         )
         .map((entry) => entry.address)
-    : [input.host!]
-        .filter(
-          (address) =>
-            isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
-        )
-        .map(canonicalizeAddress);
+    : [input.host!].filter(
+        (address) =>
+          isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
+      );
   return [...new Set(addresses)]
     .filter((address) => !input.onCloudVm || tailscaleAddresses.has(address))
     .map((address) => ({
@@ -190,13 +193,25 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const networkInterfaces = yield* HostProcess.NetworkInterfaces;
   const environmentId = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
-  // Only the service default listens on every interface without being asked,
-  // so only it checks once whether it runs in a cloud. The check starts now so
-  // the first client does not wait for its timeout.
-  const onCloudVm = config.privateNetworkOnly
-    ? yield* Effect.cached(probeCloudMetadata())
-    : Effect.succeed(false);
-  yield* Effect.forkDetach(onCloudVm);
+  const listener = yield* PrivateNetworkListener.PrivateNetworkListener;
+  const endpointRuntime = yield* ManagedEndpointRuntime.CloudManagedEndpointRuntime;
+  // Only a listener nobody asked for checks once whether it runs in a cloud. Not every provider
+  // serves metadata, so one that T3 Connect opens stays off the LAN of any virtual machine; `--lan`
+  // opens it at home.
+  const isVirtualMachine =
+    config.loopbackByDefault && platform === "linux"
+      ? isLinuxVirtualMachine().pipe(Effect.provideService(FileSystem.FileSystem, fileSystem))
+      : Effect.succeed(false);
+  const onCloudVm =
+    config.privateNetworkOnly || config.loopbackByDefault
+      ? yield* Effect.cached(
+          isVirtualMachine.pipe(
+            Effect.flatMap((virtual) => (virtual ? Effect.succeed(true) : probeCloudMetadata())),
+          ),
+        )
+      : Effect.succeed(false);
+  // Starts now so the first client does not wait for its timeout.
+  if (config.privateNetworkOnly) yield* Effect.forkDetach(onCloudVm);
 
   const servedEndpoint = yield* Ref.make<Option.Option<string>>(Option.none());
   let boundCaptureSeq = 0;
@@ -204,30 +219,58 @@ export const make = Effect.gen(function* () {
     readonly seq: number;
     readonly endpoints: ReadonlyArray<ServerDirectEndpoint>;
   } | null = null;
-  const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
-    const isCloudVm = yield* onCloudVm;
+  const resolveBound = Effect.fn("DirectEndpoints.resolveBound")(function* (
+    host: string | undefined,
+  ) {
+    const isCloudVm = isLoopbackHost(host) ? false : yield* onCloudVm;
     const captureSeq = ++boundCaptureSeq;
     const interfaces = networkInterfaces();
     const isolatedBridges =
-      platform === "linux" && isWildcardHost(config.host)
+      platform === "linux" && isWildcardHost(host)
         ? yield* readIsolatedLinuxBridges(Object.keys(interfaces)).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
           )
         : undefined;
     const bound = resolveBoundEndpoints({
       platform,
-      host: config.host,
+      host,
       port: config.port,
       interfaces,
       onCloudVm: isCloudVm,
       ...(isolatedBridges === undefined ? {} : { isolatedBridges }),
     });
-    const servedUrl = yield* Ref.get(servedEndpoint);
     // Order by interface capture time so a slower bridge check cannot regress a newer sample.
-    const endpoints =
-      latestBoundCapture !== null && captureSeq < latestBoundCapture.seq
-        ? latestBoundCapture.endpoints
-        : (latestBoundCapture = { seq: captureSeq, endpoints: bound }).endpoints;
+    return latestBoundCapture !== null && captureSeq < latestBoundCapture.seq
+      ? latestBoundCapture.endpoints
+      : (latestBoundCapture = { seq: captureSeq, endpoints: bound }).endpoints;
+  });
+
+  // The tunnel already publishes this whole server behind the same sign-in, so a device on a
+  // shared network may skip it. Each read follows the machine's current addresses.
+  let tunnelWanted = false;
+  const connectLock = yield* Semaphore.make(1);
+  const resolveConnectOnly = Effect.gen(function* () {
+    const endpoints = tunnelWanted ? yield* resolveBound("0.0.0.0") : [];
+    const listening = yield* listener.listen(
+      endpoints.map((endpoint) => new URL(endpoint.httpBaseUrl).hostname),
+    );
+    return endpoints.filter((endpoint) => listening.has(new URL(endpoint.httpBaseUrl).hostname));
+  }).pipe(connectLock.withPermits(1));
+  if (config.loopbackByDefault) {
+    yield* endpointRuntime.tunnelWanted.pipe(
+      Stream.runForEach((wanted) => {
+        tunnelWanted = wanted;
+        return resolveConnectOnly;
+      }),
+      Effect.forkScoped,
+    );
+  }
+
+  const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
+    const endpoints = yield* config.loopbackByDefault
+      ? resolveConnectOnly
+      : resolveBound(config.host);
+    const servedUrl = yield* Ref.get(servedEndpoint);
     return Option.isSome(servedUrl)
       ? [...endpoints, { kind: "tailnet" as const, httpBaseUrl: servedUrl.value }]
       : endpoints;
@@ -248,7 +291,8 @@ export const make = Effect.gen(function* () {
             Effect.map((reachable) => (reachable ? httpBaseUrl : null)),
           );
         }),
-        Effect.map(Option.fromNullishOr),
+        Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
+        Effect.map(Option.flatMap(Option.fromNullishOr)),
         Effect.orElseSucceed(() => Option.none<string>()),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(HttpClient.HttpClient, httpClient),

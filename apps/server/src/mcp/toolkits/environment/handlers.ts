@@ -1,14 +1,15 @@
-import { graphemeSegmenter } from "../../../utils/graphemePrefix.ts";
+import { graphemePrefixByCodePoints } from "@t3tools/shared/graphemes";
 
-import {
-  type McpServerConfig,
-  type McpServerProjectOverride,
-  type McpServerVariable,
-  OrchestratorMcpFailure,
-  type ProjectId,
-  type SecretRef,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import type {
+  McpServerConfig,
+  McpServerProjectOverride,
+  McpServerVariable,
+} from "@t3tools/contracts/agentTools";
+import type { ProjectId, SecretRef } from "@t3tools/contracts/baseSchemas";
+import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import { mcpServerStartsEagerly } from "@t3tools/shared/agentTools";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
@@ -23,27 +24,14 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
 import { EnvironmentToolkit } from "./tools.ts";
 
-const MARK = /^\p{M}/u;
-
-// Keep whole grapheme clusters within the code point limit so a flag or joined emoji is never cut.
 function cutInstructions(text: string, limit: number) {
-  const starts: number[] = [];
-  let count = 0;
-  for (const { index, segment } of graphemeSegmenter().segment(text)) {
-    count += Array.from(segment).length;
-    if (count > limit) {
-      // Segmenter splits some dependent vowel signs (Myanmar ါ) off their letter; drop the letter too.
-      let end = index;
-      while (end > 0 && MARK.test(text.slice(end, end + 2))) end = starts.pop() ?? 0;
-      return { text: text.slice(0, end), truncated: true };
-    }
-    starts.push(index);
-  }
-  return { text, truncated: false };
+  const kept = graphemePrefixByCodePoints(text, limit);
+  return { text: kept, truncated: kept.length < text.length };
 }
 
 export function preferences(settings: ServerSettings) {
   const {
+    environmentName,
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
     enableProviderUpdateChecks,
@@ -52,6 +40,7 @@ export function preferences(settings: ServerSettings) {
   } = settings;
   const instructions = cutInstructions(sourceControlWritingStyle.customInstructions, 4000);
   return {
+    environmentName,
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
     enableProviderUpdateChecks,
@@ -66,7 +55,11 @@ export function preferences(settings: ServerSettings) {
 type McpServerEntry = McpServerConfig | McpServerProjectOverride;
 
 /** MCP servers as `t3_mcp_servers_read` shows them: a secret only as `{ stored }`. */
-function mcpServersView(servers: { readonly [name: string]: McpServerEntry }) {
+function mcpServersView(settings: ServerSettings, projectId: ProjectId | undefined) {
+  const servers: { readonly [name: string]: McpServerEntry } =
+    projectId === undefined
+      ? settings.mcpServers
+      : (settings.projectSettingsOverrides[projectId]?.mcpServers ?? {});
   const values = (variables: ReadonlyArray<McpServerVariable>) =>
     Object.fromEntries(
       variables.map((variable) => [
@@ -85,6 +78,7 @@ function mcpServersView(servers: { readonly [name: string]: McpServerEntry }) {
                 enabled,
                 command: transport.command,
                 args: transport.args,
+                ...(mcpServerStartsEagerly(settings, projectId, name) ? { eager: true } : {}),
                 env: values(transport.env),
               }
             : {
@@ -120,13 +114,13 @@ interface McpServerInput {
   readonly command?: string;
   readonly args?: ReadonlyArray<string>;
   readonly env?: { readonly [name: string]: McpValue };
+  readonly eager?: boolean;
   readonly url?: string;
   readonly headers?: { readonly [name: string]: McpValue };
   readonly oauth?: { readonly clientId: string; readonly clientSecret?: McpValue };
 }
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
-const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 const mcpServerConfig = Effect.fn("EnvironmentToolkit.mcpServerConfig")(function* (
   server: McpServerInput,
@@ -139,14 +133,14 @@ const mcpServerConfig = Effect.fn("EnvironmentToolkit.mcpServerConfig")(function
   if (server.command !== undefined && server.headers !== undefined) {
     return yield* invalid("`headers` go with `url`.");
   }
-  if (server.url !== undefined && (server.args !== undefined || server.env !== undefined)) {
-    return yield* invalid("`args` and `env` go with `command`.");
+  if (
+    server.url !== undefined &&
+    (server.args !== undefined || server.env !== undefined || server.eager !== undefined)
+  ) {
+    return yield* invalid("`args`, `env` and `eager` go with `command`.");
   }
   if (server.command !== undefined && server.oauth !== undefined) {
     return yield* invalid("`oauth` goes with `url`.");
-  }
-  if (Object.keys(server.headers ?? {}).some((name) => !HTTP_TOKEN.test(name))) {
-    return yield* invalid("A header name is not a valid HTTP header name.");
   }
   const entries = Object.entries(
     (server.command === undefined ? server.headers : server.env) ?? {},
@@ -216,21 +210,12 @@ const mcpServerConfig = Effect.fn("EnvironmentToolkit.mcpServerConfig")(function
                   sensitive: true,
                 })),
               );
-  // The tool can't set where a client signs in, so a save keeps the saved client's endpoints.
-  const savedOAuth =
-    transport?.type === "http" && transport.oauth?.clientId === server.oauth?.clientId
-      ? transport.oauth
-      : undefined;
   const oauth =
     server.oauth === undefined
       ? {}
       : {
           oauth: {
             clientId: server.oauth.clientId,
-            ...(savedOAuth?.issuer === undefined ? {} : { issuer: savedOAuth.issuer }),
-            ...(savedOAuth?.tokenEndpoint === undefined
-              ? {}
-              : { tokenEndpoint: savedOAuth.tokenEndpoint }),
             ...(clientSecret === undefined ? {} : { clientSecret }),
           },
         };
@@ -256,13 +241,14 @@ const projectServerEntry = Effect.fn("EnvironmentToolkit.projectServerEntry")(fu
   projectId: ProjectId | undefined,
 ) {
   if (server.command !== undefined || server.url !== undefined) {
-    return yield* mcpServerConfig(server, existing, projectId);
+    const config = yield* mcpServerConfig(server, existing, projectId);
+    return server.eager === undefined ? config : { ...config, eager: server.eager };
   }
   if (
     server.args !== undefined ||
     server.env !== undefined ||
     server.headers !== undefined ||
-    server.oauth !== undefined
+    server.eager !== undefined
   ) {
     return yield* invalid(
       "Give `command` or `url`, or only `enabled` to switch the environment's.",
@@ -356,9 +342,8 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
     Effect.gen(function* () {
       const { settings } = yield* access;
       const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
-      if (projectId === undefined) return mcpServersView(current.mcpServers);
-      yield* requireProject(projectId);
-      return mcpServersView(current.projectSettingsOverrides[projectId]?.mcpServers ?? {});
+      if (projectId !== undefined) yield* requireProject(projectId);
+      return mcpServersView(current, projectId);
     }),
   ),
   t3_mcp_server_update: McpToolAccess.writesEnvironment(({ projectId, name, server }, check) =>
@@ -367,16 +352,13 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
       const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const update = Effect.gen(function* () {
         const { caller } = yield* check;
-        const unsupportedOAuth = Object.keys(server?.oauth ?? {}).filter(
-          (key) => key !== "clientId" && key !== "clientSecret",
-        );
-        if (unsupportedOAuth.length > 0) {
-          return yield* invalid(
-            `\`oauth\` takes only \`clientId\` and \`clientSecret\`, not ${unsupportedOAuth.map((key) => JSON.stringify(key)).join(", ")}. Nothing was saved.`,
-          );
-        }
         const { settings } = yield* access;
         const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
+        if (
+          server?.eager !== undefined &&
+          isManagedSettingPath(settings.managedPolicy, "eagerMcpServers")
+        )
+          return yield* invalid("A policy sets which servers start with every session.");
         if (projectId !== undefined) {
           yield* requireProject(projectId);
           const entry =
@@ -391,14 +373,14 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
           const saved = yield* settings
             .updateProjectMcpServer(projectId, name, entry)
             .pipe(Effect.mapError(unavailable));
-          return mcpServersView(saved.projectSettingsOverrides[projectId]?.mcpServers ?? {});
+          return mcpServersView(saved, projectId);
         }
         const config =
           server === null
             ? null
             : yield* mcpServerConfig(server, current.mcpServers[name], caller?.projectId);
         const saved = yield* (yield* McpSignIn.McpSignIn)
-          .saveServer({ threadId: scope.thread?.threadId, name, config })
+          .saveServer({ threadId: scope.thread?.threadId, name, config, eager: server?.eager })
           .pipe(
             Effect.mapError((error) =>
               error._tag === "ProviderMcpSignInError"
@@ -406,7 +388,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
                 : unavailable(),
             ),
           );
-        return mcpServersView(saved.mcpServers);
+        return mcpServersView(saved, undefined);
       });
       return yield* scope.thread === undefined
         ? update

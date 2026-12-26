@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { RunId, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import { RunId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 
 import {
   canForkProjectedAssistantItem,
@@ -103,6 +104,29 @@ describe("thread workflows", () => {
     expect(threadSupportsProviderHandoff({ ...projection, providerThreads: [] })).toBe(false);
   });
 
+  it("keeps provider switching after the next-turn selection moved to another provider", () => {
+    // t3_thread_configure saves the new provider before any turn runs on it.
+    const projection = {
+      thread: {
+        id: "thread",
+        activeProviderThreadId: "provider-thread",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+      },
+      runs: [{ id: "run", status: "completed" }],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: "provider-thread",
+          appThreadId: "thread",
+          providerInstanceId: "codex",
+          providerSessionId: "detached-session",
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+
+    expect(threadSupportsProviderHandoff(projection)).toBe(true);
+  });
+
   it("sorts queued messages and gates promotion from capabilities", () => {
     const state = deriveThreadQueueWorkflowState({
       thread: { id: "thread", activeProviderThreadId: "provider-thread" },
@@ -174,32 +198,6 @@ describe("thread workflows", () => {
     expect(state.activeRun?.id).toBe("active");
     expect(state.canPromoteToSteer).toBe(true);
     expect(state.canSendNow).toBe(false);
-  });
-
-  it("marks queued runs the server refuses to steer", () => {
-    const state = deriveThreadQueueWorkflowState({
-      thread: { id: "thread", activeProviderThreadId: null },
-      runs: [
-        { id: "compact", status: "queued", userMessageId: "message-compact", ordinal: 1 },
-        { id: "goal", status: "queued", userMessageId: "message-goal", ordinal: 2 },
-        { id: "loading", status: "queued", userMessageId: "message-loading", ordinal: 3 },
-      ],
-      messages: [
-        { id: "message-compact", text: "/compact", attachments: [] },
-        { id: "message-goal", text: "/goal finish the refactor", attachments: [] },
-      ],
-      providerTurns: [],
-      providerThreads: [],
-      providerSessions: [],
-    } as never);
-
-    expect(
-      state.queuedRuns.map(({ run, steerRejectionReason }) => [run.id, steerRejectionReason]),
-    ).toEqual([
-      ["compact", "Context compaction must run as a separate turn."],
-      ["goal", null],
-      ["loading", "Queued message is still loading."],
-    ]);
   });
 
   it.each([

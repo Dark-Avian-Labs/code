@@ -2,15 +2,17 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   MessageId,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ThreadProjection,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
@@ -63,19 +65,6 @@ function dispatchProjection(
         : [{ runAttemptId: activeAttemptId, status: "running" }],
   } as unknown as OrchestrationV2ThreadProjection;
 }
-
-it("still steers while a question answered by a later message is pending", () => {
-  const projection = {
-    ...dispatchProjection(baseCapabilities),
-    runtimeRequests: [
-      { kind: "user_input", status: "pending", responseCapability: { type: "message" } },
-    ],
-  } as unknown as OrchestrationV2ThreadProjection;
-  assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(projection, { type: "start_immediately" }, "steer"),
-    { type: "steer_active", targetRunId: activeRunId },
-  );
-});
 
 it("resolves automatic message delivery from authoritative provider capabilities", () => {
   assert.deepEqual(

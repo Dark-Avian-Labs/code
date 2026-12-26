@@ -1,11 +1,11 @@
-import {
-  type AssetCreateUrlInput,
-  type AssetCreateUrlResult,
-  type AssetImageDimensions,
-  type AssetResource,
-  EnvironmentId,
-  type ProjectCloneSnapshot,
-} from "@t3tools/contracts";
+import type {
+  AssetCreateUrlInput,
+  AssetCreateUrlResult,
+  AssetImageDimensions,
+  AssetResource,
+} from "@t3tools/contracts/assets";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectCloneSnapshot } from "@t3tools/contracts/projectClone";
 import { mediaMimeTypeFromExtension } from "@t3tools/shared/mediaPreview";
 import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import {
@@ -18,7 +18,9 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
@@ -150,6 +152,21 @@ export function retainShownAssetUrl(
   return refused ? null : kept;
 }
 
+export interface OpenAssetUrl {
+  readonly url: string | null;
+  readonly isLoaded: boolean;
+}
+
+/**
+ * The URL an open file uses. One minted again, as after a reconnect, replaces it only while the
+ * file has not loaded, so what is on screen does not load a second time.
+ */
+export function retainLoadedAssetUrl(open: OpenAssetUrl, latest: string | null): OpenAssetUrl {
+  return latest === null || latest === open.url || open.isLoaded
+    ? open
+    : { url: latest, isLoaded: false };
+}
+
 type AssetUrlTarget = {
   readonly environmentId: EnvironmentId;
   readonly input: { readonly resource: AssetResource };
@@ -203,16 +220,9 @@ export function makeRevisionedAssetUrlFamily(
   // It holds one short entry per file shown, and goes with the registry.
   const mintedUnder = new WeakMap<AtomRegistry.AtomRegistry, Map<string, string | null>>();
   // Also per resource: a new revision builds a new node, which must keep the URL on screen.
-  // Released with the resource's last live node, so a closed file holds no stale URL.
   const shownUnder = new WeakMap<
     AtomRegistry.AtomRegistry,
-    Map<
-      string,
-      {
-        nodes: number;
-        shown: AsyncResult.AsyncResult<AssetCreateUrlResult, unknown> | undefined;
-      }
-    >
+    Map<string, AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>>
   >();
   const family = Atom.family((key: string) => {
     const [environmentId, resource, revision] = parseRevisionedAssetUrlKey(key);
@@ -239,21 +249,10 @@ export function makeRevisionedAssetUrlFamily(
           shownByResource = new Map();
           shownUnder.set(get.registry, shownByResource);
         }
-        let entry = shownByResource.get(resourceKey);
-        if (entry === undefined) {
-          entry = { nodes: 0, shown: undefined };
-          shownByResource.set(resourceKey, entry);
-        }
-        const shownEntry = entry;
-        shownEntry.nodes += 1;
-        get.addFinalizer(() => {
-          shownEntry.nodes -= 1;
-          if (shownEntry.nodes === 0) shownByResource.delete(resourceKey);
-        });
         const show = (value: AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>) => {
-          const previous = shownEntry.shown;
+          const previous = shownByResource.get(resourceKey);
           const shown = previous === undefined ? value : keepUnchangedFile(previous, value, now());
-          shownEntry.shown = shown;
+          shownByResource.set(resourceKey, shown);
           return shown;
         };
         get.subscribe(query, (value) => {
@@ -274,20 +273,6 @@ export function makeRevisionedAssetUrlFamily(
     family(JSON.stringify([target.environmentId, target.input.resource, target.revision]));
 }
 
-/**
- * A host file URL serves that one file, so a page opened through it loads none of the files
- * next to it. Clients compare paths as written and take a page for a host file when its
- * project is registered through a symlink; only the server can tell, so it is asked first.
- */
-function workspacePageResource(resource: AssetResource): AssetResource | null {
-  return resource._tag === "media-file" &&
-    resource.disposition === undefined &&
-    (resource.path.startsWith("/") || isWindowsAbsolutePath(resource.path)) &&
-    /\.html?$/i.test(resource.path)
-    ? { _tag: "workspace-file", threadId: resource.threadId, path: resource.path }
-    : null;
-}
-
 export function createAssetEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<
     EnvironmentRegistry.EnvironmentRegistry | AssetUrlMinter.AssetUrlMinter | R,
@@ -301,11 +286,6 @@ export function createAssetEnvironmentAtoms<R, E>(
   const execute = Effect.fn("assets.createUrl")(function* (input: AssetCreateUrlInput) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const minter = yield* AssetUrlMinter.AssetUrlMinter;
-    const workspacePage = workspacePageResource(input.resource);
-    if (workspacePage !== null) {
-      const page = yield* minter.mint({ resource: workspacePage }).pipe(Effect.result);
-      if (Result.isSuccess(page)) return page.success;
-    }
     const result = yield* minter.mint(input).pipe(Effect.result);
     if (Result.isSuccess(result)) return result.success;
     const error = result.failure;

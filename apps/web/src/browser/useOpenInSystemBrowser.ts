@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AuthTerminalOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { isWildcardHost } from "@t3tools/shared/hostClassification";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import { msg, useMessages } from "gt-react";
@@ -7,13 +8,11 @@ import { msg, useMessages } from "gt-react";
 import { isElectron } from "~/env";
 
 import { readLocalApi } from "~/localApi";
-import { clientHostEnvironmentAtom } from "~/state/clientHostEnvironment";
 import { environmentPresentations } from "~/state/presentation";
 import {
   canForwardPorts,
   forwardedUrl,
   forwardPort,
-  reachesThisMachineDirectly,
   useForwardLocality,
 } from "~/state/portForwards";
 import { useEnvironmentScope } from "~/state/session";
@@ -45,10 +44,6 @@ export function useOpenInSystemBrowser(
 ): (url: string) => Promise<void> {
   const m = useMessages();
   // Select flags, not the presentation: its server config changes on every provider or settings push.
-  const connected = useAtomValue(environmentPresentations.presentationsAtom, (all) => {
-    const environment = environmentId === null ? undefined : all.get(environmentId);
-    return environment?.connection.phase === "connected";
-  });
   const connectedForwardable = useAtomValue(environmentPresentations.presentationsAtom, (all) => {
     const environment = environmentId === null ? undefined : all.get(environmentId);
     return environment?.connection.phase === "connected" && canForwardPorts(environment);
@@ -61,7 +56,6 @@ export function useOpenInSystemBrowser(
   const forwardable =
     useEnvironmentScope(environmentId, AuthTerminalOperateScope) && connectedForwardable;
   const locality = useForwardLocality(forwardable ? environmentId : null);
-  const isClientHost = useAtomValue(clientHostEnvironmentAtom(environmentId));
   return async (url) => {
     const api = readLocalApi();
     if (!api) throw new Error(m(msg("Link opening is unavailable.")));
@@ -87,20 +81,11 @@ export function useOpenInSystemBrowser(
       await api.shell.openExternal(reachable);
       return;
     }
-    if (locality === "local" || isClientHost || !tunnelsLoopback) {
+    if (locality === "local" || !tunnelsLoopback) {
       await api.shell.openExternal(url);
       return;
     }
-    if (!forwardable) {
-      // The preview tunnel is off or out of reach, so it cannot tell this machine apart.
-      const local =
-        connected && (await reachesThisMachineDirectly(environmentId).catch(() => false));
-      if (!local) {
-        throw unreachable();
-      }
-      await api.shell.openExternal(url);
-      return;
-    }
+    if (!forwardable) throw unreachable();
     // Starting a forward runs the probe; only a confirmed local environment opens directly.
     const forward = await forwardPort(environmentId, port, m);
     await api.shell.openExternal(forwardedUrl(forward, url));

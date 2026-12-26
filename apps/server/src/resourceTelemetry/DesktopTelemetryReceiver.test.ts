@@ -11,16 +11,6 @@ import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import { describe, expect } from "vite-plus/test";
 
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Fiber from "effect/Fiber";
-import * as Layer from "effect/Layer";
-import * as Queue from "effect/Queue";
-import * as Socket from "effect/socket/Socket";
-import * as Stream from "effect/Stream";
-
-import * as ServerConfig from "../config.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import * as DesktopTelemetryReceiver from "./DesktopTelemetryReceiver.ts";
 import { makeApplyDesktopShellEnvironmentSnapshot } from "./DesktopTelemetryReceiver.ts";
 
 describe("DesktopTelemetryReceiver", () => {
@@ -46,6 +36,7 @@ describe("DesktopTelemetryReceiver", () => {
         type: "shellEnvironment",
         platform: "darwin",
         discovered: true,
+        profileKnown: true,
         environment: { NODE_EXTRA_CA_CERTS: certificatePath },
       } as const;
       const fingerprints = (certificates: ReadonlyArray<string>) =>
@@ -104,11 +95,13 @@ describe("DesktopTelemetryReceiver", () => {
   );
 
   it.effect.each([
-    { platform: "darwin", discovered: true, applied: true, pending: false },
-    { platform: "darwin", discovered: false, applied: true, pending: true },
+    { platform: "darwin", discovered: true, profileKnown: true, applied: true, pending: false },
+    // A fallback shell's PATH does not rule out an opt-out in the user's own profile.
+    { platform: "darwin", discovered: true, profileKnown: false, applied: true, pending: true },
+    { platform: "darwin", discovered: false, profileKnown: false, applied: true, pending: true },
   ])(
-    "applies platform=$platform discovered=$discovered with pending=$pending",
-    ({ platform, discovered, applied, pending }) =>
+    "applies platform=$platform discovered=$discovered profileKnown=$profileKnown with pending=$pending",
+    ({ platform, discovered, profileKnown, applied, pending }) =>
       Effect.gen(function* () {
         const environment: NodeJS.ProcessEnv = {
           PATH: "/old/bin",
@@ -124,6 +117,7 @@ describe("DesktopTelemetryReceiver", () => {
           type: "shellEnvironment",
           platform,
           discovered,
+          profileKnown,
           environment: { PATH: "/fresh/bin", JAVA_HOME: null },
         });
         expect(environment).toEqual({
@@ -133,87 +127,5 @@ describe("DesktopTelemetryReceiver", () => {
           ...(pending ? { T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1" } : {}),
         });
       }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect(
-    "carries desktop updates over the control socket of a backend without a control fd",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped();
-        const baseConfig = yield* ServerConfig.ServerConfig.pipe(
-          Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
-        );
-        const receiver = yield* DesktopTelemetryReceiver.make().pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              ServerConfig.layer({
-                ...baseConfig,
-                mode: "desktop",
-                desktopReadinessSecret: "launch",
-              }),
-              ServerSettings.layerTest(),
-            ),
-          ),
-          Effect.provideService(HostProcess.Environment, {}),
-          Effect.provideService(HostProcess.Platform, "win32"),
-        );
-
-        const unconnected = yield* receiver.requestDesktopUpdate("early").pipe(Effect.flip);
-        expect(unconnected._tag).toBe("DesktopControlSocketUnavailable");
-
-        const incoming = yield* Queue.unbounded<string>();
-        const sent = yield* Queue.unbounded<string>();
-        const socket = Socket.make({
-          reader: Effect.succeed({
-            pull: Queue.take(incoming).pipe(Effect.map((frame) => [frame] as const)),
-            upgrade: () => Effect.void,
-          }),
-          writer: Effect.succeed({
-            write: (chunk) => (typeof chunk === "string" ? Queue.offer(sent, chunk) : Effect.void),
-            writeAll: () => Effect.void,
-          }),
-        });
-        const { changes } = yield* receiver.desktopUpdates;
-        const report = yield* changes.pipe(Stream.runHead, Effect.forkScoped);
-        yield* Effect.forkScoped(Effect.scoped(receiver.serveDesktopControlSocket(socket)), {
-          startImmediately: true,
-        });
-
-        yield* receiver.requestDesktopUpdate("request-1");
-        expect(JSON.parse(yield* Queue.take(sent))).toEqual({
-          version: 1,
-          type: "requestDesktopUpdate",
-          requestId: "request-1",
-        });
-
-        const status = {
-          version: 1,
-          type: "desktopUpdateStatus",
-          requestId: "request-1",
-          outcome: "up-to-date",
-          state: {
-            enabled: true,
-            status: "up-to-date",
-            channel: "latest",
-            currentVersion: "1.0.0",
-            hostArch: "x64",
-            appArch: "x64",
-            runningUnderArm64Translation: false,
-            availableVersion: null,
-            downloadedVersion: null,
-            releaseNotes: [],
-            omittedReleaseCount: 0,
-            downloadPercent: null,
-            checkedAt: null,
-            message: null,
-            errorContext: null,
-            canRetry: false,
-          },
-        };
-        yield* Queue.offer(incoming, JSON.stringify(status));
-        const received = yield* Fiber.join(report);
-        expect(received._tag === "Some" ? received.value.requestId : undefined).toBe("request-1");
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

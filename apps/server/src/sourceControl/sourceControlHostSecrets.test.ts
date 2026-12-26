@@ -1,5 +1,7 @@
 import { assert, it } from "@effect/vitest";
-import { DeviceHostId, SecretProviderId, UsageLimitSourceId } from "@t3tools/contracts";
+import { DeviceHostId } from "@t3tools/contracts/device";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 
@@ -76,42 +78,6 @@ it.effect("replaces a per-host token reference and keeps the literal beside it",
     });
     assert.deepEqual(reads, ["github#token"]);
   }),
-);
-
-it.effect(
-  "skips unrelated token references and batches them when the selected token is a reference",
-  () =>
-    Effect.gen(function* () {
-      const { reads, resolver } = countingResolver();
-      const mixed = {
-        github: {
-          tokens: {
-            ...perHostHosts.github.tokens,
-            "other.test": source("missing#token"),
-          },
-        },
-      };
-      const literal = yield* resolveSourceControlHostSecrets(
-        resolver,
-        mixed,
-        "github",
-        ({ field, key }) => field === "tokens" && key === "ghe.acme.test",
-      );
-      assert.strictEqual(literal, mixed);
-      assert.deepEqual(reads, []);
-
-      const referenced = yield* resolveSourceControlHostSecrets(
-        resolver,
-        mixed,
-        "github",
-        ({ field, key }) => field === "tokens" && key === "github.com",
-      );
-      assert.deepEqual(reads, ["github#token", "missing#token"]);
-      assert.deepEqual(referenced.github?.tokens, {
-        ...mixed.github.tokens,
-        "github.com": "ghp_from_provider",
-      });
-    }),
 );
 
 it.effect("reads a collected reference again once it is invalidated", () =>

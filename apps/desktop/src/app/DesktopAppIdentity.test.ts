@@ -40,7 +40,6 @@ interface ElectronAppCalls {
 const layerElectronApp = (calls: ElectronAppCalls) =>
   Layer.succeed(ElectronApp.ElectronApp, {
     metadata: Effect.die("unexpected metadata read"),
-    name: Effect.succeed("DAL Code"),
     systemLocale: Effect.succeed("en-US"),
     preferredSystemLanguages: Effect.succeed(["en-US"]),
     whenReady: Effect.void,
@@ -59,9 +58,6 @@ const layerElectronApp = (calls: ElectronAppCalls) =>
       }),
     setAppUserModelId: () => Effect.void,
     getAppMetrics: Effect.succeed([]),
-    resolveSystemProxy: () => Effect.die("unexpected resolveSystemProxy"),
-    setAsDefaultProtocolClient: () => Effect.succeed(true),
-    setDesktopName: () => Effect.void,
     setDockIcon: (iconPath) =>
       Effect.sync(() => {
         calls.setDockIcon.push(iconPath);
@@ -179,10 +175,7 @@ describe("DesktopAppIdentity", () => {
           assert.isDefined(runtimeName);
           assert.equal(runtimeName, `DAL Code ${stage}`);
           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
-          assert.equal(
-            calls.setAboutPanelOptions[0]?.applicationName,
-            stage === "Beta" ? "DAL Code" : `DAL Code (${stage})`,
-          );
+          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `DAL Code (${stage})`);
         }),
         { calls, environment },
       );

@@ -1,5 +1,6 @@
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, PullRequestDetail, PullRequestRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PullRequestDetail, PullRequestRef } from "@t3tools/contracts/pullRequest";
 import { useMessages, msg, T, useGT, select } from "gt-react";
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -101,10 +102,7 @@ export function PullRequestTitleEditor({
     <div
       className="space-y-2"
       onKeyDown={(event) => {
-        if (event.key !== "Escape") return;
-        // Unclaimed, an IME Escape would reach the pull requests page and leave it.
-        if (event.nativeEvent.isComposing || event.keyCode === 229) {
-          event.stopPropagation();
+        if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) {
           return;
         }
         event.preventDefault();

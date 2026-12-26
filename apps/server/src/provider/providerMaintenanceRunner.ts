@@ -1,15 +1,16 @@
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
-  ServerProviderUpdateError,
   type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import {
+  ServerProviderUpdateError,
   type ServerProvider,
   type ServerProviderUpdatedPayload,
   type ServerProviderUpdateState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -19,13 +20,13 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { HttpClient } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HttpClient from "effect/http/HttpClient";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeUtil from "node:util";
 
 import * as ModelManifest from "./ModelManifest.ts";
@@ -176,27 +177,6 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
                   cause,
                 }),
             ),
-            // Node throws some spawn errors synchronously, such as `spawn UNKNOWN`
-            // when policy blocks the executable; `mapError` cannot catch those.
-            Effect.catchDefect((cause) =>
-              Effect.gen(function* () {
-                const platform = yield* HostProcess.Platform;
-                const code =
-                  Predicate.hasProperty(cause, "code") && typeof cause.code === "string"
-                    ? cause.code
-                    : null;
-                const reason =
-                  platform === "win32" && code === "UNKNOWN"
-                    ? "Windows could not start it (spawn UNKNOWN). Smart App Control or an application control policy may be blocking this executable."
-                    : code
-                      ? `spawn ${code}`
-                      : "the process could not be started";
-                return yield* new ProviderMaintenanceCommandError({
-                  message: `Failed to run update command ${input.command}: ${reason}`,
-                  cause,
-                });
-              }),
-            ),
           );
         yield* Effect.addFinalizer(() => child.kill().pipe(Effect.ignore));
 
@@ -272,12 +252,7 @@ function splitOutputLines(
   text: string,
 ): { readonly lines: ReadonlyArray<string>; readonly partialLine: string } {
   const parts = (partialLine + text).replace(/\x1b\[(?:0*1?G|999D)/g, "\r").split(/\r\n|\r|\n/);
-  const tail = parts.pop() ?? "";
-  const start = Math.max(0, tail.length - UPDATE_PARTIAL_LINE_MAX_LENGTH);
-  return {
-    partialLine: tail.slice(splitsSurrogatePair(tail, start) ? start + 1 : start),
-    lines: parts,
-  };
+  return { partialLine: (parts.pop() ?? "").slice(-UPDATE_PARTIAL_LINE_MAX_LENGTH), lines: parts };
 }
 
 function toProgressLine(line: string): string | null {
@@ -288,11 +263,9 @@ function toProgressLine(line: string): string | null {
   if (text.length === 0) {
     return null;
   }
-  if (text.length <= UPDATE_PROGRESS_MAX_LENGTH) {
-    return text;
-  }
-  const end = UPDATE_PROGRESS_MAX_LENGTH - 1;
-  return `${text.slice(0, splitsSurrogatePair(text, end) ? end - 1 : end)}…`;
+  return text.length <= UPDATE_PROGRESS_MAX_LENGTH
+    ? text
+    : `${text.slice(0, UPDATE_PROGRESS_MAX_LENGTH - 1)}…`;
 }
 
 function updateLockKey(capabilities: ProviderMaintenanceCapabilities): string | null {

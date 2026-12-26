@@ -1,10 +1,9 @@
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
-  ProjectId,
   PullRequestDetailView,
   PullRequestRef,
   PullRequestReferenceCandidate,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
 import {
   debouncedPullRequestCompletionSearch,
   detectPullRequestComposerTrigger,
@@ -129,7 +128,9 @@ function CompletionRow({ completion }: { completion: PullRequestCompletion }) {
         <PullRequestActorAvatar actor={actor} className="size-5" />
         <span className="truncate font-medium">{actor.login}</span>
         {actor.name && actor.name !== actor.login ? (
-          <span className="min-w-0 truncate text-muted-foreground">{actor.name}</span>
+          <span dir="auto" className="min-w-0 truncate text-muted-foreground">
+            {actor.name}
+          </span>
         ) : null}
       </>
     );
@@ -218,6 +219,7 @@ export function PullRequestMarkdownTextarea({
     flushSync(() => onValueChange(next.text));
     element.setSelectionRange(next.cursor, next.cursor);
     setCaret(next.cursor);
+    if (next.stillTriggers) setDismissedAt(trigger.rangeStart);
   };
 
   return (
@@ -253,13 +255,8 @@ export function PullRequestMarkdownTextarea({
           onBlur?.(event);
         }}
         onKeyDown={(event) => {
-          // Unclaimed, an IME Escape would reach the pull requests page and leave it.
-          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
-            event.stopPropagation();
-            return;
-          }
           // Some IMEs confirm a composition with an Enter that reports keyCode 229 but not isComposing.
-          if (open) {
+          if (open && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
             const handled = (() => {
               if (event.key === "Escape") {
                 setDismissedAt(trigger.rangeStart);

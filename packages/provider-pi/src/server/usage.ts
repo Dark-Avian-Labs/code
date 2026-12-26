@@ -3,7 +3,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as NodeURL from "node:url";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
@@ -18,12 +17,16 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { PiSettings } from "../settings.ts";
 import { PI_ARGUMENTS_WITH_VALUES, resolvePiLaunchArgs } from "./mcpInjection.ts";
 
+/** pi-ai's scripted provider for tests and demos: its usage is made up and never billed. */
+export const PI_FAUX_PROVIDER = "faux";
+
 const PiScanState = Schema.Struct({ sessionId: Schema.mutableKey(Schema.String) });
 const Usage = Schema.Struct({
   input: Schema.optional(Schema.Unknown),
   output: Schema.optional(Schema.Unknown),
   cacheRead: Schema.optional(Schema.Unknown),
   cacheWrite: Schema.optional(Schema.Unknown),
+  cacheWrite1h: Schema.optional(Schema.Unknown),
   reasoning: Schema.optional(Schema.Unknown),
   cost: Schema.optional(Schema.Struct({ total: Schema.Unknown })),
 });
@@ -64,6 +67,9 @@ function parseRecord(parsed: unknown, state: typeof PiScanState.Type): readonly 
   const timestampMs = parseTimestampMs(entry.timestamp);
   if (timestampMs === null) return [];
   const source = entry.type === "message" ? entry.message : entry;
+  // Only entries Pi attributes are skipped. Tool results and summaries name no model, and the last
+  // one in the transcript is no proof: a resume on another model writes no model change.
+  if ("provider" in source && source.provider === PI_FAUX_PROVIDER) return [];
   const usage = source.usage;
   // Auxiliary tool/summary records lack model attribution; match Pi's breakdown.
   const rateModel =
@@ -82,6 +88,10 @@ function parseRecord(parsed: unknown, state: typeof PiScanState.Type): readonly 
     outputTokens,
     reasoningTokens: Math.min(outputTokens, tokenCount(usage.reasoning)),
   };
+  const cacheCreation1hTokens = Math.min(
+    totals.cacheCreationTokens,
+    tokenCount(usage.cacheWrite1h),
+  );
   const cost = usage.cost?.total;
   // Omitted Pi rates default to zero; use shared estimates without positive transcript cost.
   const reportedCostUsd =
@@ -95,6 +105,7 @@ function parseRecord(parsed: unknown, state: typeof PiScanState.Type): readonly 
       ...(rateModel === undefined ? {} : { rateModel }),
       sessionId: state.sessionId,
       totals,
+      ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
       reportedCostUsd,
       speed: "standard",
       // Forks preserve IDs/timestamps; short random IDs need timestamp/model to avoid cross-session collisions.
@@ -142,7 +153,7 @@ export const piUsageReader: ProviderUsageReader<PiSettings, PiUsageReaderEnv> = 
     const launchHome = piHome(environment, home, platform);
     const sessionDirArg = config === undefined ? undefined : piLaunchSessionDir(config.launchArgs);
     const launchDir =
-      sessionDirArg === undefined ? undefined : expandPiPath(sessionDirArg, launchHome);
+      sessionDirArg === undefined ? undefined : expandHomePath(sessionDirArg, launchHome);
     // --session-dir moves only T3-launched sessions; terminal sessions stay in Pi's own directory.
     return [
       ...(launchDir !== undefined && path.isAbsolute(launchDir)
@@ -166,18 +177,6 @@ export function piLaunchSessionDir(launchArgs: string): string | undefined {
   return sessionDir;
 }
 
-// Mirrors Pi's normalizePath, which decodes only a lowercase `file://` prefix.
-function expandPiPath(value: string, home: string): string {
-  if (value.startsWith("file://")) {
-    try {
-      return NodeURL.fileURLToPath(value);
-    } catch {
-      return value;
-    }
-  }
-  return expandHomePath(value, home);
-}
-
 /** The home Pi resolves `~` against: the instance's HOME (USERPROFILE on Windows), else the host's. */
 export function piHome(
   environment: NodeJS.ProcessEnv,
@@ -198,10 +197,10 @@ export const resolvePiSessionsDir = Effect.fn("resolvePiSessionsDir")(function* 
 ) {
   const path = yield* Path.Path;
   const sessionDir = environment.PI_CODING_AGENT_SESSION_DIR;
-  if (sessionDir) return path.resolve(expandPiPath(sessionDir, home));
+  if (sessionDir) return path.resolve(expandHomePath(sessionDir, home));
   const agentDirEnv = environment.PI_CODING_AGENT_DIR;
   const agentDir = path.resolve(
-    agentDirEnv ? expandPiPath(agentDirEnv, home) : path.join(home, ".pi", "agent"),
+    agentDirEnv ? expandHomePath(agentDirEnv, home) : path.join(home, ".pi", "agent"),
   );
   const settings = yield* (yield* FileSystem.FileSystem)
     .readFileString(path.join(agentDir, "settings.json"))

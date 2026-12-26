@@ -2,19 +2,12 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  EventId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  type ModelSelection,
-  type OrchestrationV2ThreadShell,
-  type RuntimeMode,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { EnvironmentId, EventId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -32,7 +25,6 @@ import * as Project from "../../../project/ProjectService.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
-import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
@@ -40,20 +32,6 @@ import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
 
 const environmentId = EnvironmentId.make("environment");
-
-const readyProvider = (driver: string): ServerProvider => ({
-  instanceId: ProviderInstanceId.make(driver),
-  driver: ProviderDriverKind.make(driver),
-  enabled: true,
-  installed: true,
-  status: "ready",
-  version: null,
-  auth: { status: "authenticated" },
-  checkedAt: "2026-01-01T00:00:00Z",
-  models: [],
-  slashCommands: [],
-  skills: [],
-});
 
 const clientLaunchHarness = (input: {
   readonly runtimeModeCeiling: RuntimeMode;
@@ -65,10 +43,11 @@ const clientLaunchHarness = (input: {
   readonly providers?: readonly ServerProvider[];
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
+  /** The environment's default model, for a project without its own, turned off in the model list. */
+  readonly hiddenEnvironmentModel?: ModelSelection;
   readonly defaultAutoPull?: boolean;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly workspaceRoot?: string;
-  readonly trackedFolders?: ReadonlyArray<{ readonly path: string; readonly name: string }>;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
@@ -84,7 +63,10 @@ const clientLaunchHarness = (input: {
     instanceId: ProviderInstanceId.make("claudeAgent"),
     model: "claude-opus",
   };
-  const projectDefaultModel = input.overrideModel === undefined ? modelSelection : null;
+  const projectDefaultModel =
+    input.overrideModel === undefined && input.hiddenEnvironmentModel === undefined
+      ? modelSelection
+      : null;
   const workspaceRoot = input.workspaceRoot ?? "/projects/client-target";
 
   const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
@@ -99,6 +81,17 @@ const clientLaunchHarness = (input: {
     },
     settings: {
       fallbackModelSelection: input.fallbackModel ?? null,
+      ...(input.hiddenEnvironmentModel === undefined
+        ? {}
+        : {
+            defaultModelSelection: input.hiddenEnvironmentModel,
+            providerModelPreferences: {
+              [input.hiddenEnvironmentModel.instanceId]: {
+                hiddenModels: [input.hiddenEnvironmentModel.model],
+                modelOrder: [],
+              },
+            },
+          }),
       ...(input.defaultAutoPull === undefined ? {} : { defaultAutoPull: input.defaultAutoPull }),
       ...(input.defaultRuntimeMode === undefined
         ? {}
@@ -134,7 +127,6 @@ const clientLaunchHarness = (input: {
           projectId,
           title: "client-target",
           workspaceRoot,
-          ...(input.trackedFolders === undefined ? {} : { trackedFolders: input.trackedFolders }),
           defaultModelSelection: projectDefaultModel,
           scripts: [],
           createdAt: "2026-01-01T00:00:00.000Z",
@@ -756,7 +748,7 @@ it.effect("a launch binds only an existing checkout that is one of the project's
       yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-worktree-" }),
     );
     const repo = path.join(root, "repo");
-    const worktree = path.join(root, "feature\u00a0");
+    const worktree = path.join(root, "feature");
     const outside = path.join(root, "outside");
     const alias = path.join(root, "alias");
     yield* fileSystem.makeDirectory(repo);
@@ -768,7 +760,6 @@ it.effect("a launch binds only an existing checkout that is one of the project's
       launched,
       workspaceRoot: repo,
       linked: true,
-      providers: [readyProvider("claudeAgent")],
       importThread: (input) => {
         expect(input.worktreePath).toBe(worktree);
         return Effect.succeed({
@@ -833,111 +824,6 @@ it.effect("a launch binds only an existing checkout that is one of the project's
     yield* fileSystem.remove(worktree, { recursive: true });
     yield* fileSystem.makeDirectory(worktree);
     expect((yield* launchInto(worktree)).at(-1)?.result).toMatchObject({
-      code: "invalid_request",
-    });
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);
-
-it.effect("a launch binds a worktree when the project path's case differs from Git's", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const root = yield* fileSystem.realPath(
-      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-case-" }),
-    );
-    const repo = path.join(root, "Repo");
-    const worktree = path.join(root, "feature");
-    yield* fileSystem.makeDirectory(repo);
-    const differentCase = path.join(root, "repo");
-    if (!(yield* fileSystem.exists(differentCase))) return;
-
-    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-    const { projectId, built, call } = yield* clientLaunchHarness({
-      runtimeModeCeiling: "auto",
-      launched,
-      workspaceRoot: differentCase,
-      linked: true,
-    });
-    const git = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provideContext(built));
-    for (const args of [
-      ["init", "-b", "main"],
-      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
-      ["worktree", "add", "-b", "feature", worktree],
-    ]) {
-      yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
-    }
-    const result = yield* call("t3_thread_launch", {
-      title: "Fix",
-      projectId,
-      workspaceStrategy: { type: "existing_worktree", worktreePath: worktree },
-    });
-    expect(result.at(-1)?.result).toMatchObject({ projectId });
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);
-
-it.effect("a launch binds a task folder of a project whose folder is not a repository", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const root = yield* fileSystem.realPath(
-      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-task-folder-" }),
-    );
-    const projectRoot = path.join(root, "project");
-    const repositories = ["api", "web"].map((name) => ({
-      name,
-      path: path.join(projectRoot, name),
-    }));
-    for (const repository of repositories)
-      yield* fileSystem.makeDirectory(repository.path, { recursive: true });
-
-    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-    const { projectId, built, call } = yield* clientLaunchHarness({
-      runtimeModeCeiling: "auto",
-      launched,
-      workspaceRoot: projectRoot,
-      trackedFolders: repositories,
-    });
-    const git = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provideContext(built));
-    for (const repository of repositories) {
-      for (const args of [
-        ["init", "-b", "main"],
-        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
-      ]) {
-        yield* git.execute({ operation: "test.setupRepo", cwd: repository.path, args });
-      }
-    }
-    // The task folder an earlier worktree thread of this project got.
-    const taskFolders = yield* TaskFolders.TaskFolders.pipe(Effect.provideContext(built));
-    const plan = yield* taskFolders.plan({ projectId });
-    const { taskFolder } = yield* taskFolders.create({
-      plan: plan!,
-      branch: "task",
-      projectStart: { refName: "main", baseRefName: "main" },
-      startFromOrigin: false,
-      projectCommands: "permitted",
-    });
-    expect(taskFolder.repositories).toHaveLength(2);
-
-    const launchInto = (worktreePath: string) =>
-      call("t3_thread_launch", {
-        title: "Continue",
-        projectId,
-        workspaceStrategy: { type: "existing_worktree", worktreePath },
-      });
-    const repositoryWorktree = taskFolder.repositories[0]!.worktreePath;
-    expect((yield* launchInto(taskFolder.projectPath)).at(-1)?.result).toMatchObject({
-      projectId,
-    });
-    expect((yield* launchInto(repositoryWorktree)).at(-1)?.result).toMatchObject({ projectId });
-    expect(launched.map((launch) => launch.workspaceStrategy)).toEqual([
-      { type: "existing_worktree", worktreePath: taskFolder.projectPath },
-      { type: "existing_worktree", worktreePath: repositoryWorktree },
-    ]);
-
-    // The task folder's record alone does not vouch for a checkout Git no longer lists.
-    yield* fileSystem.remove(repositoryWorktree, { recursive: true });
-    yield* fileSystem.makeDirectory(repositoryWorktree);
-    expect((yield* launchInto(repositoryWorktree)).at(-1)?.result).toMatchObject({
       code: "invalid_request",
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -1122,96 +1008,6 @@ it.effect("a client that is not a linked environment cannot import a thread", ()
   ),
 );
 
-it.effect("a moved thread does not land on a provider this environment does not have", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const providers = ["claudeAgent", "codex"].map(readyProvider);
-      const imported: Array<string> = [];
-      const { projectId, call } = yield* clientLaunchHarness({
-        runtimeModeCeiling: "full-access",
-        launched: [],
-        linked: true,
-        providers,
-        importThread: (input) =>
-          Effect.sync(() => {
-            imported.push(input.modelSelection.instanceId);
-            return {
-              threadId: ThreadId.make("thread:import:missing-provider"),
-              projectId: input.projectId,
-              created: true,
-              runId: null,
-            };
-          }),
-      });
-      yield* call("t3_thread_import", {
-        source: {
-          environmentId: EnvironmentId.make("elsewhere"),
-          threadId: ThreadId.make("thread-there"),
-          handoffId: "handoff-missing-provider",
-        },
-        projectId,
-        title: "Moved",
-        modelSelection: {
-          instanceId: ProviderInstanceId.make("antigravity"),
-          model: "gemini-4-neon",
-        },
-        messages: [],
-        continuationPrompt: "Continue where it left off.",
-      });
-      // Landing on an instance this side lacks leaves the thread with no agent to answer it.
-      const available = providers.map((provider) => provider.instanceId as string);
-      for (const instanceId of imported) expect(available).toContain(instanceId);
-      expect(imported).toEqual(["claudeAgent"]);
-    }),
-  ),
-);
-
-it.effect("a move is refused when neither its provider nor the project default runs here", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      let landed = false;
-      const { projectId, call } = yield* clientLaunchHarness({
-        runtimeModeCeiling: "full-access",
-        launched: [],
-        linked: true,
-        providers: [readyProvider("codex")],
-        // Like the service: the workspace step runs only when this import creates the thread.
-        importThread: (input) => {
-          const result = {
-            threadId: ThreadId.make("thread:import:no-provider"),
-            projectId: input.projectId,
-            created: !landed,
-            runId: null,
-          };
-          return landed || input.workspace === undefined
-            ? Effect.succeed(result)
-            : input.workspace(result.threadId).pipe(Effect.as(result));
-        },
-      });
-      const importThread = () =>
-        call("t3_thread_import", {
-          source: {
-            environmentId: EnvironmentId.make("elsewhere"),
-            threadId: ThreadId.make("thread-there"),
-            handoffId: "handoff-no-provider",
-          },
-          projectId,
-          title: "Moved",
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("antigravity"),
-            model: "gemini-4-neon",
-          },
-          messages: [],
-        });
-      // The source keeps its thread rather than handing it to a side that cannot answer.
-      expect((yield* importThread()).at(-1)?.result).toMatchObject({ code: "invalid_request" });
-      // A retry of an import that already landed finds that thread, so the source does not reopen.
-      landed = true;
-      expect((yield* importThread()).at(-1)?.result).toMatchObject({ projectId, created: false });
-    }),
-  ),
-);
-
 it.effect("a client launches with the fallback for an exhausted default", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1256,44 +1052,39 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
   ),
 );
 
-it.effect("creating a project in a worktree of a registered project points to a launch", () =>
+it.effect("a client's launch passes over a hidden environment default", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fileSystem.realPath(
-        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-create-worktree-" }),
-      );
-      const repo = path.join(root, "app");
-      const worktree = path.join(root, "app-feature");
-      yield* fileSystem.makeDirectory(repo);
-      const { projectId, built, call } = yield* clientLaunchHarness({
+      const launched: ThreadLaunch.ThreadLaunchInput[] = [];
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      const { projectId, call } = yield* clientLaunchHarness({
         runtimeModeCeiling: "full-access",
-        launched: [],
-        workspaceRoot: repo,
+        launched,
+        hiddenEnvironmentModel: { instanceId, model: "claude-opus" },
+        providers: [
+          {
+            instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            status: "ready",
+            version: null,
+            auth: { status: "authenticated" },
+            checkedAt: "2026-01-01T00:00:00Z",
+            models: ["claude-opus", "claude-sonnet"].map((slug) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: null,
+            })),
+            slashCommands: [],
+            skills: [],
+          },
+        ],
       });
-      const git = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provideContext(built));
-      for (const args of [
-        ["init", "-b", "main"],
-        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
-        ["worktree", "add", "-b", "feature", worktree],
-      ]) {
-        yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
-      }
-
-      const refused = yield* call("t3_project_create", {
-        title: "app-feature",
-        workspaceRoot: worktree,
-      });
-
-      expect(refused.at(-1)?.result).toMatchObject({
-        code: "invalid_request",
-        message: expect.stringContaining("t3_thread_launch"),
-      });
-      expect(refused.at(-1)?.result).toMatchObject({
-        message: expect.stringContaining(projectId),
-      });
-    }).pipe(Effect.provide(NodeServices.layer)),
+      yield* call("t3_thread_launch", { projectId, title: "Hidden default" });
+      expect(launched[0]?.modelSelection).toEqual({ instanceId, model: "claude-sonnet" });
+    }),
   ),
 );
 

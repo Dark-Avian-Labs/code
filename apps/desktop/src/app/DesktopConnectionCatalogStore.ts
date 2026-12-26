@@ -13,7 +13,7 @@ import {
   ConnectionCatalogDocument as RuntimeConnectionCatalogDocument,
   type ConnectionCatalogDocument as RuntimeConnectionCatalogDocumentType,
 } from "@t3tools/client-runtime/platform";
-import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts";
+import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts/ipc";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -568,31 +568,7 @@ export const make = Effect.gen(function* () {
         return Option.none<string>();
       }
       return yield* decryptDocument(document.value);
-    }).pipe(
-      Effect.catchTags({
-        DesktopConnectionCatalogStoreDocumentDecodeError: Effect.fn(
-          "DesktopConnectionCatalogStoreDocumentDecodeError",
-        )(function* () {
-          const quarantinePath = `${catalogPath}.${(yield* random.uuidV4()).replace(/-/g, "")}.unreadable`;
-          yield* fileSystem.rename(catalogPath, quarantinePath).pipe(
-            Effect.mapError(
-              (cause) =>
-                new DesktopConnectionCatalogStoreWriteError({
-                  operation: "keep-unreadable-catalog",
-                  path: quarantinePath,
-                  cause,
-                }),
-            ),
-          );
-          yield* Effect.logWarning("The desktop connection catalog could not be decoded.", {
-            catalogPath,
-            quarantinePath,
-          });
-          return Option.none<string>();
-        }),
-      }),
-      Effect.withSpan("desktop.connectionCatalogStore.get"),
-    ),
+    }).pipe(Effect.withSpan("desktop.connectionCatalogStore.get")),
     set: Effect.fn("desktop.connectionCatalogStore.set")(function* (catalog) {
       if (!(yield* encryptionAvailable)) {
         return false;

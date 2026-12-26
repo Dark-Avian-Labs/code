@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { readRightPanelSheetLayout } from "~/hooks/useRightPanelSheetLayout";
 
 import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
 import {
@@ -18,20 +19,23 @@ import {
   visibleThreadPullRequests,
 } from "@t3tools/shared/threadPullRequests";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  resolveEnvironmentMachineKind,
-  type EnvironmentId,
-  type ProjectId,
-  type PullRequestSummary,
-  type ScopedThreadRef,
-  type ThreadLinkedPullRequest,
-  type ThreadPullRequestLink,
-  type VcsStatusResult,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { VcsStatusResult } from "@t3tools/contracts/git";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
+import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
+import type {
+  ThreadLinkedPullRequest,
+  ThreadPullRequestLink,
+} from "@t3tools/contracts/threadPullRequest";
 import { mSource, msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
 import { FolderGit2Icon, TerminalIcon } from "lucide-react";
 import type { MessageResolver } from "../i18n/messages";
-import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
+import {
+  useEnvironmentLabel,
+  useEnvironmentMachineKind,
+  usePrimaryEnvironmentId,
+} from "../state/environments";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { useProject } from "../state/entities";
 import {
@@ -57,6 +61,7 @@ import {
 } from "./chat/rightPanelSurfacePreload";
 import { Button } from "./ui/button";
 import { revealThreadTerminal } from "../lib/revealThreadTerminal";
+import { threadPopoutWindow } from "../threadPopoutStore";
 import { preloadThreadTerminalDrawer } from "./PersistentThreadTerminals";
 
 import { useEnvironmentQuery } from "../state/query";
@@ -92,7 +97,6 @@ import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 import { ThreadDetailsIssueRows } from "./chat/ThreadDetailsIssueRows";
 import { IssueGlyph, issueStatePresentation } from "./issue/issuePresentation";
 import { useSidebarLinkedIssueState } from "../state/issues";
-import type { ThreadIssueLink } from "@t3tools/contracts";
 
 export interface PrStatusIndicator {
   label: string;
@@ -694,6 +698,7 @@ function ThreadLinkBadge({
       side={side}
       {...(side === "right" ? { align: "start" as const } : {})}
       sideOffset={0}
+      holdPositionOnExit={side === "right"}
       variant="glass"
       className="w-80 max-w-[calc(100vw-2rem)] text-left whitespace-normal"
       label={
@@ -790,30 +795,16 @@ export function ThreadLinkedIssueBadgeControl({
             other: part`${{ count: issueCount }} linked issues`,
           },
         )}`;
-  const opensList = issueCount > 1;
-  const element =
-    opensList || firstIssue === undefined ? (
-      <button type="button" />
-    ) : (
-      <a href={firstIssue.url} target="_blank" rel="noopener noreferrer" />
-    );
   const control = useRender({
     render,
     props: {
-      render: element,
       "aria-label": issueLabel,
       onPointerEnter: preloadThreadPullRequestsPanel,
       onFocus: preloadThreadPullRequestsPanel,
       onPointerDown: (event: MouseEvent<HTMLElement>) => event.stopPropagation(),
       onClick: (event: MouseEvent<HTMLElement>) => {
-        event.stopPropagation();
-        if (
-          !opensList &&
-          (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button === 1)
-        ) {
-          return;
-        }
         event.preventDefault();
+        event.stopPropagation();
         onOpenList();
       },
     },
@@ -821,7 +812,6 @@ export function ThreadLinkedIssueBadgeControl({
   if (firstIssue === undefined) return null;
   return (
     <ThreadLinkBadge
-      key={opensList ? "list" : "link"}
       control={control}
       Icon={issueStatus?.Icon ?? IssueGlyph.issue}
       toneClassName={issueStatus?.toneClassName ?? "text-muted-foreground"}
@@ -997,7 +987,7 @@ function ThreadPullRequestMiniListItem({
           href={url}
           target="_blank"
           rel="noopener noreferrer"
-          className="flex min-w-0 items-center gap-2 rounded-sm px-1 py-1 hover:bg-accent focus-visible:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring hover:text-accent-foreground focus-visible:text-accent-foreground hover:[--contrast-foreground:var(--contrast-accent-foreground)] focus-visible:[--contrast-foreground:var(--contrast-accent-foreground)]"
+          className="flex min-w-0 items-center gap-2 rounded-sm px-1 py-1 hover:bg-accent focus-visible:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
           onPointerEnter={preloadPullRequestDetailPanel}
           onFocus={preloadPullRequestDetailPanel}
           onPointerDown={(event) => event.stopPropagation()}
@@ -1166,7 +1156,10 @@ export function ThreadTerminalStatusButton({
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            revealThreadTerminal(threadRef, terminalId);
+            // A popped-out thread draws its drawer and panel in its own window.
+            revealThreadTerminal(threadRef, terminalId, {
+              sheetLayout: readRightPanelSheetLayout(threadPopoutWindow(threadRef) ?? window),
+            });
             onThreadActivate(threadRef);
           }}
         />
@@ -1215,36 +1208,9 @@ export function ThreadWorktreeIndicator({
   );
 }
 
-function ThreadStatusLabel({
-  status,
-  compact = false,
-}: {
-  status: ThreadStatusPill;
-  compact?: boolean;
-}) {
+function ThreadStatusLabel({ status }: { status: ThreadStatusPill }) {
   const m = useMessages();
   const label = m(status.label);
-  if (compact) {
-    return (
-      <SharedTooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={label}
-            className={`inline-flex size-3.5 shrink-0 items-center justify-center ${status.colorClass}`}
-          />
-        }
-        label={label}
-      >
-        <span
-          className={`size-[9px] rounded-full ${status.dotClass} ${
-            status.pulse ? "motion-safe:animate-status-pulse" : ""
-          }`}
-        />
-      </SharedTooltipTrigger>
-    );
-  }
-
   return (
     <SharedTooltipTrigger
       render={
@@ -1386,14 +1352,13 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
     environmentId: thread.environmentId,
     threadId: thread.id,
   });
-  const environment = useEnvironment(thread.environmentId);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const isRemoteThread = thread.environmentId !== primaryEnvironmentId;
-  const remoteEnvLabel = environment?.label ?? null;
+  const remoteEnvLabel = useEnvironmentLabel(isRemoteThread ? thread.environmentId : null);
   const threadEnvironmentLabel = isRemoteThread
     ? (remoteEnvLabel ?? gt({ context: "machine location" })`Remote`)
     : null;
-  const remoteMachine = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
+  const remoteMachine = useEnvironmentMachineKind(isRemoteThread ? thread.environmentId : null);
   const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds, m);
 
   if (!terminalStatus && !isRemoteThread) {

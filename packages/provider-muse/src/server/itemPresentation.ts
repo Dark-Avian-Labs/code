@@ -1,4 +1,7 @@
-import type { OrchestrationV2TurnItem, OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
+import type {
+  OrchestrationV2TurnItem,
+  OrchestrationV2TurnItemStatus,
+} from "@t3tools/contracts/orchestrationV2";
 import { commandDescription } from "@t3tools/shared/toolActivity";
 import { unwrapT3ToolCallProxy } from "@t3tools/shared/t3McpToolPresentation";
 import * as Option from "effect/Option";

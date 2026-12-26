@@ -1,4 +1,4 @@
-import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
+import type { ProviderInstanceEnvironment } from "@t3tools/contracts/providerInstance";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { vendorCliInstallDirectories } from "@t3tools/shared/vendorCliInstall";
@@ -44,11 +44,7 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
   baseEnv: NodeJS.ProcessEnv = process.env,
 ) {
   // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
-  // Undefined, not omitted: spawns with extendEnv would merge the server's value back in.
-  const hostEnv: NodeJS.ProcessEnv = {
-    ...stripAppImageRuntimeEnv(baseEnv),
-    ELECTRON_RUN_AS_NODE: undefined,
-  };
+  const hostEnv = stripAppImageRuntimeEnv(baseEnv);
   if (!environment || environment.length === 0) {
     return hostEnv;
   }

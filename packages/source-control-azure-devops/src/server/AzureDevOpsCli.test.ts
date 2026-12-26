@@ -3,7 +3,7 @@ import { assert, it, afterEach, describe, expect, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -453,8 +453,6 @@ describe("scopeAzureCliArgs", () => {
     ["https://user@dev.azure.com/acme/My%20Project/_git/My%20Repo", "https://dev.azure.com/acme"],
     ["https://acme.visualstudio.com/My%20Project/_git/My%20Repo", "https://acme.visualstudio.com"],
     ["git@ssh.dev.azure.com:v3/acme/My%20Project/My%20Repo", "https://dev.azure.com/acme"],
-    ["git@SSH.DEV.AZURE.COM:v3/acme/My%20Project/My%20Repo", "https://dev.azure.com/acme"],
-    ["ssh://git@SSH.DEV.AZURE.COM/v3/acme/My%20Project/My%20Repo", "https://dev.azure.com/acme"],
   ])("reads the organization of %s", (url, organization) => {
     expect(scopeAzureCliArgs(show, url)).toEqual([
       "repos",

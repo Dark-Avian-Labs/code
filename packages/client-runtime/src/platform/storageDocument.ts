@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -190,7 +190,7 @@ export function removeConnectionFromCatalog(
   options?: { readonly preservePin?: boolean },
 ): ConnectionCatalogDocument {
   const next = setRoutesInCatalog(document, environmentId, []);
-  const removed: ConnectionCatalogDocument = {
+  const removed = {
     ...next,
     removedEnvironmentIds: [
       ...(next.removedEnvironmentIds ?? []).filter((id) => id !== environmentId),

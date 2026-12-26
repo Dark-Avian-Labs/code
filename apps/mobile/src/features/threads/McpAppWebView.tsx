@@ -1,7 +1,13 @@
 import { Button } from "../../components/ui/Button";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import * as Dialog from "../../components/ui/Dialog";
-import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type ThreadId,
+  type TurnItemId,
+  CommandId,
+  MessageId,
+} from "@t3tools/contracts/baseSchemas";
 import {
   makeMcpAppHost,
   McpAppHostRefusal,
@@ -13,9 +19,7 @@ import {
 } from "@t3tools/client-runtime/mcp-apps";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { CommandId, MessageId } from "@t3tools/contracts";
 import {
-  MCP_APP_MIN_HEIGHT,
   mcpAppAllowAttribute,
   mcpAppFileName,
   mcpAppReferencesEqual,
@@ -23,7 +27,7 @@ import {
 } from "@t3tools/shared/mcpApp";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import * as Predicate from "effect/Predicate";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import Constants from "expo-constants";
 import { type M, msg, T, useGT, Var, useMessages } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
@@ -41,12 +45,18 @@ import { uuidv4 } from "../../lib/uuid";
 import { webViewDecelerationRate } from "../../lib/webViewDecelerationRate";
 import { useAssetUrlState } from "../../state/assets";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { resolveThreadLink, useThreadShell } from "../../state/entities";
+import {
+  resolveThreadLink,
+  useEnvironmentPreviewTunnelOff,
+  useThreadShell,
+} from "../../state/entities";
 import { mcpAppEnvironment } from "../../state/mcpApps";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { loopbackUrlForDevice } from "../browser/browserTabs";
+import { useOpenLocalPreview } from "../browser/useOpenLocalPreview";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { mcpAppRelayDocument } from "./mcpAppRelayDocument";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
@@ -134,6 +144,8 @@ export function ThreadMcpApp(props: {
   const fullscreen = props.displayMode === "fullscreen";
   const navigation = useNavigation();
   const openThread = useOpenLinkedThread();
+  const openLocalPreview = useOpenLocalPreview();
+  const previewTunnelOff = useEnvironmentPreviewTunnelOff(props.environmentId);
   const insets = useSafeAreaInsets();
   const [closed, setClosed] = useState(false);
   const [presentedFullscreen, setPresentedFullscreen] = useState(false);
@@ -227,6 +239,8 @@ export function ThreadMcpApp(props: {
     toolDefinition,
     navigation,
     openThread,
+    openLocalPreview,
+    previewTunnelOff,
   };
   const latest = useRef(live);
   // The attached WebView owns its host; state lets the tool-call effect pair
@@ -369,7 +383,7 @@ export function ThreadMcpApp(props: {
           throw new McpAppHostRefusal({ message: "Declined by the user." });
         }
         requireCurrentDocument();
-        const { environmentId } = latest.current.props;
+        const { environmentId, conversationThreadId } = latest.current.props;
         const link = parseThreadLinkHref(url);
         if (link !== null && (link.environmentId ?? environmentId) === environmentId) {
           const ref =
@@ -379,6 +393,14 @@ export function ThreadMcpApp(props: {
             environmentId: String(ref.environmentId),
             threadId: String(ref.threadId),
           });
+          return;
+        }
+        const loopback = latest.current.previewTunnelOff ? null : loopbackUrlForDevice(url);
+        if (loopback !== null) {
+          latest.current.openLocalPreview(
+            { environmentId: String(environmentId), threadId: String(conversationThreadId) },
+            loopback,
+          );
           return;
         }
         if (!(await tryOpenExternalUrl(url, "mcp-app"))) {
@@ -540,17 +562,13 @@ export function ThreadMcpApp(props: {
           ),
         };
 
-  // Status views need room for their text and buttons even after an app collapsed to 0.
-  const statusHeight = Math.max(height, MCP_APP_MIN_HEIGHT);
-  const rowHeight = navigatedAway || crashed ? statusHeight : height;
   // React Native draws the border inside the height, so a framed row adds it back.
-  const framed = app.prefersBorder === true && !fullscreen && !unsupported && rowHeight > 0;
-  const framedHeight = (h: number) => (app.prefersBorder === true ? h + 2 : h);
+  const framedHeight = app.prefersBorder === true ? height + 2 : height;
 
   if (presentedFullscreen) {
     return (
       <View
-        style={{ height: framedHeight(statusHeight), marginBottom: ROW_BOTTOM_MARGIN }}
+        style={{ height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
         className="items-center justify-center rounded-lg border border-border"
       >
         <Text className="text-sm text-foreground-muted">
@@ -565,7 +583,7 @@ export function ThreadMcpApp(props: {
   if (closed) {
     return (
       <View
-        style={{ height: framedHeight(statusHeight), marginBottom: ROW_BOTTOM_MARGIN }}
+        style={{ height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
         className="items-center justify-center gap-2 rounded-lg border border-border"
       >
         <Text className="text-sm text-foreground-muted">
@@ -587,16 +605,10 @@ export function ThreadMcpApp(props: {
     );
   }
 
+  const framed = app.prefersBorder === true && !fullscreen && !unsupported;
   return (
     <View
-      style={
-        fullscreen
-          ? { flex: 1 }
-          : {
-              height: framed ? framedHeight(rowHeight) : rowHeight,
-              marginBottom: rowHeight === 0 ? 0 : ROW_BOTTOM_MARGIN,
-            }
-      }
+      style={fullscreen ? { flex: 1 } : { height: framedHeight, marginBottom: ROW_BOTTOM_MARGIN }}
       className={framed ? "overflow-hidden rounded-lg border border-border" : undefined}
     >
       {unsupported ? (

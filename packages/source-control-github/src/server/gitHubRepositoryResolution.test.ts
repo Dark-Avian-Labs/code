@@ -33,18 +33,6 @@ describe("selectGitHubBaseRepository", () => {
       select({ remotes: fork, resolved: "remote.origin.gh-resolved acme/other" }),
       { owner: "acme", name: "other" },
     );
-    assert.deepStrictEqual(
-      select({
-        remotes: remotes(
-          ["origin", "github.com:me/web.git"],
-          ["upstream", "https://github.com/acme/web.git"],
-          ["local", "/tmp/local.git"],
-          ["file", "file:///tmp/local.git"],
-        ),
-        resolved: "remote.origin.gh-resolved base",
-      }),
-      { owner: "me", name: "web" },
-    );
     const partialClone = fork.replaceAll("(fetch)", "(fetch) [blob:none]");
     assert.deepStrictEqual(
       select({ remotes: partialClone, resolved: "remote.origin.gh-resolved base" }),
@@ -80,15 +68,35 @@ describe("parseGitHubRepositorySelector", () => {
       });
     }
   });
+
+  it("reads an scp-style SSH address on its API host", () => {
+    for (const [selector, expected] of [
+      ["git@github.com:Acme/Web.git", { host: "github.com", owner: "Acme", name: "Web" }],
+      ["git@github.com-work_user:acme/web.git", { host: "github.com", owner: "acme", name: "web" }],
+      [
+        "git@github.com-evil.example:acme/web.git",
+        { host: "github.com-evil.example", owner: "acme", name: "web" },
+      ],
+      ["git@gitlab.com:acme/web.git", null],
+      ["git@github.com#other:acme/web", null],
+      ["git@github.com:acme/web/tree", null],
+    ] as const) {
+      assert.deepStrictEqual(
+        parseGitHubRepositorySelector(selector, "github.com"),
+        expected,
+        selector,
+      );
+    }
+    assert.deepStrictEqual(
+      parseGitHubRepositorySelector("git@GHE.corp.example:acme/web.git", "ghe.corp.example"),
+      { host: "ghe.corp.example", owner: "acme", name: "web" },
+    );
+  });
 });
 
 describe("gitHubApiHostForRemote", () => {
   it("reads an SSH alias through github.com and a real host as itself", () => {
     assert.strictEqual(gitHubApiHostForRemote("git@github:acme/web.git"), "github.com");
-    assert.strictEqual(
-      gitHubApiHostForRemote("ssh://git@ssh.github.com:443/acme/web.git"),
-      "github.com",
-    );
     assert.strictEqual(
       gitHubApiHostForRemote("git@github.example.com:a/b.git"),
       "github.example.com",

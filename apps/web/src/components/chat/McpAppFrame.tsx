@@ -1,4 +1,4 @@
-import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
   makeMcpAppHost,
   McpAppHostRefusal,
@@ -9,13 +9,13 @@ import {
   type McpAppHost,
   type McpAppHostContext,
 } from "@t3tools/client-runtime/mcp-apps";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   clampMcpAppHeight,
   MCP_APP_COLOR_SCHEME_PARAM,
   MCP_APP_DEFAULT_HEIGHT,
   MCP_APP_MAX_HEIGHT,
-  MCP_APP_MIN_HEIGHT,
   mcpAppAllowAttribute,
   mcpAppFileName,
   type McpAppReference,
@@ -28,6 +28,7 @@ import { useEffect, useRef, useState, type FocusEvent, type ToggleEvent } from "
 import { flushSync } from "react-dom";
 
 import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
+import { useOpenLink } from "~/browser/useOpenLink";
 import { APP_BASE_NAME, APP_VERSION } from "~/branding";
 import { isConfirmDialogActive, requestConfirmDialog } from "~/confirmDialog";
 import { useHtmlRenderTheme } from "~/hooks/useHtmlRenderTheme";
@@ -113,7 +114,6 @@ export function McpAppFrame(props: {
   const [displayMode, setDisplayMode] = useState<McpAppDisplayMode>("inline");
   const [closed, setClosed] = useState(false);
   const [documentId, setDocumentId] = useState(randomUUID);
-  const [revealed, setRevealed] = useState(false);
   // Closing and reopening replaces the box, which re-attaches this.
   const attachBox = (box: HTMLDivElement) => {
     boxRef.current = box;
@@ -183,10 +183,12 @@ export function McpAppFrame(props: {
 
   const navigate = useNavigate();
   const view = useOwnerWindow();
+  const openLink = useOpenLink(scopeThreadRef(props.environmentId, props.conversationThreadId));
   // Read live values without rebuilding the host and losing the app session.
   const readLive = useStableCallback(() => ({
     navigate,
     fromPopout: view !== window,
+    openLink,
     theme,
     width,
     props,
@@ -293,7 +295,6 @@ export function McpAppFrame(props: {
         setDisplayMode("inline");
       },
     );
-    setRevealed(false);
     const host = makeMcpAppHost({
       app,
       hostVersion: APP_VERSION,
@@ -307,11 +308,6 @@ export function McpAppFrame(props: {
         if (!info.value.callable)
           throw new McpAppHostRefusal({ message: "This app cannot call that tool." });
         if (!info.value.readOnly) {
-          if (document.activeElement !== frameRef.current || !navigator.userActivation?.isActive) {
-            throw new McpAppHostRefusal({
-              message: "This tool runs only from a click in the app.",
-            });
-          }
           const approved = await ask(
             `${m(msg`Allow ${{ server: app.server }} to run ${{ tool: info.value.title ?? name }}?`)}\n${JSON.stringify(args, null, 2)}`,
           );
@@ -352,7 +348,7 @@ export function McpAppFrame(props: {
           });
           return;
         }
-        window.open(url, "_blank", "noopener,noreferrer");
+        await readLive().openLink(url);
       },
       sendMessage: async (text) => {
         const send = readLive().props.onSendMessage;
@@ -440,7 +436,6 @@ export function McpAppFrame(props: {
         if (readLive().displayMode === "fullscreen") return;
         if (size.height !== undefined) setHeight(clampMcpAppHeight(size.height));
       },
-      onInitialized: () => setRevealed(true),
     });
     hostRef.current = host;
     return () => {
@@ -477,7 +472,6 @@ export function McpAppFrame(props: {
           variant="ghost"
           onClick={() => {
             setAppDocument(null);
-            setHeight(MCP_APP_DEFAULT_HEIGHT);
             setDocumentId(randomUUID());
             setClosed(false);
           }}
@@ -504,17 +498,16 @@ export function McpAppFrame(props: {
   }
 
   const fullscreen = displayMode === "fullscreen";
-  const rowHeight = navigatedAway ? Math.max(height, MCP_APP_MIN_HEIGHT) : height;
   return (
     // Preserve inline row height during fullscreen to prevent timeline jumps.
     <div
       // Content-box keeps the iframe at the height the app reported.
       className={
-        app.prefersBorder === true && rowHeight > 0
+        app.prefersBorder === true
           ? "box-content overflow-hidden rounded-lg border border-border"
           : undefined
       }
-      style={{ height: rowHeight }}
+      style={{ height }}
     >
       <div
         ref={attachBox}
@@ -563,11 +556,7 @@ export function McpAppFrame(props: {
             // Omitting allow-same-origin isolates the app from the session.
             sandbox="allow-scripts allow-forms"
             allow={mcpAppAllowAttribute(app.permissions)}
-            className={cn(
-              "block w-full border-0",
-              fullscreen ? "min-h-0 flex-1" : "h-full",
-              revealed ? undefined : "opacity-0",
-            )}
+            className={cn("block w-full border-0", fullscreen ? "min-h-0 flex-1" : "h-full")}
             style={{ colorScheme: theme.appearance }}
           />
         ) : asset._tag === "Failure" ? (

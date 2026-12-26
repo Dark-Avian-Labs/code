@@ -1,4 +1,5 @@
-import { EnvironmentId, ProjectId, type ProjectCloneSnapshot } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectCloneSnapshot } from "@t3tools/contracts/projectClone";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -124,8 +125,6 @@ describe("AddProjectToMachineDialog", () => {
     await using screen = await render(<AddProjectToMachineDialogHost />);
 
     await act(() => openAddProjectToMachine({ projectRef, targetEnvironmentId, onReady }));
-    await expect.element(screen.getByText("git clone")).toBeVisible();
-    await expect.element(screen.getByText("no files")).not.toBeInTheDocument();
     await screen.getByRole("textbox", { name: /^Folder on/ }).fill("/checkout");
     await userEvent.keyboard("{Enter}");
     await expect.element(screen.getByRole("button", { name: "Starting…" })).toBeDisabled();

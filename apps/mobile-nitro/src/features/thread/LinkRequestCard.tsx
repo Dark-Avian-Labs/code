@@ -1,3 +1,4 @@
+import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   ANOTHER_ADDRESS,
@@ -15,7 +16,6 @@ import {
   linkRequestInitialMachine,
   type LinkRequestItem,
   linkRequestTarget,
-  originOf,
   rankMachinesByHint,
 } from "@t3tools/client-runtime/link-request";
 import {
@@ -23,16 +23,13 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  AuthAccessWriteScope,
-  type AuthMcpClientAccess,
-  type EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
-} from "@t3tools/contracts";
+import { AuthAccessWriteScope, type AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import { T3UIKit } from "app-t3uikit";
 import { msg } from "gt-i18n";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import * as Result from "effect/Result";
 import { useRef, useState } from "react";
 import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
@@ -56,7 +53,7 @@ import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { MACHINE_SYMBOLS, reconnectEnvironment } from "../settings/EnvironmentRows.tsx";
+import { reconnectEnvironment } from "../settings/EnvironmentRows.tsx";
 import {
   Card,
   RequestError,
@@ -349,14 +346,9 @@ function LinkRequestSheet(props: {
   const canMint = pairing.kind === "mint";
   const waiting = pairing.kind === "checking" || pairing.kind === "unavailable" ? pairing : null;
   const useExisting = target.kind === "machine" && target.linked;
-  // The server links only an http or https address; say so before the user fetches a code.
-  const addressValid = originOf(address.trim()) !== undefined;
-  const addressInvalid = address.trim().length > 0 && !addressValid;
-  const asksAddress =
-    needsAddress && (item.url === undefined || originOf(item.url.trim()) === undefined);
   const ready =
     target.kind !== "none" &&
-    (useExisting || ((!needsAddress || addressValid) && (canMint || hasCode)));
+    (useExisting || ((!needsAddress || address.trim().length > 0) && (canMint || hasCode)));
 
   const prepareAnswer = async () => {
     if (target.kind === "none") return null;
@@ -490,18 +482,13 @@ function LinkRequestSheet(props: {
           ]}
         </GroupedSection>
       ) : null}
-      {asksAddress ? (
+      {needsAddress && item.url === undefined ? (
         <View layout={{ gap: 8 }}>
           <RequestField
             placeholder="https://machine.tailnet.ts.net"
             defaultValue={address}
             editable={!busy}
             onChange={setAddress}
-          />
-          <RequestError
-            message={
-              addressInvalid ? m(msg("That address is not an http or https address.")) : null
-            }
           />
           {target.kind === "machine" ? (
             <RequestNote>

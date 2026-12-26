@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { CommandId, EventId, ProjectId } from "@t3tools/contracts";
+import { CommandId, EventId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
 
@@ -52,38 +52,6 @@ const failureOf = (result: ReturnType<typeof plan>) => {
 };
 
 describe("planProjectCommand", () => {
-  it("rejects multiple settle scripts on create and update but accepts a correction", () => {
-    const scripts = ["stop-emulator", "clean-worktree"].map((id) => ({
-      id,
-      name: id,
-      command: `echo ${id}`,
-      icon: "play" as const,
-      runOnWorktreeCreate: false,
-      runOnSettle: true,
-    }));
-    const input = {
-      commandId: CommandId.make("cmd-scripts"),
-      projectId,
-      scripts,
-    };
-    const update = { ...input, type: "project.meta.update" } as const;
-    for (const result of [
-      plan({ ...input, type: "project.create", title: "Scripts", workspaceRoot: "/tmp/scripts" }),
-      plan(update, { project: row() }),
-    ]) {
-      assert.include(failureOf(result).message, "Only one project script can have runOnSettle");
-    }
-
-    const fixed = scripts.map((script) => ({
-      ...script,
-      runOnSettle: script.id === "clean-worktree",
-    }));
-    assert.deepEqual(
-      payloadOf(plan({ ...update, scripts: fixed }, { project: row({ scripts }) })).scripts,
-      fixed,
-    );
-  });
-
   it("keeps the first pin and archive time, and clears both on undo", () => {
     const earlier = "2025-12-01T00:00:00.000Z";
     const update = (project: ProjectRow, change: { pinned?: boolean; archived?: boolean }) =>

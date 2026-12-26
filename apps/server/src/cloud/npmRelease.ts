@@ -2,21 +2,20 @@ import {
   ServerNpmReleaseError,
   ServerNpmReleaseInput,
   type ServerNpmRelease,
-} from "@t3tools/contracts";
-import { cliReleaseChannelOf, npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
+} from "@t3tools/contracts/server";
+import { npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 
-import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { managedUpdateRefusal } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
 const Version = Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/));
@@ -60,7 +59,6 @@ function toRelease(spec: string, json: string) {
 export const make = Effect.fn("NpmRelease.make")(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const http = yield* HttpClient.HttpClient;
-  const policy = yield* ManagedPolicy.ManagedPolicy;
   const lookupPublic = Effect.fn("NpmRelease.lookupPublic")(function* (spec: string) {
     const unreachable = new ServerNpmReleaseError({
       reason: "npm is not installed and the public npm registry could not be reached.",
@@ -78,10 +76,8 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
   });
   // npm loads the whole package history per lookup, so a burst of specs must not spawn one each.
   const npmPermits = yield* Semaphore.make(2);
-  const cache = yield* Cache.make({
-    capacity: 32,
-    timeToLive: Duration.minutes(1),
-    lookup: Effect.fn("NpmRelease.lookup")(function* (spec: string) {
+  const cache = yield* Cache.makeWith(
+    Effect.fn("NpmRelease.lookup")(function* (spec: string) {
       // Without npm there is no configured registry to honor, so use the public one.
       const npmPath = yield* resolveCommandPath("npm");
       if (npmPath === null) return yield* lookupPublic(spec);
@@ -97,17 +93,10 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
         )
         .pipe(
           Effect.tapError((error) =>
-            Effect.logInfo("npm release lookup failed", {
-              tag: error._tag,
-              detail: error.message,
-            }),
+            Effect.logInfo("npm release lookup failed", { tag: error._tag }),
           ),
           Effect.mapError(
-            (error) =>
-              // Detail is the bounded ProcessReadError message (see the Safe-values exception there).
-              new ServerNpmReleaseError({
-                reason: `npm could not complete the lookup: ${error.message}`,
-              }),
+            () => new ServerNpmReleaseError({ reason: "npm could not complete the lookup." }),
           ),
         );
       if (output.timedOut || output.stdoutTruncated || output.stdoutInvalidUtf8) {
@@ -124,7 +113,11 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
       }
       return yield* toRelease(spec, output.stdout);
     }),
-  });
+    {
+      capacity: 32,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.minutes(1) : Duration.zero),
+    },
+  );
   return NpmRelease.of({
     get: Effect.fn("NpmRelease.get")(function* (input) {
       const { spec } = yield* decodeInput(input).pipe(
@@ -133,12 +126,6 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
           () => new ServerNpmReleaseError({ reason: "Invalid release version or track." }),
         ),
       );
-      const channel =
-        spec === "nightly" ? "nightly" : spec === "latest" ? "stable" : cliReleaseChannelOf(spec);
-      if (managedUpdateRefusal(policy.document, channel) !== undefined) {
-        yield* Effect.logInfo("npm release lookup refused by managed policy", { spec });
-        return null;
-      }
       return yield* Cache.get(cache, spec);
     }),
   });

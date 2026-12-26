@@ -1,6 +1,6 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { GitCommandError } from "@t3tools/contracts/git";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { assert, describe, it } from "@effect/vitest";
-import { GitCommandError } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -8,7 +8,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
@@ -198,51 +198,6 @@ describe("GitCafeSourceControlProvider", () => {
       );
     },
   );
-
-  it.effect("finds a fork pull when the remote and API differ in case", () => {
-    const pull = {
-      number: 7,
-      title: "Change",
-      state: "open",
-      draft: false,
-      sourceBranch: "feature",
-      targetBranch: "main",
-      updatedAt: null,
-    };
-    const client = HttpClient.make((request) => {
-      const body = request.url.endsWith("/pulls/7")
-        ? {
-            ...pull,
-            sourceRepo: { owner: "alice", name: "project" },
-            closedAt: null,
-            mergedAt: null,
-          }
-        : { items: [pull], next: null };
-      return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(encodeJson(body))));
-    });
-    return Effect.gen(function* () {
-      const provider = yield* GitCafeSourceControlProvider.make;
-      const pulls = yield* provider.listChangeRequests({
-        cwd: "/repo",
-        context: {
-          provider: {
-            kind: SourceControlProviderKind.make("gitcafe"),
-            name: "GitCafe",
-            baseUrl: "https://git.cafe",
-          },
-          remoteName: "origin",
-          remoteUrl: "https://git.cafe/team/project.git",
-        },
-        headSelector: "Alice:feature",
-        source: { owner: "Alice", repository: "Alice/Project", refName: "feature" },
-        state: "open",
-      });
-      assert.deepStrictEqual(
-        pulls.map((item) => item.number),
-        [7],
-      );
-    }).pipe(Effect.provide(layerFor(client)));
-  });
 
   it.effect.each([
     ["no context", undefined, "https://git.cafe/fork/project.git"],

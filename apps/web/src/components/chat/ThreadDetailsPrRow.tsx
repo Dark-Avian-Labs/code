@@ -9,7 +9,8 @@ import { preloadPullRequestDetailPanel } from "./rightPanelSurfacePreload";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId, PullRequestRef } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
 import {
   ArrowUpRightIcon,
   EyeIcon,
@@ -18,8 +19,8 @@ import {
   GitBranchIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { AsyncResult } from "effect/reactivity";
-import { useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { useState, type MouseEvent as ReactMouseEvent } from "react";
 
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
@@ -41,9 +42,9 @@ import {
   describePullRequestChecks,
   isPullRequestConflicting,
   resolvePullRequestMergeMethod,
-  allowedPullRequestMergeMethods,
   resolveThreadPanelPullRequestAction,
 } from "../pullRequest/pullRequestDetail.logic";
+import { allowedPullRequestMergeMethods } from "@t3tools/client-runtime/pull-request-actions";
 import { PullRequestChecksPopover } from "../pullRequest/PullRequestChecksPopover";
 import {
   pullRequestChecksState,
@@ -72,9 +73,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "../ui/alert-dialog";
-import { useDialogRootOpen } from "../ui/dialog";
 import { Button } from "../ui/button";
-import { Skeleton } from "../ui/skeleton";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -89,8 +88,6 @@ import {
 // A null checks response is settled; polling cannot find checks.
 const isSettledWithoutChecks = (result: AsyncResult.AsyncResult<unknown, unknown>) =>
   result._tag === "Success" && result.value === null;
-const isInitialPending = (result: AsyncResult.AsyncResult<unknown, unknown>) =>
-  result._tag === "Initial" && result.waiting;
 
 export function ThreadDetailsPrRow({
   environmentId,
@@ -104,7 +101,6 @@ export function ThreadDetailsPrRow({
   onActed,
   onStopWatching,
   composerTarget,
-  handoffDisabled = false,
 }: {
   environmentId: EnvironmentId;
   pr: ThreadPr;
@@ -118,8 +114,6 @@ export function ThreadDetailsPrRow({
   onStopWatching?: (() => void) | undefined;
   /** Fix and Resolve write here instead of checking the pull request out in a new thread. */
   composerTarget?: ComposerThreadTarget | undefined;
-  /** Fix and Resolve wait while the thread's own worktree is still being prepared. */
-  handoffDisabled?: boolean | undefined;
 }) {
   const gt = useGT();
   const formatCount = new Intl.NumberFormat(useFormattingLocale()).format;
@@ -144,7 +138,6 @@ export function ThreadDetailsPrRow({
         });
   // Select query parts because polling rebuilds unchanged results.
   const detailData = useEnvironmentQuerySelector(detailAtom, selectEnvironmentQueryData);
-  const detailPending = useEnvironmentQuerySelector(detailAtom, isInitialPending);
   const detailQuery = useEnvironmentQueryRefresh(detailAtom);
   const supportsChecks =
     serverConfigs.get(environmentId)?.environment.capabilities.pullRequestChecks === true;
@@ -204,15 +197,18 @@ export function ThreadDetailsPrRow({
     pendingAction === "ready" || pendingAction === "merge"
       ? pendingAction
       : resolveThreadPanelPullRequestAction(detail);
-  if (confirmingMerge && rowAction !== "merge") {
+  const mergeBlockedReason =
+    rowAction === "merge" && detail?.unresolvedThreadsBlockMerge
+      ? gt`Resolve all threads before merging`
+      : null;
+  if (confirmingMerge && (rowAction !== "merge" || mergeBlockedReason !== null)) {
     setConfirmingMerge(false);
   }
-  const mergeConfirmOpen = useDialogRootOpen(confirmingMerge);
   const conflicting = isPullRequestConflicting(detail);
   const checksState = detail === null ? "none" : classifyPullRequestChecks(detail.checks);
   const checksRollup = detail === null ? null : pullRequestChecksState(detail.checks);
   const selectedMergeMethod = resolvePullRequestMergeMethod(
-    allowedPullRequestMergeMethods(detail),
+    detail ? allowedPullRequestMergeMethods(detail) : [],
     null,
     resolveProjectDefaultMergeMethod(),
     lastSelectedMergeMethod,
@@ -234,7 +230,7 @@ export function ThreadDetailsPrRow({
   };
 
   const startResolveConflicts = () => {
-    if (detail === null || handoffDisabled) return;
+    if (detail === null) return;
     handOff("conflicts", {
       prompt: buildResolveConflictsPrompt({
         number: detail.number,
@@ -247,7 +243,7 @@ export function ThreadDetailsPrRow({
   };
 
   const startFixChecks = () => {
-    if (detail === null || handoffDisabled) return;
+    if (detail === null) return;
     handOff(
       "findings",
       buildFixFindingsHandoff({
@@ -375,7 +371,7 @@ export function ThreadDetailsPrRow({
                 </div>
                 <div className="flex min-w-0 items-center gap-2">
                   <GitBranchIcon className="size-3 shrink-0 stroke-muted-foreground" />
-                  <div className="min-w-0 truncate text-foreground/75">
+                  <div dir="ltr" className="min-w-0 truncate text-foreground/75">
                     {detail.baseBranch} ← {detail.headBranch}
                   </div>
                 </div>
@@ -558,11 +554,8 @@ export function ThreadDetailsPrRow({
       </SharedTooltipTrigger>
     ) : null;
 
-  const showChecks = detail !== null && checksRollup !== null && !conflicting && !detail.isDraft;
-  const checksPending = supportsChecks && detail === null && detailPending && pr?.isDraft !== true;
-  const hasChecksSlot = showChecks || checksPending;
-  const stacked = detailAtom !== null && (detail !== null || detailPending || Boolean(title));
-  const openRow = (text: ReactNode, part: "row" | "primary" | "heading") => (
+  // The title row wraps to two lines; a conventional-commit prefix eats most of one line.
+  const openRow = (text: string, part: "row" | "primary", wrap = false) => (
     <SharedTooltipTrigger
       {...rowTooltip}
       render={
@@ -570,8 +563,7 @@ export function ThreadDetailsPrRow({
           type="button"
           variant="ghost"
           size="sm"
-          part={part}
-          className={part === "heading" && !hasChecksSlot ? "min-h-8" : undefined}
+          part={wrap ? "title" : part}
           aria-label={openAriaLabel}
           onPointerEnter={preloadPullRequestDetailPanel}
           onFocus={preloadPullRequestDetailPanel}
@@ -581,76 +573,68 @@ export function ThreadDetailsPrRow({
       }
     >
       {icon}
-      {part === "heading" ? (
-        <span className="flex min-w-0 flex-1 items-center gap-1">
-          <span className="shrink-0 tabular-nums">#{number}</span>
-          {typeof text === "string" ? (
-            <span className="truncate" dir={textDirection(text)}>
-              {text}
-            </span>
-          ) : (
-            text
-          )}
-        </span>
-      ) : (
-        <span className={cn("min-w-0 flex-1 truncate text-left", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-          {text}
-        </span>
-      )}
+      <span
+        className={cn(
+          "min-w-0 flex-1 text-left",
+          wrap
+            ? "line-clamp-2 wrap-anywhere whitespace-normal leading-4.5"
+            : cn("truncate", THREAD_DETAILS_PANEL_LABEL_CLASS),
+        )}
+        dir={wrap ? textDirection(text) : undefined}
+      >
+        {text}
+      </span>
     </SharedTooltipTrigger>
   );
 
+  const showChecks = detail !== null && checksRollup !== null && !conflicting && !detail.isDraft;
+
   return (
     <>
-      {stacked ? (
-        <div className="flex min-h-9 min-w-0 flex-wrap items-center justify-end gap-x-2 pe-1">
-          <div className="flex min-w-0 grow basis-36 flex-col">
-            {openRow(
-              title ||
-                (detailPending ? <Skeleton aria-hidden className="h-3 max-w-36 flex-1" /> : null),
-              "heading",
-            )}
+      {detail !== null && (showChecks || trailingAction !== null || watching) ? (
+        <div className="pb-1.5">
+          {openRow(detail.title, "row", true)}
+          <div className="flex h-5 min-w-0 items-center gap-0.5 ps-9 pe-2.5 text-xs text-muted-foreground pointer-coarse:h-8">
+            <span aria-hidden className="me-1 shrink-0 tabular-nums">
+              #{number}
+            </span>
             {showChecks && checksRollup !== null ? (
               <PullRequestChecksPopover
                 checksState={checksRollup}
                 checks={detail.checks}
-                variant="summary"
-                render={<ThreadDetailsControl part="checks" />}
+                variant="count"
+                render={
+                  <ThreadDetailsControl
+                    part="checks"
+                    tone={checksRollup === "failing" ? "destructive" : "default"}
+                  />
+                }
               />
-            ) : checksPending ? (
-              <div
-                aria-hidden
-                className="ms-7 flex h-5 min-w-0 items-center gap-1 ps-2 pe-1.5 pointer-coarse:h-8"
+            ) : null}
+            {watchControl("icon")}
+            <span className="flex-1" />
+            {trailingAction ? (
+              <SharedTooltipTrigger
+                render={
+                  <ThreadDetailsControl
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    part="meta"
+                    tone={trailingAction.destructive ? "destructive" : "primary"}
+                    disabled={actionPending || handoff !== null}
+                    aria-disabled={mergeBlockedReason !== null || undefined}
+                    aria-description={mergeBlockedReason ?? undefined}
+                    onClick={mergeBlockedReason === null ? trailingAction.onClick : undefined}
+                  />
+                }
+                label={mergeBlockedReason ?? trailingAction.tooltip}
               >
-                <Skeleton shape="pill" className="size-3.5 shrink-0" />
-                <Skeleton className="h-2.5 w-16 max-w-full" />
-              </div>
+                {trailingAction.pending ? trailingAction.pendingLabel : trailingAction.label}
+                {trailingAction.suffix}
+              </SharedTooltipTrigger>
             ) : null}
           </div>
-          {watchControl("icon")}
-          {trailingAction ? (
-            <SharedTooltipTrigger
-              render={
-                <ThreadDetailsControl
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  part="meta"
-                  tone={trailingAction.destructive ? "destructive" : "primary"}
-                  disabled={
-                    actionPending ||
-                    handoff !== null ||
-                    (handoffDisabled && (rowAction === "fix" || rowAction === "resolve"))
-                  }
-                  onClick={trailingAction.onClick}
-                />
-              }
-              label={trailingAction.tooltip}
-            >
-              {trailingAction.pending ? trailingAction.pendingLabel : trailingAction.label}
-              {trailingAction.suffix}
-            </SharedTooltipTrigger>
-          ) : null}
         </div>
       ) : watching ? (
         <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
@@ -661,8 +645,8 @@ export function ThreadDetailsPrRow({
       ) : (
         openRow(label, "row")
       )}
-      {rowAction === "merge" && mergeConfirmOpen !== null ? (
-        <AlertDialog open={mergeConfirmOpen} onOpenChange={(open) => setConfirmingMerge(open)}>
+      {rowAction === "merge" ? (
+        <AlertDialog open={confirmingMerge} onOpenChange={(open) => setConfirmingMerge(open)}>
           <AlertDialogPopup>
             <AlertDialogHeader>
               <AlertDialogTitle>

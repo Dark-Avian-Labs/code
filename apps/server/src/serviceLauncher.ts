@@ -5,6 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
@@ -29,12 +30,9 @@ import {
   disabledServiceTask,
   encodeServiceTask,
   parseServiceState,
-  renderSystemdServiceUnit,
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf,
-  serviceUnitEnvironmentValueOf,
   serviceUnitLogPathOf,
-  serviceUnitProgramOf,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_LOCK_FILE,
   SERVICE_SERVING_LOCK_FILE,
@@ -71,11 +69,7 @@ const LOCK_RETRY_MS = 500;
 const LOCK_ATTEMPTS = 240;
 // Match contracts' SERVER_EXIT_CODE_STATE_DIR_OWNED without depending on Effect.
 const STATE_DIR_OWNED_EXIT_CODE = 78;
-const STATE_DIR_OWNER_POLL_MS = 1_000;
-// A relaunching desktop app frees the home for a few seconds; leave it that gap.
-const STATE_DIR_FREE_PROBES = 30;
-const STATE_DIR_OWNED_MESSAGE =
-  "[service-launcher] Another DAL Code server owns this T3 home. This service starts again once it stops.\n";
+const STATE_DIR_OWNER_POLL_MS = 30_000;
 
 type TerminalStatus = "committed" | "rolled-back" | "failed";
 type ChildRole = "active" | "trial";
@@ -295,26 +289,6 @@ function repointServiceUnit(contents: string, version: string): string {
 }
 
 /**
- * A systemd unit started at `version`, re-rendered from this runtime's template so directives
- * a newer template dropped do not outlive the update. Other units are returned unchanged.
- */
-function rerenderSystemdUnit(contents: string, version: string): string {
-  if (SERVICE_UNIT_PROGRAMS[0].exec(contents)?.[2] !== version) return contents;
-  if (!/^ExecStart=\S.* __service-launcher$/m.test(contents)) return contents;
-  const program = serviceUnitProgramOf(contents);
-  const baseDir = serviceUnitBaseDirOf(contents);
-  const logPath = serviceUnitLogPathOf(contents);
-  if (program === undefined || baseDir === undefined || logPath === undefined) return contents;
-  const installBinDir = serviceUnitEnvironmentValueOf(contents, "T3CODE_INSTALL_BIN_DIR");
-  return renderSystemdServiceUnit({
-    program: [program, "__service-launcher"],
-    baseDir,
-    logPath,
-    ...(installBinDir === undefined ? {} : { installBinDir }),
-  });
-}
-
-/**
  * A launch agent's contents with its program on the fixed launcher copy, or `undefined` for
  * any other unit. TCC keys the agent's privacy grants to that path, so a versioned program
  * moves there once instead of changing with every update.
@@ -450,7 +424,10 @@ async function copyDatabaseFile(
   source: string,
   destination: string,
   signal?: AbortSignal,
-  fallback: (source: string, destination: string) => Promise<void> = NodeFSP.copyFile,
+  fallback: (source: string, destination: string, signal?: AbortSignal) => Promise<void> = (
+    source,
+    destination,
+  ) => NodeFSP.copyFile(source, destination),
 ): Promise<void> {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
@@ -466,10 +443,11 @@ async function copyDatabaseFile(
         : undefined;
   if (args !== undefined && (await runCp(args, signal))) return;
   signal?.throwIfAborted();
-  await fallback(source, destination);
+  await fallback(source, destination, signal);
 }
 
 const GIB = 1024 ** 3;
+const COPY_CHUNK_BYTES = 4 * 1024 ** 2;
 // Cloned backups still need headroom for trial writes and migrations to diverge.
 const CLONED_BACKUP_MIN_HEADROOM_BYTES = GIB;
 const CLONED_BACKUP_HEADROOM_FRACTION = 0.1;
@@ -628,6 +606,7 @@ async function readCloneMetadataSpace(
 export interface BackupSpaceProbe {
   readonly readFreeBytes: (directory: string) => Promise<number>;
   readonly canClone: (dbPath: string, backupRoot: string) => Promise<boolean>;
+  readonly cloneBlocksReads: (dbPath: string) => Promise<boolean>;
   /** Undefined when the filesystem keeps no separate metadata space the check can read. */
   readonly readCloneMetadataSpace: (
     dbPath: string,
@@ -641,6 +620,7 @@ const filesystemBackupSpaceProbe: BackupSpaceProbe = {
     return stats.bavail * stats.bsize;
   },
   canClone: backupCanClone,
+  cloneBlocksReads,
   readCloneMetadataSpace: (dbPath, backupRoot) =>
     readCloneMetadataSpace(dbPath, backupRoot).catch(() => undefined),
 };
@@ -654,6 +634,24 @@ async function removeAbandonedBackupCopies(backupRoot: string): Promise<void> {
       () => undefined,
     );
   }
+}
+
+// The Linux 6.x minor version, by filesystem magic, from which reads of a file run during a clone of
+// it. Before it, XFS holds the file's I/O lock exclusively (fixed in 6.7) and btrfs locks the source
+// range (fixed in 6.10) through the clone, so every read waits for all of it. Kernels with the fix
+// backported (XFS on 6.1.128, RHEL 9) look the same.
+const CLONE_READS_FIXED_IN_MINOR = new Map([
+  [0x58465342, 7], // XFS
+  [0x9123683e, 10], // btrfs
+]);
+
+async function cloneBlocksReads(dbPath: string): Promise<boolean> {
+  const fixedIn = CLONE_READS_FIXED_IN_MINOR.get((await NodeFSP.statfs(dbPath)).type);
+  if (fixedIn === undefined) return false;
+  const [major = 0, minor = 0] = NodeOS.release()
+    .split(".")
+    .map((part) => Number.parseInt(part));
+  return major < 6 || (major === 6 && minor < fixedIn);
 }
 
 /** Check before stopping the server so full disks refuse updates without an outage. */
@@ -697,26 +695,63 @@ export async function databaseBackupBlocker(
   return `Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`;
 }
 
-// A child-process copy: closing any descriptor this process opens on the database drops the snapshot's POSIX locks.
-async function copyWithoutOpening(source: string, destination: string): Promise<void> {
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
-  if (process.platform === "win32") return NodeFSP.copyFile(source, destination);
-  if (!(await runCp([source, destination]))) throw new Error(`cp ${source} failed.`);
+// fs.copyFile cannot be cancelled. Both files are closed before this rejects, as Windows cannot
+// remove a directory while a file in it is open.
+async function copyInChunks(
+  source: string,
+  destination: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await using input = await NodeFSP.open(source, "r");
+  await using output = await NodeFSP.open(destination, "w");
+  const buffer = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+  while (true) {
+    signal?.throwIfAborted();
+    const { bytesRead } = await input.read(buffer, 0, buffer.length);
+    if (bytesRead === 0) return;
+    await output.writeFile(buffer.subarray(0, bytesRead));
+  }
 }
 
-// Copies the main file while the server runs; an open read transaction stops SQLite resetting the WAL,
-// which `finish` copies after the stop and which overrides any page the copy caught mid-checkpoint.
-// Leave out `-shm`: its backfill count could make SQLite trust pages from a partial checkpoint.
+// A child-process copy: closing any descriptor this process opens on the database drops the snapshot's POSIX locks.
+async function copyWithoutOpening(
+  source: string,
+  destination: string,
+  signal?: AbortSignal,
+  cpFlags: ReadonlyArray<string> = [],
+): Promise<void> {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
+  if (process.platform === "win32") return copyInChunks(source, destination, signal);
+  if (!(await runCp([...cpFlags, source, destination], signal))) {
+    throw new Error(`cp ${[...cpFlags, source].join(" ")} failed.`);
+  }
+}
+
+// Copies or reflinks the main file while the server runs; an open read transaction stops SQLite
+// resetting the WAL, which `finish` copies after the stop and which overrides any page the copy
+// caught mid-checkpoint. Leave out `-shm`: its backfill count could make SQLite trust pages from a
+// partial checkpoint.
 async function startOnlineDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
+  signal: AbortSignal,
+  log: (line: string) => void,
   probe: Partial<BackupSpaceProbe> = {},
 ): Promise<(() => Promise<void>) | undefined> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (await pathExists(backupDir)) return undefined;
-  const { canClone } = { ...filesystemBackupSpaceProbe, ...probe };
-  if (await canClone(pending.dbPath, NodePath.dirname(backupDir)).catch(() => true))
+  const { canClone, cloneBlocksReads } = { ...filesystemBackupSpaceProbe, ...probe };
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
+  const platform = process.platform;
+  let clone: boolean;
+  try {
+    clone = await canClone(pending.dbPath, NodePath.dirname(backupDir));
+    // macOS `cp -c` clones a file in one step, so the offline backup clones it after the stop.
+    if (clone && (platform !== "linux" || (await cloneBlocksReads(pending.dbPath))))
+      return undefined;
+  } catch {
     return undefined;
+  }
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
 
@@ -741,7 +776,9 @@ async function startOnlineDatabaseBackup(
     NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   const fallBack = async (cause: unknown) => {
     await discardStaging();
-    process.stderr.write(
+    // A stop aborts the copy; the offline backup then sees the abort and leaves the update pending.
+    if (signal.aborted) return undefined;
+    log(
       `[service-launcher] Copying the database while the server runs failed; backing it up offline: ${cause instanceof Error ? cause.message : String(cause)}\n`,
     );
     return undefined;
@@ -750,7 +787,7 @@ async function startOnlineDatabaseBackup(
   // SQLite keeps -wal beside the resolved file, not beside a symlink to it.
   let dbPath = pending.dbPath;
   const mainCopy = databaseBackupFile(stagingDir, "");
-  let originalSize: number;
+  let snapshotSize: number;
   const release = () => {
     try {
       snapshot?.close();
@@ -766,9 +803,23 @@ async function startOnlineDatabaseBackup(
     if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
     snapshot.exec("BEGIN");
     snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
-    originalSize = (await NodeFSP.stat(dbPath)).size;
-    await copyWithoutOpening(dbPath, mainCopy);
+    const startedAt = performance.now();
+    log(
+      "[service-launcher] Backing up the database before the update. The server keeps running until the copy finishes.\n",
+    );
+    if (clone) await checkpointUpToSnapshot(NodeSqlite.DatabaseSync, dbPath, signal);
+    // A checkpoint mid-copy can truncate the file to the snapshot's page count when a vacuum shrank it.
+    const pages = snapshot
+      .prepare("SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size")
+      .get();
+    snapshotSize = Math.min((await NodeFSP.stat(dbPath)).size, Number(pages?.bytes));
+    // The space check only covers a clone, so a failed one must not become a full copy here.
+    await copyWithoutOpening(dbPath, mainCopy, signal, clone ? ["--reflink=always"] : []);
     await syncFile(mainCopy);
+    signal.throwIfAborted();
+    log(
+      `[service-launcher] Copied the database in ${((performance.now() - startedAt) / 1000).toFixed(1)}s. Stopping the server to finish the update.\n`,
+    );
   } catch (cause) {
     release();
     return fallBack(cause);
@@ -779,11 +830,11 @@ async function startOnlineDatabaseBackup(
       if (!(await pathExists(wal)))
         throw new Error("the WAL disappeared while the snapshot was open.");
       const walCopy = databaseBackupFile(stagingDir, "-wal");
-      await copyWithoutOpening(wal, walCopy);
+      await copyWithoutOpening(wal, walCopy, signal);
       await syncFile(walCopy);
       release();
       // The WAL can supply both page one and the latest event even if older pages are missing.
-      if ((await NodeFSP.stat(mainCopy)).size < originalSize) {
+      if ((await NodeFSP.stat(mainCopy)).size < snapshotSize) {
         throw new Error("The database copy is shorter than the original.");
       }
       const live = databaseHead(dbPath);
@@ -805,6 +856,34 @@ async function startOnlineDatabaseBackup(
       await fallBack(cause);
     }
   };
+}
+
+// No checkpoint can pass the held snapshot, so once one reaches it none writes the main file
+// mid-copy: on XFS one waiting behind the reflink stalls every reader. Best effort, as the WAL
+// overrides pages. A second connection, as SQLite won't checkpoint in a read transaction; closing it
+// while the snapshot is open is safe because SQLite keeps the descriptor for the snapshot's locks.
+async function checkpointUpToSnapshot(
+  DatabaseSync: typeof import("node:sqlite").DatabaseSync,
+  dbPath: string,
+  signal: AbortSignal,
+): Promise<void> {
+  let db: InstanceType<typeof DatabaseSync> | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { timeout: 5_000 });
+    const checkpoint = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
+    // A reader on an older snapshot or a concurrent checkpoint can stop one short. Under steady
+    // writes, frames past the snapshot keep it from ever reporting done, so it runs all attempts.
+    for (let attempt = 0; attempt < 10 && !signal.aborted; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 100));
+      const result = checkpoint.get();
+      if (result?.busy === 0 && result.log === result.checkpointed) return;
+    }
+  } catch {
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
 }
 
 // A read transaction stops another process (a `t3` CLI command) closing the database from
@@ -978,6 +1057,36 @@ async function applyStagedWal(staged: string): Promise<void> {
   }
 }
 
+const allocatedBytes = ({ size, blocks }: NodeFS.Stats) => Math.min(size, blocks * 512);
+
+function isOutOfSpace(error: unknown): boolean {
+  const { code, errcode } = error as { readonly code?: unknown; readonly errcode?: unknown };
+  // SQLite reports a full disk as SQLITE_FULL; extended codes keep the primary code in the low byte.
+  return (
+    code === "ENOSPC" ||
+    code === "EDQUOT" ||
+    (typeof errcode === "number" && (errcode & 0xff) === 13)
+  );
+}
+
+// Each retry would otherwise fill the disk before failing. Allocated sizes are a lower bound, so
+// this does not refuse a copy that fits on a filesystem that compresses.
+async function assertRoomToRestore(
+  mainBackup: string,
+  mainTarget: string,
+  reclaimed = 0,
+): Promise<void> {
+  const { canClone, readFreeBytes } = filesystemBackupSpaceProbe;
+  const directory = NodePath.dirname(mainTarget);
+  const files = await statDatabaseFiles(mainBackup);
+  const needed = files.reduce((total, file) => total + allocatedBytes(file), 0) - reclaimed;
+  const free = await readFreeBytes(directory);
+  if (free >= needed || (await canClone(mainBackup, directory).catch(() => true))) return;
+  throw Object.assign(new Error(`${needed} bytes needed, ${free} bytes available`), {
+    code: "ENOSPC",
+  });
+}
+
 // Copying over files another process holds lets it write stale pages into the restore. Under
 // SQLite's lock no such process exists, so copy in place. Otherwise rename new files into place:
 // the holder keeps the old inodes, and SQLite skips its close-time checkpoint and WAL delete
@@ -1021,6 +1130,12 @@ async function restoreDatabaseBackup(
     };
     try {
       await removeSidecars();
+      const replaced = await NodeFSP.stat(mainTarget).catch(() => undefined);
+      await assertRoomToRestore(
+        mainBackup,
+        mainTarget,
+        replaced === undefined ? 0 : allocatedBytes(replaced),
+      );
       if (lock === undefined) {
         // SQLite could not take a lock (not a database, a full disk), and nothing shows another
         // process: copy in place as before. The rename below needs room for a second copy.
@@ -1044,6 +1159,7 @@ async function restoreDatabaseBackup(
     return;
   }
 
+  await assertRoomToRestore(mainBackup, mainTarget);
   // Match the live file's mode and btrfs No_COW flag, which a copy in place keeps.
   const { mode } = await NodeFSP.stat(mainTarget);
   await NodeFSP.writeFile(staged, "", { flag: "wx", mode: mode & 0o777 });
@@ -1626,8 +1742,13 @@ export class Launcher {
   async #deferForDiskSpace(retry: () => Promise<void>): Promise<boolean> {
     const reason = await this.#serviceStartDiskSpaceBlocker();
     if (reason === undefined) return false;
-    // A stop during the probe must not arm a retry that outlives it.
-    if (this.#stopRequested) return true;
+    this.#waitForDiskSpace(reason, retry);
+    return true;
+  }
+
+  #waitForDiskSpace(reason: string, retry: () => Promise<void>): void {
+    // A stop during the probe or the restore must not arm a retry that outlives it.
+    if (this.#stopRequested) return;
     this.#clearTimer();
     this.#releaseServing();
     this.#log(`[service-launcher] ${reason} Waiting for free space before retrying.\n`);
@@ -1642,7 +1763,6 @@ export class Launcher {
         }),
       DISK_SPACE_RETRY_MS,
     );
-    return true;
   }
 
   async #selectState(next: ServiceState, requestedAt?: number): Promise<void> {
@@ -1784,6 +1904,7 @@ export class Launcher {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
       childVersion: version,
       ...(update === undefined ? {} : { update }),
+      waitsForMigrations: true,
     };
     const spawnArguments = runtimeSpawnArguments(paths);
     const appendStdout = this.#output === undefined && isRegularFile(1);
@@ -1949,6 +2070,8 @@ export class Launcher {
     const finishOnlineBackup = await startOnlineDatabaseBackup(
       this.#baseDir,
       pending,
+      this.#stopSignal.signal,
+      (line) => this.#log(line),
       this.#backupSpaceProbe,
     ).catch(() => undefined);
     this.#child = null;
@@ -2020,8 +2143,7 @@ export class Launcher {
         }
         const launchAgent = launcherCopyServiceUnit(contents, version);
         if (launchAgent !== undefined) await refreshServiceLauncher(this.#baseDir, version);
-        const repointed =
-          launchAgent ?? rerenderSystemdUnit(repointServiceUnit(contents, version), version);
+        const repointed = launchAgent ?? repointServiceUnit(contents, version);
         if (repointed !== contents) {
           await replaceFileDurably(
             unit.path,
@@ -2111,7 +2233,9 @@ export class Launcher {
       }
     }
     this.#releaseServing();
-    this.#log(STATE_DIR_OWNED_MESSAGE);
+    this.#log(
+      "[service-launcher] Another DAL Code server owns this T3 home. This service starts again once it stops.\n",
+    );
     this.#stateDirFreeProbes = 0;
     // The interval also keeps Node alive: signal listeners alone do not.
     this.#timer = setInterval(
@@ -2129,25 +2253,12 @@ export class Launcher {
     const owned = await stateDirOwned(this.#baseDir);
     // A stop during the probe clears the timer.
     if (this.#timer === undefined) return;
-    if (owned) {
-      if (this.#stateDirFreeProbes > 0) {
-        this.#releaseServing();
-        this.#log(STATE_DIR_OWNED_MESSAGE);
-      }
-      this.#stateDirFreeProbes = 0;
-      return;
-    }
-    // Claim the home at once so a reconnecting SSH launch waits for this server instead of
-    // starting its own in the gap.
-    await this.#claimServing();
-    if (this.#timer === undefined) return;
-    if (this.#stateDirFreeProbes++ === 0) {
-      this.#log(
-        "[service-launcher] The T3 home is free again. Starting the server once it stays free.\n",
-      );
-    }
-    if (this.#stateDirFreeProbes < STATE_DIR_FREE_PROBES) return;
+    // A relaunching desktop app frees the home for a few seconds; leave it that gap.
+    this.#stateDirFreeProbes = owned ? 0 : this.#stateDirFreeProbes + 1;
+    if (this.#stateDirFreeProbes < 2) return;
     this.#clearTimer();
+    await this.#claimServing();
+    this.#log("[service-launcher] The T3 home is free again. Starting the server.\n");
     const update = this.#state.update;
     if (update?.status === "pending") await this.#startTrial(update);
     else await this.#startChild(this.#state.activeVersion, "active", update);
@@ -2184,9 +2295,18 @@ export class Launcher {
     await stagedRestorePath(pending)
       .then(removeStagedRestore)
       .catch(() => undefined);
-    if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+    const retry = () => this.#returnToPrevious(pending, status, reason);
+    if (await this.#deferForDiskSpace(retry)) return;
+    try {
+      await restoreDatabaseBackup(this.#baseDir, pending);
+    } catch (error) {
+      if (!isOutOfSpace(error)) throw error;
+      this.#waitForDiskSpace(
+        `No room to restore the database after a failed update: ${error instanceof Error ? error.message : String(error)}.`,
+        retry,
+      );
       return;
-    await restoreDatabaseBackup(this.#baseDir, pending);
+    }
     const outcome = terminalUpdate({ pending, status, reason });
     const next: ServiceState = {
       ...this.#state,

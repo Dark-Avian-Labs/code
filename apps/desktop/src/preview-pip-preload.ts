@@ -1,4 +1,4 @@
-import type { DesktopPreviewRecordingFrame } from "@t3tools/contracts";
+import type { DesktopPreviewRecordingFrame } from "@t3tools/contracts/ipc";
 import { contextBridge, ipcRenderer } from "electron";
 
 import {

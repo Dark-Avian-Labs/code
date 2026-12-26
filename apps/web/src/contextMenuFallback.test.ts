@@ -193,10 +193,10 @@ beforeEach(() => {
     innerHeight: 800,
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
-    requestAnimationFrame: (callback: (time: number) => void) => {
-      callback(0);
-      return 0;
-    },
+  });
+  vi.stubGlobal("requestAnimationFrame", (callback: (time: number) => void) => {
+    callback(0);
+    return 0;
   });
   vi.stubGlobal(
     "MouseEvent",
@@ -223,10 +223,10 @@ afterEach(() => {
 describe("showContextMenuFallback", () => {
   it("ignores a click from the gesture that opened the menu", async () => {
     let enablePointerSelection: ((time: number) => void) | undefined;
-    window.requestAnimationFrame = (callback) => {
+    vi.stubGlobal("requestAnimationFrame", (callback: (time: number) => void) => {
       enablePointerSelection = callback;
       return 0;
-    };
+    });
 
     const selectionPromise = showContextMenuFallback([{ id: "rename", label: "Rename" }]);
     const renameButton = findButton("Rename");

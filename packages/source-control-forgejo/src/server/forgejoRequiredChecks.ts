@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import type { PullRequestCheck } from "@t3tools/contracts";
+import type { PullRequestCheck } from "@t3tools/contracts/pullRequest";
 
 // The branch endpoint reports the governing protection rule with repository read access.
 export const ForgejoBranchStatusChecks = Schema.Struct({
@@ -189,7 +189,6 @@ export function markRequiredForgejoChecks(
             description: null,
             url: null,
             required: true,
-            unreported: true,
           } as const,
         ],
   );

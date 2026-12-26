@@ -3,12 +3,12 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import {
-  EnvironmentTheme,
   EnvironmentThemeFile,
   EnvironmentThemeId,
   environmentThemeFileHasColors,
   THEME_CSS_MAX_LENGTH,
-} from "@t3tools/contracts";
+  type EnvironmentTheme,
+} from "@t3tools/contracts/server";
 import { UNPUBLISHABLE_THEME_IDS } from "@t3tools/shared/themePalettes";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

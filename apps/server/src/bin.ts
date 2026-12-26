@@ -6,11 +6,10 @@ import * as NodeURL from "node:url";
 
 import { isEntrypoint } from "./entrypoint.ts";
 
-// Packaged builds embed the CLI and the service launcher as raw assets, outside the bootstrap's
-// module graph, so `__process-launcher` loads neither of them nor the built-ins they import.
-let embeddedUrl: string | undefined;
-function registerEmbeddedModules(): string {
-  if (embeddedUrl !== undefined) return embeddedUrl;
+// Loads the CLI outside the launcher's module graph. Packaged builds embed it as a raw asset.
+async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
+  if (!NodeSea.isSea()) return import("./binMain.ts");
+
   // Keep the executable's module URL so the CLI finds the web client and native packages beside it.
   const require = NodeModule.createRequire(import.meta.url);
   // require() resolves links in the executable path, such as a Windows junction.
@@ -41,24 +40,7 @@ function registerEmbeddedModules(): string {
       };
     },
   });
-  embeddedUrl = cliUrl;
-  return cliUrl;
-}
-
-async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
-  if (!NodeSea.isSea()) return import("./binMain.ts");
-  registerEmbeddedModules();
-  return NodeModule.createRequire(import.meta.url)(
-    process.execPath,
-  ) as typeof import("./binMain.ts");
-}
-
-async function loadServiceLauncher(): Promise<typeof import("./cli/serviceLauncher.ts")> {
-  if (!NodeSea.isSea()) return import("./cli/serviceLauncher.ts");
-  // Resolved from the executable, which the hooks treat as one of the embedded modules.
-  return NodeModule.createRequire(registerEmbeddedModules())(
-    "./serviceLauncher.mjs",
-  ) as typeof import("./cli/serviceLauncher.ts");
+  return require(process.execPath) as typeof import("./binMain.ts");
 }
 
 function ignoreOutputError(): void {}
@@ -89,7 +71,7 @@ if (
   // A service unit passes nothing, or on Windows the launcher's own flags; help and anything
   // else go through the full CLI.
   const launcher =
-    process.argv[2] === "__service-launcher" ? await loadServiceLauncher() : undefined;
+    process.argv[2] === "__service-launcher" ? await import("./cli/serviceLauncher.ts") : undefined;
   const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));
   if (launcher !== undefined && launcherOptions !== undefined) {
     await launcher.runServiceLauncherCli(launcherOptions);

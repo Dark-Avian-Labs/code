@@ -165,51 +165,6 @@ function renderedCodeBlock(lines: ReadonlyArray<string>): FakeElement {
 }
 
 describe("serializeRenderedMarkdownFragment", () => {
-  it.each([
-    ["OL", [["a", "b"], ["c"], ["d"]]],
-    ["UL", [["a"], ["b"]]],
-  ] as const)("keeps adjacent %s lists separate when copied", (tagName, groups) => {
-    const container = new FakeElement("DIV");
-    for (const group of groups) {
-      const list = new FakeElement(tagName).append(
-        ...group.map((text) => new FakeElement("LI").append(new FakeText(text))),
-      );
-      container.append(list, new FakeText("\n"));
-    }
-
-    const copied = serializeRenderedMarkdownFragment(asNode(container));
-    const lists = elementsOf(markdownTree(copied, { singleTilde: false }));
-    expect(
-      lists.map((list) => ({
-        tag: list.tagName,
-        start: list.properties.start,
-        items: elementsOf(list).map((item) => item.children.map(inline)),
-      })),
-    ).toEqual(
-      groups.map((group) => ({
-        tag: tagName.toLowerCase(),
-        start: undefined,
-        items: group.map((text) => [["text", text]]),
-      })),
-    );
-  });
-
-  it.each([
-    ["empty list", () => new FakeElement("OL"), "\n\n1) b"],
-    [
-      "screen-reader-only element",
-      () => new FakeElement("SPAN", ["sr-only"]).append(new FakeText("Hidden")),
-      "\n\n1) b",
-    ],
-    ["text", () => new FakeText("Between\n\n"), "\n\nBetween\n\n1. b"],
-  ] as const)("uses the correct list delimiter after %s", (_label, separator, tail) => {
-    const list = (text: string) =>
-      new FakeElement("OL").append(new FakeElement("LI").append(new FakeText(text)));
-    const container = new FakeElement("DIV").append(list("a"), separator(), list("b"));
-
-    expect(serializeRenderedMarkdownFragment(asNode(container))).toBe(`1. a${tail}`);
-  });
-
   beforeEach(() => {
     vi.stubGlobal("Node", { TEXT_NODE, ELEMENT_NODE });
   });
@@ -348,14 +303,18 @@ describe("serializeRenderedMarkdownFragment", () => {
       sup("9"),
       new FakeText(" and 10"),
       sup("-6"),
+      new FakeText(" or 10"),
+      sup("6 "),
+      new FakeText("rows"),
     );
-    const expected = "109 vs 10⁹ and 10⁻⁶";
+    const expected = "109 vs 10⁹ and 10⁻⁶ or 10⁶ rows";
     const copied = serializeRenderedMarkdownFragment(asNode(value));
     expect(textOf(readUserBack(copied))).toBe(expected);
     const table = renderedTable([new FakeText("Values")], [value]);
     expect(serializeTableElementToMarkdown(table as unknown as Element)).toBe(
       `| Values |\n| --- |\n| ${expected} |`,
     );
+    expect(serializeTableElementToCsv(table as unknown as Element)).toBe(`Values\n${expected}`);
   });
 
   it("keeps numeric subscripts distinct from ordinary digits when pasted back", () => {
@@ -363,16 +322,19 @@ describe("serializeRenderedMarkdownFragment", () => {
     const value = new FakeElement("SPAN").append(
       new FakeText("log"),
       sub("2"),
+      new FakeText("16; log"),
+      sub("2 "),
       new FakeText("16 and a"),
       sub("-1"),
     );
-    const expected = "log₂16 and a₋₁";
+    const expected = "log₂16; log₂ 16 and a₋₁";
     const copied = serializeRenderedMarkdownFragment(asNode(value));
     expect(textOf(readUserBack(copied))).toBe(expected);
     const table = renderedTable([new FakeText("Values")], [value]);
     expect(serializeTableElementToMarkdown(table as unknown as Element)).toBe(
       `| Values |\n| --- |\n| ${expected} |`,
     );
+    expect(serializeTableElementToCsv(table as unknown as Element)).toBe(`Values\n${expected}`);
   });
 
   it("copies a bare web address as shown when its destination is the normalized spelling", () => {
@@ -556,6 +518,30 @@ describe("copying a table as CSV", () => {
     expect(serializeTableElementToHtml(table).includes(">passing</td>")).toBe(true);
     expect(serializeTableElementForChat(table).text.includes("\npassing\n")).toBe(true);
     expect(serializeTableElementToMarkdown(table).includes("![passing](status.svg)")).toBe(true);
+  });
+
+  it("keeps the labels of adjacent badge images apart", () => {
+    const badge = (alt: string, href: string) =>
+      new FakeElement("A", [], { href }).append(
+        new FakeElement("IMG", [], { src: `${alt}.svg`, alt, "data-markdown-copy": alt }),
+      );
+    const table = renderedTable(
+      [new FakeText("Status")],
+      [
+        new FakeElement("SPAN").append(
+          badge("build", "https://x/ci"),
+          badge("coverage", "https://x/cov"),
+          new FakeElement("IMG", [], { src: "e.svg", alt: "" }),
+          new FakeElement("IMG", [], { src: "l.svg", alt: "license" }),
+        ),
+      ],
+    ) as unknown as Element;
+
+    expect(serializeTableElementToCsv(table)).toBe("Status\nbuild coverage license");
+    expect(serializeTableElementToHtml(table).includes(">build coverage license</td>")).toBe(true);
+    expect(serializeTableElementForChat(table).text.includes("\nbuild coverage license\n")).toBe(
+      true,
+    );
   });
 
   it("keeps a footnote number apart from the value it annotates", () => {

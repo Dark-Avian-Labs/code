@@ -6,14 +6,10 @@ import * as Tracer from "effect/Tracer";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  CommandId,
-  type Project,
-  ProjectId,
-  type ProjectTrackedFolder,
-  ProviderInstanceId,
-  ServerSettingsError,
-} from "@t3tools/contracts";
+import { CommandId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { Project, ProjectTrackedFolder } from "@t3tools/contracts/project";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerSettingsError } from "@t3tools/contracts/settings";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -23,9 +19,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
@@ -37,7 +34,6 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
@@ -537,36 +533,6 @@ it.layer(layerTest)("ProjectService", (it) => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("resolves repositories only for registered tracked folders", () =>
-    Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      const fileSystem = yield* FileSystem.FileSystem;
-      const work = yield* fileSystem.realPath(
-        yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-tracked-repos-" }),
-      );
-      yield* fileSystem.makeDirectory(`${work}/home`);
-      yield* fileSystem.makeDirectory(`${work}/docs`);
-      yield* service.create({
-        commandId: CommandId.make("command:tracked-repos:create"),
-        projectId: ProjectId.make("project:tracked-repos"),
-        title: "Tracked repos",
-        workspaceRoot: `${work}/home`,
-        trackedFolders: [{ path: `${work}/docs`, name: "docs" }],
-      });
-
-      const identities = yield* service.listTrackedRepositories([
-        `${work}/docs`,
-        `${work}/docs`,
-        `${work}/home`,
-        "/etc",
-      ]);
-      assert.deepEqual(
-        identities.map((identity) => identity.rootPath),
-        [`${work}/docs`],
-      );
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
   it.effect("a finished clone opens at its subfolder when the checkout has it", () =>
     Effect.gen(function* () {
       const service = yield* ProjectService.ProjectService;
@@ -932,6 +898,47 @@ it.effect("keeps project snapshots available when optional metadata enrichment f
   }),
 );
 
+it.effect("repairs a project whose folder is on a disconnected drive, not one it cannot read", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const root = "/work/mapped-drive";
+    let failure: "Unknown" | "PermissionDenied" = "PermissionDenied";
+    const service = yield* ProjectService.make.pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fileSystem,
+        stat: (path) =>
+          path === root
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: failure,
+                  module: "FileSystem",
+                  method: "stat",
+                  pathOrDescriptor: path,
+                }),
+              )
+            : fileSystem.stat(path),
+      }),
+    );
+    const projectId = ProjectId.make("project:mapped-drive");
+    yield* service.create({
+      commandId: CommandId.make("command:mapped-drive:create"),
+      projectId,
+      title: "Mapped drive",
+      workspaceRoot: root,
+    });
+    const repair = (attempt: string) =>
+      service.update({
+        commandId: CommandId.make(`command:mapped-drive:${attempt}`),
+        projectId,
+        workspaceRoot: "/work/local",
+        expectedMissingWorkspaceRoot: root,
+      });
+    assert.equal((yield* repair("denied").pipe(Effect.flip))._tag, "ProjectInvalidError");
+    failure = "Unknown";
+    assert.equal((yield* repair("disconnected")).workspaceRoot, "/work/local");
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 it.effect("serializes two projects claiming the same workspace root", () =>
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
@@ -1142,42 +1149,4 @@ it.effect(
       });
       assert.equal(yield* service.topologyRevision, 3);
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
-);
-
-it.effect("finds the project that holds a linked worktree's repository", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const processRunner = yield* ProcessRunner.ProcessRunner;
-    const fixture = yield* fileSystem.realPath(
-      yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-linked-worktree-" }),
-    );
-    const git = (cwd: string, ...args: ReadonlyArray<string>) =>
-      processRunner.run({
-        command: "git",
-        args: ["-C", cwd, "-c", "user.email=t@t", "-c", "user.name=t", ...args],
-      });
-    const repo = `${fixture}/app`;
-    const worktree = `${fixture}/app-feature`;
-    yield* fileSystem.makeDirectory(`${repo}/packages`, { recursive: true });
-    yield* git(repo, "init", "-b", "main");
-    yield* git(repo, "commit", "--allow-empty", "-m", "init");
-    yield* git(repo, "worktree", "add", "-b", "feature", worktree);
-
-    yield* Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      assert.isTrue(Option.isNone(yield* service.linkedWorktreeOwner(worktree)));
-      const project = yield* service.create({
-        commandId: CommandId.make("command:linked-worktree:repo"),
-        projectId: ProjectId.make("project:linked-worktree:repo"),
-        title: "App",
-        workspaceRoot: repo,
-      });
-      assert.equal(Option.getOrThrow(yield* service.linkedWorktreeOwner(worktree)).id, project.id);
-      assert.isTrue(Option.isNone(yield* service.linkedWorktreeOwner(repo)));
-      assert.isTrue(Option.isNone(yield* service.linkedWorktreeOwner(`${repo}/packages`)));
-    }).pipe(Effect.provide(layerTest));
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer))),
-  ),
 );

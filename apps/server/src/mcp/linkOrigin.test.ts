@@ -8,19 +8,20 @@ import {
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2Run,
-  type OrchestratorMcpThreadListResult,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   RunId,
   RuntimeRequestId,
   ThreadId,
-  type ThreadGroup,
   TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2Run,
+  type ThreadGroup,
   withMessageSenderNote,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestratorMcpThreadListResult } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeSubagentChildThread } from "@t3tools/provider-core/server/subagentProjection";
 import * as Context from "effect/Context";
@@ -31,7 +32,8 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -239,12 +241,13 @@ const call = (
     Effect.provideService(McpSchema.McpServerClient, mcpClient),
   );
 
-const failureCode = (result: McpSchema.CallToolResult) => {
+const failureOf = (result: McpSchema.CallToolResult) => {
   const text = result.content[0];
   return result.isError === true && text?.type === "text"
-    ? (JSON.parse(text.text) as { code: string }).code
+    ? (JSON.parse(text.text) as { code: string; message: string })
     : undefined;
 };
+const failureCode = (result: McpSchema.CallToolResult) => failureOf(result)?.code;
 
 const launch = (
   scope: McpInvocationContext.McpInvocationScope,
@@ -315,6 +318,15 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         threadId: id,
       });
       assert.deepEqual(yield* lookup(laptop), []);
+
+      const missing = (threadId: string) =>
+        call(laptop, "t3_thread_read", { threadId }).pipe(
+          Effect.map((result) => failureOf(result)?.message),
+        );
+      assert.equal(yield* missing(id), `Thread ${id} was not found.`);
+      // Handoff sources of every version match this exact text to release a move that never landed.
+      const imported = "thread:import:0123456789abcdef0123456789abcdef";
+      assert.equal(yield* missing(imported), `Thread ${imported} is no longer available.`);
     }),
   );
 
@@ -405,7 +417,11 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         message: "Do the work.",
       });
       const threads = yield* ThreadManagement.ThreadManagementService;
-      const [first] = (yield* threads.getThreadProjection(task)).messages;
+      const delegated = yield* threads.getThreadProjection(task);
+      assert.isUndefined(delegated.thread.launchedFrom);
+      const launched = yield* launch(delegating, "Launched on its own");
+      assert.deepEqual((yield* threads.getThreadProjection(launched)).thread.launchedFrom, sender);
+      const [first] = delegated.messages;
       assert.isDefined(first);
       assert.equal(
         withMessageSenderNote(first!, first!.text),
@@ -551,7 +567,10 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       assert.equal(yield* groupOf(ungrouped), null);
       assert.equal(yield* groupOf(parent), null);
       let commands = 0;
-      const setGroup = (threadId: ThreadId, group: ThreadGroup | null) =>
+      const setGroup = (
+        threadId: ThreadId,
+        group: { readonly id: string; readonly name: string } | null,
+      ) =>
         orchestrator.dispatch({
           type: "thread.group.set",
           commandId: CommandId.make(`groups-test:${commands++}`),
@@ -566,8 +585,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       const group = yield* groupOf(parent);
       assert.equal(group?.name, "Ship the importer");
       assert.deepEqual(yield* groupOf(first), group);
-      const second = yield* launch(agent(true), "Second worker");
-      assert.deepEqual(yield* groupOf(second), group);
+      assert.deepEqual(yield* groupOf(yield* launch(agent(true), "Second worker")), group);
       assert.deepEqual((yield* listed(agent(true))).group, group);
 
       // A retry groups nothing: not a thread launched while off, nor one the user took out.
@@ -589,49 +607,30 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       });
       assert.deepEqual(yield* groupOf(parent), { id: moved.id, name: "Shipped", icon });
 
-      // A parent taken out of its launch group stays out. Its next threads join the ones it left,
-      // under the group's current name and icon, and no second group appears.
-      const renamed = { id: group!.id, name: "Importer workers", icon };
+      // An ungrouped parent joins a new group with its next launch. Earlier ones stay put.
       yield* setGroup(parent, null);
-      yield* setGroup(first, renamed);
-      yield* setGroup(second, renamed);
+      yield* setGroup(first, group);
       const later = yield* launch(agent(true), "Later worker");
-      assert.equal(yield* groupOf(parent), null);
-      assert.deepEqual(yield* groupOf(later), renamed);
-      // A linked launch joins it once, so its retry cannot undo the user's move there.
-      const threads = yield* ThreadManagement.ThreadManagementService;
-      const joinedLeft: Array<ThreadGroup> = [];
-      const linkedLeft = SpawnGroup.groupSpawnedThread(
-        agent(true),
-        threads,
-        parent,
-        (joined) => Effect.sync(() => void joinedLeft.push(joined)),
-        "environment:laptop:thread:left",
-      );
-      yield* linkedLeft;
-      yield* linkedLeft;
-      assert.deepEqual(joinedLeft, [renamed]);
-      assert.equal(yield* groupOf(parent), null);
-      const emptyLaunchGroup = projections
-        .getShellSnapshot({ location: "active", groupId: group!.id })
-        .pipe(
-          Effect.flatMap(({ threads }) =>
-            Effect.forEach(threads, (thread) => setGroup(thread.id, null), { discard: true }),
-          ),
-        );
+      const fresh = yield* groupOf(parent);
+      assert.isNotNull(fresh);
+      assert.notEqual(fresh?.id, group?.id);
+      assert.deepEqual(yield* groupOf(later), fresh);
+      assert.deepEqual(yield* groupOf(first), group);
 
-      // Launches that race from an ungrouped parent whose launch group is empty share it again.
-      yield* emptyLaunchGroup;
+      // Launches that race from an ungrouped parent share one new group.
+      yield* setGroup(parent, null);
       const raced = yield* Effect.all(
         [launch(agent(true), "Racing worker A"), launch(agent(true), "Racing worker B")],
         { concurrency: "unbounded" },
       );
       const shared = yield* groupOf(parent);
-      assert.deepEqual(shared, group);
+      assert.isNotNull(shared);
+      assert.notEqual(shared?.id, fresh?.id);
       assert.deepEqual(yield* Effect.forEach(raced, groupOf), [shared, shared]);
-      assert.deepEqual(yield* groupOf(first), null);
+      assert.deepEqual(yield* groupOf(later), fresh);
 
       // A linked launch runs its group step once per launched thread, so its retry changes nothing.
+      const threads = yield* ThreadManagement.ThreadManagementService;
       let joins = 0;
       const linked = (join: Effect.Effect<void, string>) =>
         SpawnGroup.groupSpawnedThread(
@@ -641,8 +640,8 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
           () => Effect.suspend(() => (joins++, join)),
           "environment:laptop:thread:remote",
         );
-      assert.deepEqual(yield* linked(Effect.void), yield* groupOf(parent));
-      assert.isUndefined(yield* linked(Effect.void));
+      yield* linked(Effect.void);
+      yield* linked(Effect.void);
       assert.equal(joins, 1);
       // A subagent made while subagents still inherited groups keeps its parent's; its launch joins none.
       const asOldSubagent: typeof threads = {
@@ -664,27 +663,14 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       );
       assert.equal(joins, 1);
       // A machine that cannot group the new thread leaves an ungrouped parent ungrouped.
-      yield* emptyLaunchGroup;
-      // It reports the thread as ungrouped, so the caller does not claim it joined.
-      const unsupported = yield* SpawnGroup.groupSpawnedThread(
+      yield* setGroup(parent, null);
+      yield* SpawnGroup.groupSpawnedThread(
         agent(true),
         threads,
         parent,
         () => Effect.fail("unsupported"),
         "environment:laptop:thread:old-peer",
       );
-      assert.isNull(unsupported);
-      // A lost reply may follow a join that landed: it reports no outcome and keeps the parent's group.
-      const lost = yield* SpawnGroup.groupSpawnedThread(
-        agent(true),
-        threads,
-        parent,
-        () => Effect.fail(PeerMcpClient.transportFailure.replyLost),
-        "environment:laptop:thread:reply-lost",
-      );
-      assert.isUndefined(lost);
-      assert.isNotNull(yield* groupOf(parent));
-      yield* setGroup(parent, null);
       assert.equal(yield* groupOf(parent), null);
       // A launch that joins the new group while the refusal is on its way keeps the parent in it.
       const asked = yield* Deferred.make<void>();
@@ -703,7 +689,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       assert.isNotNull(yield* groupOf(parent));
       assert.deepEqual(yield* groupOf(beside), yield* groupOf(parent));
       // So does a linked launch whose claim is still on its way when the refusal lands.
-      yield* emptyLaunchGroup;
+      yield* setGroup(parent, null);
       const askedAgain = yield* Deferred.make<void>();
       const refusalAgain = yield* Deferred.make<void, string>();
       const claimed = yield* Deferred.make<void>();
@@ -879,7 +865,13 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         },
       });
 
-      const answered = yield* call(trusted, "t3_pending_request", {
+      const sender = {
+        environmentId: EnvironmentId.make("environment-laptop"),
+        threadId: ThreadId.make("thread:laptop-asker"),
+        title: "Laptop asker",
+      };
+      const answering = { ...trusted, client: { ...trusted.client!, senderThread: sender } };
+      const answered = yield* call(answering, "t3_pending_request", {
         action: "respond",
         threadId,
         requestId,
@@ -887,9 +879,10 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       });
       assert.equal(answered.isError, false, JSON.stringify(answered.content));
 
-      const reply = (yield* projections.getThreadProjection(threadId)).messages.find(
-        (message) => message.role === "user",
-      );
+      const { messages, turnItems } = yield* projections.getThreadProjection(threadId);
+      const question = turnItems.find((item) => item.type === "user_input_request");
+      assert.deepEqual(question?.answeredBy, sender);
+      const reply = messages.find((message) => message.role === "user");
       assert.equal(reply?.text, "Which colour?\nGreen");
       assert.equal(reply?.createdBy, "agent");
       assert.equal(reply?.creationSource, "mcp");

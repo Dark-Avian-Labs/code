@@ -11,7 +11,7 @@ import {
   type IssueCapabilities,
   type IssueEvent,
   type IssueViewerPermissions,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
 import {
   IssueTrackerError,
   type IssueInvolvementFilter,
@@ -31,7 +31,6 @@ import {
   decodeLinkedMergeRequestsJson,
   decodeProjectLabelsJson,
   decodeProjectMembersJson,
-  decodeProjectUrlJson,
   decodeStateEventsJson,
   decodeTemplateEntriesJson,
   decodeTemplateJson,
@@ -345,8 +344,16 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
           ["per_page", String(PAGE_SIZE)],
           ["page", String(input.page)],
           ["order_by", "created_at"],
-          ["sort", "asc"],
-          ...(input.onlyActivity === true ? [["activity_filter", "only_activity"] as const] : []),
+          // Comments page newest first, so page 1 is the latest and later pages are older.
+          ...(input.onlyActivity === true
+            ? ([
+                ["sort", "asc"],
+                ["activity_filter", "only_activity"],
+              ] as const)
+            : ([
+                ["sort", "desc"],
+                ["activity_filter", "only_comments"],
+              ] as const)),
         ])}`,
         includeHeaders: true,
         decode: (raw) => {
@@ -358,7 +365,11 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
                   ? null
                   : input.page + 1
                 : nextPage;
-            return { ...notes, nextCursor: next === null ? null : String(next) };
+            return {
+              ...notes,
+              comments: notes.comments.toReversed(),
+              nextCursor: next === null ? null : String(next),
+            };
           });
         },
       });
@@ -476,16 +487,6 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
       capabilities: CAPABILITIES,
 
       getViewer: (input) => viewer({ cwd: input.cwd, host: input.host, operation: "getViewer" }),
-
-      // A self-managed server may take git and glab logins on another hostname than its pages.
-      getScopeUrl: (input) =>
-        read({
-          cwd: input.cwd,
-          host: input.host,
-          operation: "getScopeUrl",
-          path: `projects/${projectPath(input.scope)}`,
-          decode: decodeProjectUrlJson,
-        }),
 
       listIssues: Effect.fn("GitLabIssueTracker.listIssues")(function* (input) {
         const page = parsePage(input.cursor);
@@ -786,9 +787,7 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
         ),
 
       setState: (input) => {
-        const wanted = ISSUE_STATES.find(
-          (state) => state.name.toLowerCase() === input.state.toLowerCase(),
-        );
+        const wanted = ISSUE_STATES.find((state) => state.name === input.state);
         if (wanted === undefined) {
           return Effect.fail(refused("setState", `A GitLab issue has no "${input.state}" state.`));
         }

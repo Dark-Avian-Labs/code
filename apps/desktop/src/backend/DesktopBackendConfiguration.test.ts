@@ -15,9 +15,8 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
@@ -42,7 +41,7 @@ const layerShellEnvironment = (prepared = true) =>
 const layerBackendConfiguration = (prepared = true) =>
   DesktopBackendConfiguration.layer.pipe(
     Layer.provide(layerShellEnvironment(prepared)),
-    Layer.provideMerge(DesktopState.layer),
+    Layer.provide(DesktopState.layer),
   );
 
 const layerServerExposure = Layer.succeed(DesktopServerExposure.DesktopServerExposure, {
@@ -114,7 +113,6 @@ const withHarness = <A, E, R>(
     | DesktopEnvironment.DesktopEnvironment
     | FileSystem.FileSystem
     | DesktopBackendConfiguration.DesktopBackendConfiguration
-    | DesktopState.DesktopState
   >,
   prepared = true,
 ) =>
@@ -240,8 +238,7 @@ describe("DesktopBackendConfiguration", () => {
         const second = yield* configuration.resolvePrimary;
 
         assert.equal(first.executablePath, process.execPath);
-        assert.deepEqual(first.args.slice(0, 4), [
-          "--use-system-ca",
+        assert.deepEqual(first.args.slice(0, 3), [
           "--require",
           environment.compileCachePath,
           environment.backendEntryPath,
@@ -280,6 +277,39 @@ describe("DesktopBackendConfiguration", () => {
         );
       }),
     ),
+  );
+
+  it.effect("resolvePrimary keeps the app's Windows health detector out of the backend", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-backend-config-test-",
+      });
+      const hostEnv = { __COMPAT_LAYER: "DetectorsAppHealth" };
+
+      const config = yield* Effect.gen(function* () {
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        return yield* configuration.resolvePrimary;
+      }).pipe(
+        Effect.provide(
+          layerBackendConfiguration().pipe(
+            Layer.provideMerge(layerServerExposure),
+            Layer.provideMerge(DesktopAppSettings.layerTest()),
+            Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+            Layer.provideMerge(DesktopWslServerTree.layerTest()),
+            Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),
+          ),
+        ),
+        Effect.provideService(HostProcess.Environment, hostEnv),
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+
+      const backendEnv: Record<string, string | undefined> = {
+        ...(config.extendEnv ? hostEnv : {}),
+        ...config.env,
+      };
+      assert.isUndefined(backendEnv.__COMPAT_LAYER);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("resolveWsl pins a default-tracking run to the concrete default distro", () =>
@@ -412,7 +442,9 @@ describe("DesktopBackendConfiguration", () => {
             "~",
             "--exec",
             "env",
-            `PATH=${resolvedPath}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+            "-u",
+            "SHELL",
+            `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${resolvedPath}`,
             `T3CODE_HOME=${t3Home}`,
             `${linuxAppRoot}/t3`,
             "--bootstrap-fd",
@@ -502,34 +534,6 @@ describe("DesktopBackendConfiguration", () => {
     );
   });
 
-  it.effect(
-    "resolveWsl puts the probed node bin dir ahead of resolvedPath on node-script fallback",
-    () =>
-      withPackagedWslHarness(
-        {
-          archiveHash: "d".repeat(64),
-          wsl: () => ({
-            prepareRuntime: () => ({ ok: false, reason: "archive is corrupt" }),
-            ensureNodePty: () => ({
-              ok: true,
-              nodePath: "/home/test user's/.nvm/versions/node/v22.0.0/bin/node",
-              resolvedPath: "/opt/tools/bin:/usr/bin:/bin",
-              t3Home: null,
-            }),
-          }),
-        },
-        () =>
-          Effect.gen(function* () {
-            const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
-            const config = yield* configuration.resolveWsl({ port: 5000, distro: "Ubuntu" });
-            assert.include(
-              config.args,
-              "PATH=/home/test user's/.nvm/versions/node/v22.0.0/bin:/opt/tools/bin:/usr/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            );
-          }),
-      ),
-  );
-
   it.effect("resolveWsl runs no wsl.exe once WSL is uninstalled while Desktop is open", () => {
     const wslLaunches: Array<string> = [];
     return withPackagedWslHarness(
@@ -606,23 +610,6 @@ describe("DesktopBackendConfiguration", () => {
         );
         assert.isFalse(yield* laterProbe.accept(yield* answerWith(firstSecret!)));
         assert.isFalse(yield* probe.accept("{}"));
-      }),
-    ),
-  );
-
-  it.effect("resolveWsl lets the WSL backend offer remote desktop app updates", () =>
-    withHarness(
-      Effect.gen(function* () {
-        const desktopState = yield* DesktopState.DesktopState;
-        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
-        yield* Ref.set(desktopState.canInstallUpdates, true);
-
-        const primary = yield* configuration.resolvePrimary;
-        const wsl = yield* configuration.resolveWsl({ port: 5000, distro: null });
-
-        assert.equal(primary.bootstrap.desktopAppUpdate, true);
-        // A WSL-only machine exposes only this backend, so without it no remote client can update the machine.
-        assert.equal(wsl.bootstrap.desktopAppUpdate, true);
       }),
     ),
   );
@@ -714,53 +701,6 @@ describe("DesktopBackendConfiguration", () => {
         }),
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  it.effect(
-    "resolveWsl strips lowercase t3code_home and forwards lowercase wslenv on Windows",
-    () =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-desktop-backend-config-test-",
-        });
-
-        yield* Effect.gen(function* () {
-          const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
-          const config = yield* configuration.resolveWsl({ port: 5050, distro: null });
-
-          assert.notProperty(config.env, "t3code_home");
-          assert.notProperty(config.env, "T3CODE_HOME");
-          assert.notProperty(config.env, "wslenv");
-          assert.equal(
-            config.env.WSLENV,
-            "GOPATH/p:USER_CUSTOM/u:T3CODE_DESKTOP_HOST_SCOPE:OPENAI_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL",
-          );
-        }).pipe(
-          Effect.provide(
-            layerBackendConfiguration().pipe(
-              Layer.provideMerge(layerServerExposure),
-              Layer.provideMerge(DesktopAppSettings.layerTest()),
-              Layer.provideMerge(DesktopWslServerTree.layerTest()),
-              Layer.provideMerge(
-                DesktopWslEnvironment.layerTest({
-                  isAvailable: true,
-                  windowsToWslPath: () => Option.some("/mnt/c/repo/apps/server/src/index.ts"),
-                  getDistroIp: () => Option.some("172.27.0.99"),
-                }),
-              ),
-              Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),
-            ),
-          ),
-          Effect.provideService(HostProcess.Environment, {
-            t3code_home: "C:\\Users\\user\\.t3code-custom",
-            wslenv: "GOPATH/p:USER_CUSTOM/u",
-            OPENAI_API_KEY: "openai-key",
-            T3CODE_OTLP_HEADERS: 'authorization="Bearer%20my-token"',
-            T3CODE_OTLP_PROTOCOL: "http/protobuf",
-          }),
-        );
-      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it("resolvePrimaryLabel is runSync-safe against the real WSL availability probe", async () => {

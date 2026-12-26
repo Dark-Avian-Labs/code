@@ -1,6 +1,6 @@
 import type { FileDiffMetadata } from "@pierre/diffs";
-import { EnvironmentId } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createGitDiffFileContentsLoader } from "./diffFileContents";
@@ -77,9 +77,9 @@ describe("createGitDiffFileContentsLoader", () => {
       newLines: changedLines.map((line, index) => (index === 30 ? "edited since" : line)),
     },
     {
-      name: "changed an unchanged line on only one side before the hunk",
-      oldLines: originalLines.map((line, index) => (index === 10 ? "line 11 edited" : line)),
-      newLines: changedLines,
+      name: "only differ in a non-breaking space",
+      oldLines: originalLines,
+      newLines: changedLines.map((line, index) => (index === 30 ? "line\u00a031" : line)),
     },
   ])("rejects contents that $name", async ({ oldLines, newLines }) => {
     const loader = loaderReturning(toContents(oldLines), toContents(newLines));

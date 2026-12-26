@@ -1,20 +1,23 @@
+import { EasDeviceHostConfig, SimlockDeviceHostConfig } from "@t3tools/contracts/device";
+import type {
+  ProviderInstanceConfig,
+  ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import {
   AntigravitySettings,
   ClaudeSettings,
   CloudSpeechCredentials,
   CodexSettings,
-  EasDeviceHostConfig,
-  type ProviderInstanceConfig,
-  type ProviderInstanceId,
-  type ServerSettings,
-  type SettingsSecretValue,
-  SimlockDeviceHostConfig,
   TextGeneratorConfig,
   UsageLimitSourceConfig,
-  type UsageLimitSourceId,
-  isSecretReference,
   secretSettingsFields,
-} from "@t3tools/contracts";
+  type ServerSettings,
+} from "@t3tools/contracts/settings";
+import {
+  type SettingsSecretValue,
+  isSecretReference,
+} from "@t3tools/contracts/settingsSecretValue";
+import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as Predicate from "effect/Predicate";
 import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
 import { cursorClient } from "@t3tools/provider-cursor/client";
@@ -30,25 +33,6 @@ import {
 } from "./sourceControl/sourceControlHostSecrets.ts";
 
 export const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
-
-// A settings file rewritten by a tool that read its UTF-8 as Latin-1 or Windows-1252, once or
-// twice, holds the marker's mojibake. A re-encoding changes every bullet the same way, so only
-// these whole strings count: a secret mixing two forms, or of another length, is a secret.
-const REDACTION_MARKERS = new Set(
-  [
-    "\u2022",
-    "\u00e2\u0080\u00a2",
-    "\u00e2\u20ac\u00a2",
-    "\u00c3\u00a2\u00c2\u0080\u00c2\u00a2",
-    "\u00c3\u00a2\u00c2\u20ac\u00c2\u00a2",
-    "\u00c3\u00a2\u00e2\u0082\u00ac\u00c2\u00a2",
-    "\u00c3\u00a2\u00e2\u201a\u00ac\u00c2\u00a2",
-  ].map((bullet) => bullet.repeat(SECRET_REDACTED.length)),
-);
-
-/** Whether a settings value is the redaction marker, as written or re-encoded, not a credential. */
-export const isSecretRedaction = (value: unknown) =>
-  typeof value === "string" && REDACTION_MARKERS.has(value);
 
 const providerSecretFields = new Map([
   ["codex", secretSettingsFields(CodexSettings)],
@@ -100,7 +84,7 @@ export function mapSettingsSecrets(
             secretName: name(field, serverHost),
             kind: "field",
             value,
-            redacted: isSecretRedaction(value),
+            redacted: value === SECRET_REDACTED,
             sensitive: true,
           });
           return [serverHost, result.redacted ? SECRET_REDACTED : result.value] as const;
@@ -328,7 +312,7 @@ export function withoutRedirectedSecrets(
   next: ServerSettings,
 ): ServerSettings {
   const kept = (secret: unknown, saved: unknown) =>
-    isSecretRedaction(secret) ||
+    secret === SECRET_REDACTED ||
     (isSecretReference(secret) &&
       isSecretReference(saved) &&
       secret.provider === saved.provider &&

@@ -1,4 +1,5 @@
-import type { EnvironmentId, ProjectId, PullRequestContextMetadata } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { PullRequestContextMetadata } from "@t3tools/contracts/composerContext";
 import { useGT } from "gt-react";
 import { CircleDashedIcon, FilmIcon, ImageIcon, PaperclipIcon, RefreshCwIcon } from "lucide-react";
 import { type ComponentProps, type CSSProperties, type MouseEvent, type ReactNode } from "react";
@@ -161,7 +162,7 @@ export function ImageChipButton({
   suffix,
   disabled,
   ...props
-}: Omit<ComponentProps<typeof ContextChip>, "render"> & {
+}: Omit<ComponentProps<typeof ContextChip>, "kind" | "render"> & {
   name: string;
   size: string;
   suffix?: string | null | undefined;
@@ -195,7 +196,6 @@ export function FileChip(props: {
   error?: boolean;
   unresolved?: boolean;
   onOpen?: (() => void) | undefined;
-  kind?: ContextChipKind | undefined;
 }) {
   const state = props.unresolved
     ? ("unresolved" as const)
@@ -218,7 +218,6 @@ export function FileChip(props: {
   );
   const attributes = {
     ...(state ? { state } : {}),
-    ...(props.kind ? { kind: props.kind } : {}),
     "aria-label": [props.accessibleLabel, props.suffix].filter(Boolean).join(", "),
     "data-markdown-copy": props.copyMarkdown,
     "data-context-unresolved": props.unresolved ? "true" : undefined,

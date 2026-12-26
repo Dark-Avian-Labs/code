@@ -75,18 +75,10 @@ export function isFreshFirstRunWorkspace(input: FirstRunWorkspaceInput): boolean
     return false;
   }
 
-  // Welcome can identify a reused target before the shell lists it.
-  if (
-    (input.bootstrapProjectId !== undefined && input.bootstrapProjectCreated !== true) ||
-    (input.bootstrapThreadId !== undefined && input.bootstrapThreadCreated !== true)
-  ) {
-    return false;
-  }
-
   const bootstrapProject = input.projects[0];
-  const bootstrapThread = input.threads[0];
   if (bootstrapProject !== undefined) {
     if (
+      input.bootstrapProjectCreated !== true ||
       input.bootstrapProjectId !== bootstrapProject.id ||
       input.serverCwd === null ||
       bootstrapProject.environmentId !== input.primaryEnvironmentId ||
@@ -97,12 +89,14 @@ export function isFreshFirstRunWorkspace(input: FirstRunWorkspaceInput): boolean
     }
   }
 
+  const bootstrapThread = input.threads[0];
   if (bootstrapThread === undefined) {
     return true;
   }
 
   return (
     bootstrapProject !== undefined &&
+    input.bootstrapThreadCreated === true &&
     input.bootstrapThreadId === bootstrapThread.id &&
     bootstrapThread.environmentId === input.primaryEnvironmentId &&
     bootstrapThread.projectId === bootstrapProject.id &&

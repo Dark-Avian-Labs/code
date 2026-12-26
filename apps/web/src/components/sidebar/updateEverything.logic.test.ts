@@ -1,10 +1,6 @@
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  RuntimeRequestId,
-  type ServerSelfUpdateCapability,
-} from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSelfUpdateCapability } from "@t3tools/contracts/environment";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -17,7 +13,6 @@ import {
   resolveUpdateRunMachineStatus,
   resolveFleetTargetVersion,
   resolveRestoredRetry,
-  resumesAfterRestart,
   runUpdateEverything,
   type UpdateEverythingMachine,
   type UpdateRunMachine,
@@ -70,6 +65,22 @@ function withoutDesktopControl(base: UpdateEverythingMachine): UpdateEverythingM
   };
 }
 
+function refusing(
+  base: UpdateEverythingMachine,
+  ...targetVersions: string[]
+): UpdateEverythingMachine {
+  return {
+    ...base,
+    serverConfig: {
+      ...base.serverConfig!,
+      refusedUpdates: targetVersions.map((targetVersion) => ({
+        targetVersion,
+        reason: "old launcher",
+      })),
+    },
+  };
+}
+
 describe("resolveFleetTargetVersion", () => {
   it("moves servers to a newer release on this app's track only", () => {
     const offered = "0.1.14-nightly.20261201.5550";
@@ -105,6 +116,8 @@ describe("collectServerUpdateTargets", () => {
         machine("current-offline", "0.0.50", "boot-service", { connected: false }),
         machine("manual", "0.0.40", undefined),
         withoutDesktopControl(machine("wsl-backend", "0.0.40", "desktop-managed")),
+        refusing(machine("refused", "0.0.40", "boot-service"), "0.0.50", "0.0.51"),
+        refusing(machine("refused-other-release", "0.0.40", "boot-service"), "0.0.49"),
       ],
       "0.0.50",
     );
@@ -112,6 +125,7 @@ describe("collectServerUpdateTargets", () => {
     expect(targets.map((target) => [target.serverLabel, target.targetVersion])).toEqual([
       ["service", "0.0.50"],
       ["other-desktop", "0.0.50"],
+      ["refused-other-release", "0.0.50"],
     ]);
     expect(skipped.map((entry) => [entry.label, entry.reason])).toEqual([
       ["nightly-service", "on the nightly channel"],
@@ -121,6 +135,7 @@ describe("collectServerUpdateTargets", () => {
       ["busy", "already updating"],
       ["manual", "needs a manual update"],
       ["wsl-backend", "update DAL Code on that machine"],
+      ["refused", "old launcher"],
     ]);
   });
 });
@@ -486,29 +501,5 @@ it("settles provider-only rows independently and keeps pending server work visib
     updatesProviders: false,
     providerFailure: "offline",
     server,
-  });
-});
-
-describe("resumesAfterRestart", () => {
-  const request = (
-    kind: "command" | "dynamic_tool_call" | "user_input",
-    blocking?: boolean,
-    userOnly?: boolean,
-  ) => ({
-    pendingRuntimeRequest: {
-      id: RuntimeRequestId.make("request-1"),
-      kind,
-      createdAt: DateTime.makeUnsafe(0),
-      ...(blocking === undefined ? {} : { blocking }),
-      ...(userOnly === undefined ? {} : { userOnly }),
-    },
-  });
-
-  it("does not promise a resume to a run waiting on an approval", () => {
-    expect(resumesAfterRestart({ pendingRuntimeRequest: null })).toBe(true);
-    expect(resumesAfterRestart(request("command", true))).toBe(false);
-    expect(resumesAfterRestart(request("command", false))).toBe(true);
-    expect(resumesAfterRestart(request("dynamic_tool_call", true))).toBe(true);
-    expect(resumesAfterRestart(request("user_input", true, true))).toBe(true);
   });
 });

@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
+import { ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
@@ -117,47 +118,6 @@ describe("Spec: Queue and Holds", () => {
         Story.emit(Provider.turnRunning(t1)),
         Story.emit(Provider.turnCompleted(t1)),
         Story.runs(t1, ["failed", "completed", "completed"]),
-      );
-    },
-  );
-
-  it.effect(
-    "keeps another provider's turn running when Steer promotes a message for a provider still limited",
-    () => {
-      const story = Story.make({
-        name: "queue-limit-promote-steer",
-        defaultModel: codexModel,
-        providers: {
-          codex: { driver: "codex" },
-          codex_alt: { driver: "codex" },
-        },
-      });
-      const t1 = Thread.ref("limit-promote-steer");
-      return story(
-        Story.when(Thread.create(t1, { modelSelection: codexModel })),
-        Story.when(Thread.send(t1, "limited")),
-        Story.turnStarts(t1, "limited"),
-        Story.when(Thread.queue(t1, "queued-codex", { modelSelection: codexModel })),
-        Story.emit(
-          Provider.turnFailed(t1, {
-            message: "Usage limit reached",
-            class: "usage_limit",
-            code: "usage_limit",
-            resetInMs: 60 * 60_000,
-          }),
-        ),
-        Story.when(Thread.send(t1, "alt-turn", { modelSelection: altModel })),
-        Story.call(story.providers.codex.unloadThread, { threadId: t1 }),
-        Story.succeed(story.providers.codex.unloadThread),
-        Story.call(story.providers.codex_alt.startTurn, { threadId: t1, text: /alt-turn/ }),
-        Story.succeed(story.providers.codex_alt.startTurn),
-        Story.emit(Provider.turnRunning(t1)),
-        Story.runs(t1, ["failed", "queued", "running"]),
-
-        // Steer would restart the running codex_alt turn on codex, which is still over its limit.
-        Story.when(Thread.promoteQueued(t1, 0)),
-        Story.rejected("OrchestratorDispatchError", /limit/i),
-        Story.runs(t1, ["failed", "queued", "running"]),
       );
     },
   );

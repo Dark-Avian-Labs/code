@@ -1,11 +1,7 @@
 import * as MacPermissions from "../permissions/MacPermissions.ts";
 import { assert, it } from "@effect/vitest";
-import {
-  DEFAULT_CLIENT_SETTINGS,
-  DesktopPendingSnapShot,
-  type ClientSettings,
-  type DesktopSnapShotEvent,
-} from "@t3tools/contracts";
+import { DesktopPendingSnapShot, type DesktopSnapShotEvent } from "@t3tools/contracts/ipc";
+import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts/settings";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -242,6 +238,7 @@ vi.mock("node:child_process", () => ({
     };
     spawnedPollers.push(record);
     const child = {
+      stdin: { on: vi.fn(), end: vi.fn() },
       stderr: {
         on: (_event: "data", listener: (chunk: Buffer) => void) => {
           stderrListeners.push(listener);
@@ -597,10 +594,10 @@ function concurrentCaptureFixture(platform: NodeJS.Platform, animations: boolean
     const capture = await takeSnapshot();
     return { width: bounds.width, height: bounds.height, png: capture.png };
   });
-  macCaptureMock.mockReset().mockImplementation(async (_active: unknown, imagePath: string) => {
+  macCaptureMock.mockReset().mockImplementation(async (active: unknown, imagePath: string) => {
     const capture = await takeSnapshot();
     images.set(imagePath, capture.png);
-    return { source: { name: capture.title }, png: capture.png };
+    return { active, source: { name: capture.title }, png: capture.png };
   });
   linuxCaptureMock.mockReset().mockImplementation(async () => {
     const capture = await takeSnapshot();
@@ -1052,70 +1049,6 @@ it.effect.each([
     );
   },
 );
-
-it.effect("drops Linux accessibility context when post-read window verification fails", () => {
-  vi.stubEnv("XDG_SESSION_TYPE", "wayland");
-  vi.stubEnv("XDG_CURRENT_DESKTOP", "Hyprland");
-  const window = {
-    title: "Editor",
-    appName: "Text Editor",
-    appIdentifier: "editor",
-    processId: 123,
-    bounds: { x: 0, y: 0, width: 700, height: 520 },
-  };
-  let observedAborted: boolean | undefined;
-  const verifyWindow = vi.fn(async (signal?: AbortSignal) => {
-    observedAborted = signal?.aborted;
-    return false;
-  });
-  linuxCaptureMock.mockResolvedValueOnce({
-    png: Buffer.from([1, 2, 3]),
-    window,
-    verifyWindow,
-  });
-  accessibilityByPidMock.mockReset().mockResolvedValue({
-    children: async () => [
-      {
-        role: "window",
-        name: "Editor",
-        bounds: { x: 0, y: 0, width: 700, height: 520 },
-        active: true,
-        children: async () => [],
-        tree: async () => ({ name: "Editor", value: "Replacement window text", children: [] }),
-      },
-    ],
-  });
-  let metadata = "";
-  return Effect.scoped(
-    Effect.gen(function* () {
-      const service = yield* DesktopSnapShot.make;
-      yield* service.configure(enabledSettings());
-      yield* service.capture;
-      assert.lengthOf(verifyWindow.mock.calls, 1);
-      const signal = verifyWindow.mock.calls[0]?.[0];
-      assert.isDefined(signal);
-      assert.isFalse(observedAborted);
-      assert.isFalse(signal.aborted);
-      const saved = yield* decodePendingMetadata(metadata);
-      assert.equal(saved.source.appName, "Text Editor");
-      assert.isUndefined(saved.source.accessibleText);
-      assert.isUndefined(saved.source.accessibility);
-    }),
-  ).pipe(
-    Effect.provide(
-      layerTest("linux", {
-        makeDirectory: () => Effect.void,
-        rename: () => Effect.void,
-        writeFile: () => Effect.void,
-        writeFileString: (_, text) =>
-          Effect.sync(() => {
-            metadata = text;
-          }),
-      }),
-    ),
-    Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
-  );
-});
 
 it("does not let a failed transition fail landing or capture completion", async () => {
   flashWindows.length = 0;
@@ -1583,7 +1516,12 @@ it.effect.each([false])(
     activeWindowMock.mockReset().mockResolvedValue(active);
     macCaptureMock.mockReset();
     if (fails) macCaptureMock.mockRejectedValue(new Error("Capture denied"));
-    else macCaptureMock.mockResolvedValue({ source: { name: "Setup" }, png: Buffer.from("png") });
+    else
+      macCaptureMock.mockResolvedValue({
+        active,
+        source: { name: "Setup" },
+        png: Buffer.from("png"),
+      });
     accessibilityProcessReadMock.mockClear();
     const cleanup = vi.fn();
     return Effect.scoped(

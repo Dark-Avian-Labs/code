@@ -1,5 +1,5 @@
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   IssueListCursors,
   IssueListEntry,
   IssueListProjectError,
@@ -7,9 +7,8 @@ import type {
   IssueListSort,
   IssueScopeRef,
   IssueTrackerSummary,
-  ProjectId,
-  SourceControlProviderKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
+import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { pullRequestFilterProjects } from "./pullRequestProjectFilter.ts";
@@ -238,6 +237,9 @@ export function issueOrder(sort: IssueListSort) {
   return (left: IssueListEntry, right: IssueListEntry) => date(right) - date(left);
 }
 
+const issueScopeKey = ({ host, scope }: Pick<IssueScopeRef, "host" | "scope">) =>
+  `${host} ${scope}`.toLowerCase();
+
 export function groupIssues(
   held: ReadonlyMap<EnvironmentId, HeldIssuePage>,
   query: string,
@@ -249,54 +251,32 @@ export function groupIssues(
     {
       tracker: IssueTrackerSummary;
       rows: EnvironmentIssueEntry[];
-      errors: Array<IssueListProjectError & { environmentId: EnvironmentId }>;
+      errors: Array<{ projectTitle: string; message: string; environmentId: EnvironmentId }>;
       more: EnvironmentId[];
-      /** The cursors each button in `more` carries on: the ones no earlier environment holds. */
-      moreCursors: Map<EnvironmentId, IssueListCursors>;
     }
   >();
   const listed = new Set<string>();
-  // A repository's cursor is the same one on every server. A bound tracker's is not: two servers
-  // may both have an ENG team.
-  const repositories = new Set(
-    projects.flatMap((project) =>
-      sourceControlClients
-        .issueBindings(project.repositoryIdentity)
-        .map(({ host, scope }) => `${host} ${scope}`.toLowerCase()),
+  // A saved list can be weeks old, so it adds nothing to a scope that another environment answered.
+  const answered = new Set(
+    [...held.values()].flatMap(({ answer }) =>
+      "saved" in answer ? [] : (answer.scopes ?? answer.entries).map(issueScopeKey),
     ),
   );
-  const carried = new Set<string>();
   const reported = new Map<string, EnvironmentId>();
   const needle = query.toLowerCase();
   for (const [environmentId, page] of held) {
-    // A list narrowed to the signed-in account differs between two accounts.
-    const carriedKey = (cursor: string) =>
-      `${page.answer.viewers[cursor.split(" ")[0]!] ?? ""} ${cursor}`;
     for (const tracker of page.answer.trackers) {
       const key = issueTrackerKey(tracker);
-      if (!byTracker.has(key))
-        byTracker.set(key, { tracker, rows: [], errors: [], more: [], moreCursors: new Map() });
+      if (!byTracker.has(key)) byTracker.set(key, { tracker, rows: [], errors: [], more: [] });
       const group = byTracker.get(key)!;
       if (!group.tracker.configured && tracker.configured) group.tracker = tracker;
-      const cursors = Object.fromEntries(
-        Object.entries(issueCursorsForHost(page.nextCursors, tracker.host)).filter(
-          ([c]) => !carried.has(carriedKey(c)),
-        ),
-      );
-      if (Object.keys(cursors).length > 0) {
+      if (Object.keys(page.nextCursors).some((c) => c.startsWith(`${tracker.host} `)))
         group.more.push(environmentId);
-        group.moreCursors.set(environmentId, cursors);
-      }
     }
-    // The first environment to hold a repository pages it, also once it has read it to the end.
-    // A cursor whose last continuation failed stays open, so another environment can still carry on.
-    for (const cursor of [...Object.keys(page.nextCursors), ...Object.keys(page.depth)])
-      if (repositories.has(cursor) && !(cursor in page.moreFailures))
-        carried.add(carriedKey(cursor));
     for (const entry of page.entries) {
       const key = issueTrackerKey(entry);
       const group = byTracker.get(key);
-      if (!group) continue;
+      if (!group || ("saved" in page.answer && answered.has(issueScopeKey(entry)))) continue;
       // A tracker that cannot search is narrowed here instead.
       if (
         needle.length > 0 &&
@@ -322,11 +302,7 @@ export function groupIssues(
         (host ? byTracker.get(`${kind} ${host.toLowerCase()}`) : undefined) ??
         [...byTracker.values()][0];
       const repository = project?.repositoryIdentity?.canonicalKey ?? error.projectTitle;
-      // Signing in fixes only the machine that reported the error.
-      const reportedKey =
-        error.reason === "unauthenticated"
-          ? `${environmentId}\n${repository}\n${error.message}`
-          : `${repository}\n${error.message}`;
+      const reportedKey = `${repository}\n${error.message}`;
       const reportedBy = reported.get(reportedKey) ?? environmentId;
       // One environment can fail a repository's scopes separately (a fork and its upstream).
       if (!group || reportedBy !== environmentId) continue;
@@ -351,6 +327,8 @@ export function issueFilterScopes(
   // accounts, or two servers, may both have an ENG team, so those are deduplicated per server only.
   const fromRepository = new Set<IssueScopeRef>();
   for (const [environmentId, page] of held) {
+    // Offering a saved scope would ask its tracker before the list has answered.
+    if ("saved" in page.answer) continue;
     for (const project of projects) {
       if (project.environmentId !== environmentId) continue;
       for (const { tracker: kind, host, scope } of sourceControlClients.issueBindings(

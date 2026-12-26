@@ -14,7 +14,7 @@ export function nativeSpeechLanguage(
     advertised.find((entry) => entry === language) ??
     advertised.find((entry) => tag(entry) === wanted) ??
     (wanted.includes("-")
-      ? advertised.find((entry) => tag(entry) === wanted.split("-", 1)[0])
+      ? undefined
       : advertised.find((entry) => tag(entry).split("-", 1)[0] === wanted)) ??
     language
   );

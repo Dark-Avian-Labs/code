@@ -1,4 +1,4 @@
-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import {
   clampPercent,
   makeUnavailableUsageLimits,
@@ -9,8 +9,6 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-
-import { monthlyWindowDurationMins } from "../usageLimits.ts";
 
 const Instant = Schema.Finite.check(
   Schema.isBetween({ minimum: -8640000000000000, maximum: 8640000000000000 }),
@@ -139,15 +137,13 @@ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(fu
         ["monthly", "monthly", undefined],
       ] as const) {
         const meter = go[key];
-        const windowDurationMins =
-          duration ?? monthlyWindowDurationMins(DateTime.makeUnsafe(meter.resetsAt));
         windows.push({
           id: `go_${key}`,
           kind,
           label: `Go ${kind}`,
           usedPercent: meter.limited ? 100 : clampPercent(meter.percent),
           resetsAt: resetTime(meter.resetsAt),
-          windowDurationMins,
+          ...(duration === undefined ? {} : { windowDurationMins: duration }),
         });
       }
     }

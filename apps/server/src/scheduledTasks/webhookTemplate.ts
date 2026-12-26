@@ -15,7 +15,7 @@ export interface RenderedWebhookPrompt {
 }
 
 const CREDENTIAL_NAME =
-  /^(authorization|proxy-authorization|cookie|set-cookie|x-t3-relay-[\s\S]*)$|token|secret|signature|key|password|auth|credential|hmac|jwt|assertion/i;
+  /^(authorization|proxy-authorization|cookie|set-cookie|x-t3-relay-.*)$|token|secret|signature|key|password|auth|credential|hmac|jwt|assertion/i;
 const REDACTED = "[redacted]";
 
 export function redactHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {
@@ -35,8 +35,10 @@ export function redactQuery(query: string): string {
       const separator = part.indexOf("=");
       if (separator === -1) return part;
       const name = part.slice(0, separator);
-      // Decode as the parser behind named placeholders does: it keeps malformed escapes literal.
-      const decoded = parseParams(name).keys().next().value ?? name;
+      let decoded = name;
+      try {
+        decoded = decodeURIComponent(name.replaceAll("+", " "));
+      } catch {}
       return CREDENTIAL_NAME.test(decoded) ? `${name}=${REDACTED}` : part;
     })
     .join("&");

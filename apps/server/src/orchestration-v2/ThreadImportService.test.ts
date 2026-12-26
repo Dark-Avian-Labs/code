@@ -1,14 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import {
-  type CommandId,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-  threadMoveMessageId,
-} from "@t3tools/contracts";
+import { type CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { threadMoveMessageId } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,7 +10,7 @@ import * as Ref from "effect/Ref";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
-import { OrchestratorDispatchError, OrchestratorProjectionError } from "./Orchestrator.ts";
+import { OrchestratorDispatchError } from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
@@ -65,11 +59,7 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
   openSession: () => Effect.die("ThreadImportService test does not run the effect worker"),
 };
 
-const layerFor = (
-  dispatched: Ref.Ref<ReadonlyArray<CommandId>>,
-  rejectContinuation = false,
-  failLookup = false,
-) => {
+const layerFor = (dispatched: Ref.Ref<ReadonlyArray<CommandId>>, rejectContinuation = false) => {
   const baseRuntime = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-import-service" },
     ProviderAdapterRegistry.layerFromAdapters([codexAdapter]),
@@ -89,10 +79,6 @@ const layerFor = (
       const threads = yield* ThreadManagement.ThreadManagementService;
       return ThreadManagement.ThreadManagementService.of({
         ...threads,
-        getThreadShell: (threadId) =>
-          failLookup
-            ? Effect.fail(new OrchestratorProjectionError({ threadId }))
-            : threads.getThreadShell(threadId),
         dispatch: (command) =>
           Ref.update(dispatched, (seen) => [...seen, command.commandId]).pipe(
             Effect.andThen(
@@ -132,11 +118,6 @@ it.effect("an import writes the conversation as imported history, once", () =>
       const projection = yield* projections.getThreadProjection(first.threadId);
       assert.equal(projection.thread.historyOrigin, "v1_import");
       assert.deepEqual(projection.thread.linkOrigin, request.linkOrigin);
-      const shell = yield* projections.getThreadShell(first.threadId);
-      assert.deepEqual(shell?.movedFrom, {
-        environmentId: source.environmentId,
-        threadId: source.threadId,
-      });
       assert.deepEqual(
         projection.messages
           .filter((message) => message.runId === null)
@@ -197,27 +178,5 @@ it.effect("a continuation failure still confirms the imported thread", () =>
       const retried = yield* imports.importThread(request);
       assert.deepEqual(retried, { ...first, created: false });
     }).pipe(Effect.provide(layerFor(dispatched, true)));
-  }),
-);
-
-it.effect("a failed lookup fails the import instead of treating the thread as absent", () =>
-  Effect.gen(function* () {
-    const dispatched = yield* Ref.make<ReadonlyArray<CommandId>>([]);
-    yield* Effect.gen(function* () {
-      const imports = yield* ThreadImportService.ThreadImportService;
-      let prepared = false;
-      const error = yield* imports
-        .importThread({
-          ...request,
-          workspace: () =>
-            Effect.sync(() => {
-              prepared = true;
-              return { worktreePath: "/never", branch: null, undo: Effect.void };
-            }),
-        })
-        .pipe(Effect.flip);
-      assert.equal(error._tag, "ThreadImportWriteError");
-      assert.isFalse(prepared);
-    }).pipe(Effect.provide(layerFor(dispatched, false, true)));
   }),
 );

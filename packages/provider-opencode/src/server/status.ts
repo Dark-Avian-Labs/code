@@ -1,14 +1,13 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import {
-  ProviderDriverKind,
-  type ModelCapabilities,
-  type ProviderOptionDescriptor,
-  type ServerProvider,
-  type ServerProviderModel,
-  type ServerProviderSkill,
-  type ServerProviderSlashCommand,
-  settingsSecretLiteral,
-} from "@t3tools/contracts";
+import type { ModelCapabilities, ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProvider,
+  ServerProviderModel,
+  ServerProviderSkill,
+  ServerProviderSlashCommand,
+} from "@t3tools/contracts/server";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
@@ -48,11 +47,7 @@ const OPENCODE_PRESENTATION = {
 class OpenCodeProbeError extends Schema.TaggedError<OpenCodeProbeError>()("OpenCodeProbeError", {
   cause: Schema.optional(Schema.Defect()),
   detail: Schema.String,
-}) {
-  override get message(): string {
-    return "OpenCode provider probe failed.";
-  }
-}
+}) {}
 
 const isOpenCodeProbeError = Schema.is(OpenCodeProbeError);
 
@@ -151,18 +146,6 @@ function formatOpenCodeProbeError(input: {
       installed: true,
       message:
         "macOS killed the OpenCode process due to an invalid code signature. The binary may be corrupted. Try reinstalling OpenCode.",
-    };
-  }
-
-  // 1.19+ refuses a 2.x database at startup; older 1.x builds fail re-running their first migration.
-  // Other migration failures look the same, so keep OpenCode's own detail.
-  if (
-    lower.includes("database is not empty and has no session table") ||
-    (lower.includes("failed to run the query") && lower.includes("create table"))
-  ) {
-    return {
-      installed: true,
-      message: `OpenCode 1.x cannot open its database. If OpenCode 2 has run on this machine, it converted the shared database and 1.x can no longer start; install OpenCode 2 (\`curl -fsSL https://opencode.ai/v2/install | bash\` or \`npm install -g @opencode/cli\`). Details: ${detail}`,
     };
   }
 
@@ -341,14 +324,12 @@ const releaseLine = (id: string) =>
     .toLowerCase()
     .split(/[-_]/)
     .map((token) => (/^\d+(\.\d+)?[bm]$/.test(token) ? token : token.replace(/[\d.]+/g, "")))
-    .filter((token) => token !== "")
-    .join("-");
+    .join("");
 
 /**
+ * One OpenCode family can hold several model sizes, such as Gemini 4 Carbon and Hydrogen.
  * A release is legacy when deprecated, or when its family in the same sub-provider has a
- * newer active release whose id differs only in version, or that is sold at the same price
- * and is no variant of another line (`gpt-astra-healthcare` extends `gpt-astra`). One
- * family can hold several sizes, such as Gemini 4 Carbon and Hydrogen.
+ * newer active release whose id differs only in version or that is sold at the same price.
  */
 function markOpenCodeLegacy(
   entries: ReadonlyArray<{
@@ -356,8 +337,11 @@ function markOpenCodeLegacy(
     readonly release: OpenCodeRelease;
   }>,
 ): Array<ServerProviderModel> {
-  const familyKey = ({ providerID, id, family }: OpenCodeRelease) =>
-    family && !id.startsWith("~") ? `${providerID}/${family}` : undefined;
+  const familyKey = ({ providerID, id, family }: OpenCodeRelease) => {
+    // OpenRouter dates a rotating alias by its creation, even when its target changes.
+    if (providerID === "openrouter" && id.startsWith("~")) return undefined;
+    return family ? `${providerID}/${family}` : undefined;
+  };
   const active = new Map<
     string,
     Array<{ readonly released: number; readonly line: string; readonly price: string | undefined }>
@@ -372,16 +356,6 @@ function markOpenCodeLegacy(
       price: release.price,
     });
     active.set(key, releases);
-  }
-  for (const [key, releases] of active) {
-    active.set(
-      key,
-      releases.map((release) =>
-        releases.some((other) => release.line.startsWith(`${other.line}-`))
-          ? { ...release, price: undefined }
-          : release,
-      ),
-    );
   }
   return entries.map(({ model, release }) => {
     const key = familyKey(release);
@@ -556,6 +530,8 @@ export interface OpenCode2Model extends OpenCodeRelease {
   readonly name: string;
   readonly providerName?: string;
   readonly variants: ReadonlyArray<{ readonly id: string }>;
+  /** The model OpenCode itself would start a session with. */
+  readonly isDefault?: boolean | undefined;
 }
 
 // Sub-provider names distinguish overlapping catalog entries.
@@ -582,6 +558,7 @@ const catalogFingerprint = (models: ReadonlyArray<OpenCode2Model>) =>
         model.released,
         model.deprecated,
         model.price,
+        model.isDefault,
       ]),
     )
     .toSorted()
@@ -949,6 +926,9 @@ export function openCode2ProviderModels(
   settings: Pick<OpenCodeSettings, "customModels">,
   catalog: ReadonlyArray<OpenCode2Model>,
 ): ReadonlyArray<ServerProviderModel> {
+  // OpenCode lists newest first and falls back to its first text model, so without its answer
+  // the listed order beats the name sort below, which would put any "B..." model first.
+  const defaultModel = catalog.find((model) => model.isDefault) ?? catalog[0];
   return providerModelsFromSettings(
     markOpenCodeLegacy(
       catalog.map((model) => {
@@ -959,6 +939,7 @@ export function openCode2ProviderModels(
             name: model.name,
             ...(subProvider ? { subProvider } : {}),
             isCustom: false,
+            ...(model === defaultModel ? { isDefault: true } : {}),
             capabilities: openCode2ModelCapabilities(model),
           },
           release: model,

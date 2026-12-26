@@ -1,7 +1,8 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- tar 8 create/extract require a node:fs/promises binding.
 import * as NodeFSP from "node:fs/promises";
 
-import { OrchestratorMcpFailure, ThreadHandoffError } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ThreadHandoffError } from "@t3tools/contracts/peerLink";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as IgnoreFile from "effect/IgnoreFile";
@@ -157,9 +158,10 @@ export const unpack = Effect.fn("HandoffScratch.unpack")(function* (file: string
         keep: true,
         filter: (name, entry) => {
           const relative = name.replace(/^\.\//, "").replace(/\/$/, "");
-          if (name === "./" && entry.type === "Directory") return false;
+          if (name === "./" && "type" in entry && entry.type === "Directory") return false;
           bytes += entry.size;
           if (
+            !("type" in entry) ||
             (entry.type !== "File" && entry.type !== "Directory") ||
             ((entry.mode ?? 0) & 0o7000) !== 0 ||
             relative.split("/").some(invalidName) ||

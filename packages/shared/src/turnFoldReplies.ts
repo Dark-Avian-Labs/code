@@ -1,18 +1,15 @@
-import * as DateTime from "effect/DateTime";
-import * as Option from "effect/Option";
-import type {
-  OrchestrationV2RunAttempt,
-  OrchestrationV2TurnItem,
-  RunAttemptId,
-} from "@t3tools/contracts";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import { looksLikeInterimNarration } from "./orchestrationV2Timeline.ts";
 
-type AssistantMessageItem = Extract<
+type AssistantMessagePhase = Extract<
   OrchestrationV2TurnItem,
   { readonly type: "assistant_message" }
->;
-type AssistantMessagePhase = AssistantMessageItem["phase"];
-type AssistantMessageDelivery = AssistantMessageItem["delivery"];
+>["phase"];
+
+type AssistantMessageDelivery = Extract<
+  OrchestrationV2TurnItem,
+  { readonly type: "assistant_message" }
+>["delivery"];
 
 /** One settled turn in order, reduced to what decides which replies a fold keeps visible. */
 export type TurnFoldReplyEntry =
@@ -24,12 +21,16 @@ export type TurnFoldReplyEntry =
       readonly delivery?: AssistantMessageDelivery;
     }
   | { readonly kind: "steer" }
+  /** A settled subagent wake run folded into this turn starts here. */
+  | { readonly kind: "wake" }
   | { readonly kind: "question-answer" }
   | { readonly kind: "interactive-pause" }
   | { readonly kind: "reasoning" }
   | {
       readonly kind: "work";
       readonly toolName?: string | undefined;
+      /** A task's own row. A follow-up to a finished task adds one after the turn's answer. */
+      readonly subagent?: true;
       /**
        * The caller has not read this row's tool name, or whether it is workspace preparation
        * (which drops the entry). The rules report it through `onUnread` when either could
@@ -99,6 +100,7 @@ export function turnItemFoldReplyEntry(
   if (item !== undefined && INTERACTIVE_REQUEST_TYPES.has(item.type)) {
     return { kind: "interactive-pause" };
   }
+  if (item?.type === "subagent") return { kind: "work", subagent: true };
   return {
     kind: "work",
     toolName: item?.type === "dynamic_tool" ? (item.toolName ?? undefined) : undefined,
@@ -180,10 +182,17 @@ function replyBefore(
   return null;
 }
 
+/** A reply long enough to be an answer rather than narration between tool calls. */
+export function isSubstantiveReply(reply: { readonly text: string }): boolean {
+  const text = reply.text.trim();
+  return text.length >= 120 && !isShortInterimNarration(text);
+}
+
 /**
  * Replies a collapsed turn keeps visible besides its last one: mid-turn async
  * notifications, the reply before an answered question, the reply a steer
- * responded to, and the answer a short sign-off followed.
+ * responded to, the answer a subagent wake followed, and the answer a short
+ * sign-off followed.
  */
 export function selectRetainedTurnFoldAssistantIds(
   entries: ReadonlyArray<TurnFoldReplyEntry>,
@@ -216,8 +225,16 @@ export function selectRetainedTurnFoldAssistantIds(
         return pause;
       });
       if (reply === null || reply.phase === "commentary") continue;
-      const text = reply.text.trim();
-      if (crossedPause || (text.length >= 120 && !isShortInterimNarration(text))) {
+      if (crossedPause || isSubstantiveReply(reply)) retained.add(reply.id);
+    }
+    if (entry.kind === "wake") {
+      const reply = replyBefore(
+        entries,
+        index,
+        (skipped) =>
+          isAsyncAssistantReply(skipped) || (skipped.kind === "work" && skipped.subagent === true),
+      );
+      if (reply !== null && reply.phase !== "commentary" && isSubstantiveReply(reply)) {
         retained.add(reply.id);
       }
     }
@@ -231,6 +248,7 @@ export function selectRetainedTurnFoldAssistantIds(
   let housekeepingTools = 0;
   let workItems = 0;
   const reply = replyBefore(entries, terminalIndex, (skipped) => {
+    if (skipped.kind === "wake") return true;
     if (skipped.kind === "assistant") {
       return isAsyncAssistantReply(skipped) || skipped.text.trim().length < MIN_ANSWER_LENGTH;
     }
@@ -249,106 +267,4 @@ export function selectRetainedTurnFoldAssistantIds(
     retained.add(reply.id);
   }
   return retained;
-}
-
-const SUPERSEDED_NON_WORK_ITEM_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
-  "system_notice",
-  "notification",
-  "handoff",
-  "fork",
-  "run_interrupt_request",
-  "run_interrupt_result",
-  "secret_request",
-  "feedback_request",
-  "handoff_request",
-  "link_request",
-]);
-
-/** Non-message turn items that count as work after a pre-steer reply in a superseded attempt. */
-export function turnItemCountsAsSupersededWork(
-  itemType: OrchestrationV2TurnItem["type"] | undefined,
-): boolean {
-  return itemType === undefined || !SUPERSEDED_NON_WORK_ITEM_TYPES.has(itemType);
-}
-
-export type SupersededAttemptOutputEntry<Id extends string = string> =
-  | {
-      readonly kind: "assistant";
-      readonly id: Id;
-      readonly attemptId?: RunAttemptId | undefined;
-      readonly attemptStatus?: OrchestrationV2RunAttempt["status"] | undefined;
-      readonly attemptCompletedAt?: DateTime.Utc | null | undefined;
-      readonly phase?: AssistantMessagePhase | undefined;
-      readonly status?: AssistantMessageItem["status"] | undefined;
-      readonly streaming: boolean;
-      readonly completedAt: DateTime.Utc | null;
-      readonly ordinal?: number | undefined;
-    }
-  | {
-      readonly kind: "work";
-      readonly attemptId: RunAttemptId;
-      readonly attemptStatus: OrchestrationV2RunAttempt["status"];
-      readonly attemptCompletedAt: DateTime.Utc | null;
-      readonly startedAt?: DateTime.Utc | null | undefined;
-      readonly createdAt?: string | undefined;
-      readonly ordinal?: number | undefined;
-      readonly hasDeferredWork?: boolean | undefined;
-      readonly deferredWorkLastOrdinal?: number | undefined;
-    };
-
-/**
- * Assistant replies kept visible across superseded attempts: explicit final answers and the
- * last pre-steer completed reply when only already-running or post-supersession work followed.
- */
-export function selectRetainedSupersededAttemptAssistantIds<Id extends string>(
-  entries: ReadonlyArray<SupersededAttemptOutputEntry<Id>>,
-): ReadonlySet<Id> {
-  const replyIds = new Set<Id>();
-  const lastOutputByAttemptId = new Map<RunAttemptId, SupersededAttemptOutputEntry<Id>>();
-  for (const entry of entries) {
-    if (entry.kind === "assistant" && entry.phase === "final_answer") {
-      replyIds.add(entry.id);
-    }
-    if (entry.attemptStatus !== "superseded" || entry.attemptId === undefined) {
-      continue;
-    }
-    const previous = lastOutputByAttemptId.get(entry.attemptId);
-    const deferredEnd = previous?.kind === "work" ? previous.deferredWorkLastOrdinal : undefined;
-    if (deferredEnd !== undefined && entry.ordinal !== undefined && deferredEnd > entry.ordinal) {
-      continue;
-    }
-    if (entry.kind === "work" && entry.hasDeferredWork !== true) {
-      const workStart =
-        entry.startedAt ??
-        (entry.createdAt === undefined
-          ? undefined
-          : Option.getOrUndefined(DateTime.make(entry.createdAt)));
-      const supersededAt = entry.attemptCompletedAt;
-      if (
-        workStart !== undefined &&
-        ((supersededAt !== null && !DateTime.isLessThan(workStart, supersededAt)) ||
-          (previous?.kind === "assistant" &&
-            previous.completedAt !== null &&
-            DateTime.isLessThan(workStart, previous.completedAt)))
-      ) {
-        continue;
-      }
-    }
-    lastOutputByAttemptId.set(entry.attemptId, entry);
-  }
-  for (const entry of lastOutputByAttemptId.values()) {
-    const supersededAt = entry.kind === "assistant" ? (entry.attemptCompletedAt ?? null) : null;
-    if (
-      entry.kind === "assistant" &&
-      !entry.streaming &&
-      entry.phase === undefined &&
-      entry.status === "completed" &&
-      entry.completedAt !== null &&
-      supersededAt !== null &&
-      DateTime.isLessThan(entry.completedAt, supersededAt)
-    ) {
-      replyIds.add(entry.id);
-    }
-  }
-  return replyIds;
 }

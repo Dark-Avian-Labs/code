@@ -21,12 +21,13 @@ interface RecordedRegistration {
   readonly copies: Array<{ readonly source: string; readonly destination: string }>;
   readonly icons: Array<{ readonly path: string; readonly bytes: ReadonlyArray<number> }>;
   readonly renames: Array<{ readonly from: string; readonly to: string }>;
+  readonly links: Array<{ readonly target: string; readonly path: string }>;
 }
 
 const ICON_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const HANDLER_PATH = "/home/alice/.local/share/com.t3tools.T3Code/open-url";
 const CURRENT_HANDLER = DesktopLinuxUrlHandler.renderAppImageUrlHandler({
-  appImagePath: "/home/alice/Applications/T3-Code.AppImage",
+  appImagePath: "/home/alice/Applications/DAL-Code.AppImage",
   executablePath: process.execPath,
   pid: process.pid,
   t3Home: Option.none(),
@@ -37,11 +38,11 @@ const makeEnvironment = (path: Path.Path, overrides: Record<string, unknown> = {
     platform: "linux",
     isPackaged: true,
     isDevelopment: false,
-    displayName: "DAL Code (Alpha)",
+    displayName: "T3 Code (Alpha)",
     linuxDesktopEntryName: "com.t3tools.T3Code.desktop",
     linuxApplicationsDir: "/home/alice/.local/share/applications",
     desktopLauncherPath: Option.none(),
-    appImagePath: Option.some("/home/alice/Applications/T3-Code.AppImage"),
+    appImagePath: Option.some("/home/alice/Applications/DAL-Code.AppImage"),
     configuredT3Home: Option.none(),
     path,
     ...overrides,
@@ -127,6 +128,10 @@ const layerHandler = (
                 ? (input.existingHandler ?? CURRENT_HANDLER)
                 : (input.existingEntry ?? ""),
             ),
+          symlink: (target, path) =>
+            Effect.sync(() => {
+              recorded.links.push({ target, path });
+            }),
           rename: (from, to) =>
             Effect.sync(() => {
               recorded.renames.push({ from, to });
@@ -197,12 +202,13 @@ const emptyRecording = (): RecordedRegistration => ({
   copies: [],
   icons: [],
   renames: [],
+  links: [],
 });
 
 describe("DesktopLinuxUrlHandler", () => {
   it.each([
-    { from: "T3-Code-0.1.8-x86_64.AppImage", to: "T3-Code-x86_64.AppImage", restored: true },
-    { from: "T3-Code-x86_64.AppImage", to: "T3-Code-x86_64.AppImage", restored: false },
+    { from: "DAL-Code-0.1.8-x86_64.AppImage", to: "DAL-Code-x86_64.AppImage", restored: true },
+    { from: "DAL-Code-x86_64.AppImage", to: "DAL-Code-x86_64.AppImage", restored: false },
   ])("finds the launch path an update from $from to $to removed", ({ from, to, restored }) => {
     for (const dir of ["/home/alice/Applications", '/home/al ice/My "100%" $Apps\\x']) {
       const previous = dir + "/" + from;
@@ -284,13 +290,37 @@ describe("DesktopLinuxUrlHandler", () => {
       assert.include(
         recorded.files[0]?.content,
         DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
-          displayName: "DAL Code (Alpha)",
+          displayName: "T3 Code (Alpha)",
           execTarget: process.execPath,
           scheme: "t3code",
           iconPath: "/home/alice/.local/share/icons/com.t3tools.T3Code.desktop.png",
         }),
       );
     });
+  });
+
+  it.effect("registers a .deb install in a path with spaces so generic xdg-open finds it", () => {
+    const recorded = emptyRecording();
+    const execPath = process.execPath;
+
+    return Effect.gen(function* () {
+      process.execPath = "/opt/DAL Code (Beta)/t3code";
+      yield* runRegister(recorded, { environment: { appImagePath: Option.none() } });
+
+      // xdg-open's generic path takes the first Exec word without unquoting it.
+      const entry = recorded.files.find(({ path }) => path.endsWith(".desktop"))?.content ?? "";
+      const command = /^Exec=(\S+)/mu.exec(entry)?.[1];
+      assert.match(command ?? "", /^\/[^"]*\/[^/"]+$/u);
+      assert.notEqual(command, "/opt/T3");
+      assert.equal(recorded.links[0]?.target, process.execPath);
+      assert.deepEqual(recorded.renames, [{ from: recorded.links[0]?.path, to: command }]);
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          process.execPath = execPath;
+        }),
+      ),
+    );
   });
 
   it.effect("never fails startup when registration cannot complete", () => {

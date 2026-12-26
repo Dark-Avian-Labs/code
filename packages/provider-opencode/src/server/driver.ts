@@ -1,9 +1,7 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import {
-  ProviderDriverKind,
-  settingsSecretLiteral,
-  type ServerProviderModel,
-} from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -88,7 +86,6 @@ import {
   makePackageManagedProviderMaintenanceResolver,
   normalizeCommandPath,
   resolveProviderMaintenanceCapabilitiesEffect,
-  type ProviderMaintenanceCapabilitiesResolver,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
   haveProviderSnapshotSettingsChanged,
@@ -126,25 +123,16 @@ function openCodeNativeHome(commandPath: string): string | null {
   return match.index === 0 ? "/" : slashed.slice(0, match.index);
 }
 
-// Builds before 1.19 resolve a bare `upgrade` to 2.x, which the 1.x curl installer refuses
-// while still exiting 0, so native 1.x updates name this release and advertise it as latest.
-const OPENCODE_V1_LATEST_VERSION = "1.19.6";
-
 /** Update only within the installed package generation; 2.x converts the shared database in place. */
-export const openCodeUpdateFor = (
-  generation: ProbedOpenCode["generation"],
-): ProviderMaintenanceCapabilitiesResolver => {
-  const resolver = makePackageManagedProviderMaintenanceResolver({
+export const openCodeUpdateFor = (generation: ProbedOpenCode["generation"]) =>
+  makePackageManagedProviderMaintenanceResolver({
     provider: DRIVER_KIND,
     npmPackageName: generation === "v2" ? "@opencode/cli" : "opencode-ai",
     nativeUpdate: {
       // `isOpenCodeNativeCommandPath` is the curl installer's own binary. Name the
       // method so OpenCode does not have to infer it from `process.execPath`, which
       // fails when the binary is launched through a wrapper or shim.
-      args:
-        generation === "v2"
-          ? ["upgrade", "--method", "curl"]
-          : ["upgrade", OPENCODE_V1_LATEST_VERSION, "--method", "curl"],
+      args: ["upgrade", "--method", "curl"],
       isCommandPath: isOpenCodeNativeCommandPath,
       requiresCommandPath: true,
       // The curl installer writes to `$HOME/.opencode/bin`, so point HOME at the install it replaces.
@@ -158,20 +146,6 @@ export const openCodeUpdateFor = (
     // mise's `opencode` follows releases into 2.x, so it would upgrade 1.x across that line.
     mise: { tool: "opencode", upgrade: generation === "v2" },
   });
-  if (generation === "v2") return resolver;
-  return {
-    resolve: (context) =>
-      resolver
-        .resolve(context)
-        .pipe(
-          Effect.map((capabilities) =>
-            capabilities.update?.lockKey === `${DRIVER_KIND}-native`
-              ? { ...capabilities, latestVersion: OPENCODE_V1_LATEST_VERSION }
-              : capabilities,
-          ),
-        ),
-  };
-};
 
 type OpenCodeRuntimeProbe = Effect.Success<
   ReturnType<typeof makeOpenCodeRuntimeProbe<OpenCodeRuntime.OpenCodeRuntimeError>>
@@ -319,12 +293,6 @@ export const OpenCodeDriver: ProviderDriver<
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const digest = yield* Digest.Digest;
     const host = yield* ProviderHost.ProviderHost;
-    // OpenCode loads the directory it serves; the server cwd is $HOME on packaged desktop.
-    const machineDirectoryPath = pathService.join(
-      host.paths.providerStatusCacheDir,
-      "opencode-machine",
-    );
-    yield* fileSystem.makeDirectory(machineDirectoryPath, { recursive: true }).pipe(Effect.ignore);
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -428,7 +396,7 @@ export const OpenCodeDriver: ProviderDriver<
       binaryPath: effectiveConfig.binaryPath,
       serverUrl: effectiveConfig.serverUrl,
       serverPassword: effectiveConfig.serverPassword,
-      directory: machineDirectoryPath,
+      directory: host.paths.cwd,
       environment: processEnv,
       // Read at spawn, including after idle expiry. A shared server keeps its
       // setting until it exits so a toggle cannot interrupt another thread.
@@ -468,7 +436,7 @@ export const OpenCodeDriver: ProviderDriver<
     const catalogWatch = yield* makeOpenCode2CatalogWatch(processEnv);
     // An external server may not have the host's cwd; without a location it uses its own default.
     const machineDirectory = (connection: OpenCode2Server.OpenCode2Connection) =>
-      connection.external ? undefined : machineDirectoryPath;
+      connection.external ? undefined : host.paths.cwd;
     const followMachineCatalog = (connection: OpenCode2Server.OpenCode2Connection) =>
       catalogWatch.follow(
         connection.url,
@@ -605,7 +573,7 @@ export const OpenCodeDriver: ProviderDriver<
       );
     const serverOwner = yield* OpenCodeServerOwner.make({
       binaryPath: effectiveConfig.binaryPath,
-      directory: machineDirectoryPath,
+      directory: host.paths.cwd,
       ...(effectiveConfig.serverPassword ? { serverPassword: effectiveConfig.serverPassword } : {}),
       environment: processEnv,
     });
@@ -631,16 +599,14 @@ export const OpenCodeDriver: ProviderDriver<
       }),
     );
 
-    const rawLegacyUsageLimits = readOpenCodeGoUsageLimits({
-      enabled: effectiveConfig.enabled,
-      serverUrl: effectiveConfig.serverUrl,
-      environment: processEnv,
-    });
-    // External servers own their credentials, so only local instances read Go keys from disk.
-    const legacyUsageLimits = (
-      effectiveConfig.enabled && effectiveConfig.serverUrl.trim().length === 0
-        ? withUsageAccess(usageAccess, rawLegacyUsageLimits)
-        : rawLegacyUsageLimits
+    // Reads OpenCode's auth.json and credential table for the Go key.
+    const legacyUsageLimits = withUsageAccess(
+      usageAccess,
+      readOpenCodeGoUsageLimits({
+        enabled: effectiveConfig.enabled,
+        serverUrl: effectiveConfig.serverUrl,
+        environment: processEnv,
+      }),
     ).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
@@ -696,7 +662,7 @@ export const OpenCodeDriver: ProviderDriver<
             : Effect.void,
         provider: checkOpenCodeProviderStatus(
           effectiveConfig,
-          machineDirectoryPath,
+          host.paths.cwd,
           runtimeProbe.refresh,
           loadOpenCode2Models,
           processEnv,
@@ -1031,6 +997,7 @@ export const OpenCodeDriver: ProviderDriver<
                 }),
               ),
             ),
+      listsWorkspaceModels: true,
       workspaceRescans: Stream.merge(catalogWatch.rescans, Stream.fromQueue(skillRescans)),
       invalidateCaches: openCode2Server.forget,
       // On Windows a running server locks the executable the installer must replace.

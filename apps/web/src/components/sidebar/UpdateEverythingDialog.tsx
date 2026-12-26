@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import { EnvironmentId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as Atom from "effect/reactivity/Atom";
 import { ChevronRightIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part, Var } from "gt-react";
 import { Fragment, type ReactNode, type RefObject, useRef } from "react";
@@ -15,49 +15,30 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "../ui/alert-dialog";
+import { ServerUpdateErrorText } from "../ServerUpdateAction";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { ScrollArea } from "../ui/scroll-area";
-import {
-  type RestartingMachine,
-  resumesAfterRestart,
-  type UpdateEverythingRow,
-} from "./updateEverything.logic";
+import type { RestartingMachine, UpdateEverythingRow } from "./updateEverything.logic";
 
 const isRunning = (status: string) =>
   status === "preparing" || status === "starting" || status === "running";
 
-const countThreads = (
-  environmentIds: string,
-  get: Atom.AtomContext,
-  include: (thread: OrchestrationV2ThreadShell) => boolean,
-) =>
-  environmentIds
-    .split("\n")
-    .filter((id) => id !== "")
-    .reduce(
-      (count, id) =>
-        count +
-        get(environmentThreadShells.environmentThreadsAtom(EnvironmentId.make(id))).filter(include)
-          .length,
-      0,
-    );
-
 const runningThreadCountAtom = Atom.family((environmentIds: string) =>
-  Atom.make((get) => countThreads(environmentIds, get, (thread) => isRunning(thread.status))).pipe(
-    Atom.withLabel(`update-everything-running-threads:${environmentIds}`),
-  ),
-);
-
-const resumableThreadCountAtom = Atom.family((environmentIds: string) =>
   Atom.make((get) =>
-    countThreads(
-      environmentIds,
-      get,
-      (thread) => isRunning(thread.status) && resumesAfterRestart(thread),
-    ),
-  ).pipe(Atom.withLabel(`update-everything-resumable-threads:${environmentIds}`)),
+    environmentIds
+      .split("\n")
+      .filter((id) => id !== "")
+      .reduce(
+        (count, id) =>
+          count +
+          get(environmentThreadShells.environmentThreadsAtom(EnvironmentId.make(id))).filter(
+            (thread) => isRunning(thread.status),
+          ).length,
+        0,
+      ),
+  ).pipe(Atom.withLabel(`update-everything-running-threads:${environmentIds}`)),
 );
 
 interface UpdateEverythingDialogProps {
@@ -134,16 +115,23 @@ function UpdateEverythingDialogContent({
 }: UpdateEverythingDialogContentProps) {
   const gt = useGT();
   const m = useMessages();
-  const continuingMachines = restarts
-    .filter((machine) => machine.continuesThreads)
-    .map((machine) => machine.environmentId)
-    .join("\n");
-  const running = useAtomValue(
-    runningThreadCountAtom(restarts.map((machine) => machine.environmentId).join("\n")),
+  const stopped = useAtomValue(
+    runningThreadCountAtom(
+      restarts
+        .filter((machine) => !machine.continuesThreads)
+        .map((machine) => machine.environmentId)
+        .join("\n"),
+    ),
   );
-  const continuing = useAtomValue(resumableThreadCountAtom(continuingMachines));
-  const waitingOnApproval = useAtomValue(runningThreadCountAtom(continuingMachines)) - continuing;
-  const stopped = running - continuing;
+  const continuing = useAtomValue(
+    runningThreadCountAtom(
+      restarts
+        .filter((machine) => machine.continuesThreads)
+        .map((machine) => machine.environmentId)
+        .join("\n"),
+    ),
+  );
+  const running = stopped + continuing;
   const restarting = new Set(restarts.map((machine) => machine.environmentId));
   const updating = rows.filter((row) => row.app !== null || row.providers.length > 0);
   const skipped = rows.filter((row) => row.skipped !== null);
@@ -287,7 +275,9 @@ function UpdateEverythingDialogContent({
                         <span className="max-w-32 min-w-0">
                           <MiddleTruncate value={row.label} />
                         </span>
-                        <span className="wrap-anywhere">{row.skipped}</span>
+                        <span className="wrap-anywhere">
+                          <ServerUpdateErrorText message={row.skipped ?? ""} />
+                        </span>
                       </Fragment>
                     ))}
                   </div>
@@ -338,15 +328,6 @@ function UpdateEverythingDialogContent({
                       other: part`${{ count: continuing }} can resume after the restart.`,
                     },
                   )}`}`}
-            {waitingOnApproval > 0
-              ? ` ${gt`${plural(
-                  { count: waitingOnApproval },
-                  {
-                    one: part`${{ count: waitingOnApproval }} waiting on an approval will not resume: its approval will be cancelled.`,
-                    other: part`${{ count: waitingOnApproval }} waiting on approvals will not resume: their approvals will be cancelled.`,
-                  },
-                )}`}`
-              : null}
           </p>
         ) : null}
         <AlertDialogClose ref={cancelRef} render={<Button variant="outline" disabled={busy} />}>

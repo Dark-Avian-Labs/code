@@ -9,17 +9,18 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import * as Electron from "electron";
-import { AppImageUpdater, autoUpdater, DebUpdater, MacUpdater } from "electron-updater";
+import {
+  AppImageUpdater,
+  autoUpdater,
+  CancellationToken,
+  DebUpdater,
+  MacUpdater,
+} from "electron-updater";
+
+import { CLOSE_INHERITED_FDS_THEN_EXEC } from "./appImageRelaunch.ts";
 
 type AutoUpdater = typeof autoUpdater;
 type SpawnLog = (cmd: string, args?: Array<string>, ...rest: Array<unknown>) => Promise<boolean>;
-
-// Electron holds the AppImage runtime's keepalive pipe and some files without O_CLOEXEC; a
-// relaunched AppImage inherits them, so old runtimes and FUSE mounts never exit. bash (AppRun
-// already needs it; dash cannot close multi-digit fds) closes them before exec'ing the AppImage.
-// -p skips BASH_ENV and exported functions in the helper only; the AppImage still receives both.
-const CLOSE_INHERITED_FDS_THEN_EXEC =
-  'for fd in /proc/self/fd/*; do fd=${fd##*/}; case $fd in *[!0-9]*|[012]) ;; *) eval "exec $fd>&-" ;; esac; done; exec "$@"';
 
 const relaunchWithoutInheritedDescriptors = (updater: AppImageUpdater) => {
   const spawnLog = (AppImageUpdater.prototype as unknown as { spawnLog: SpawnLog }).spawnLog;
@@ -50,18 +51,6 @@ interface DebUpdaterInternals {
   sanitizeEnvPath: (envPath: string) => string;
   doInstall: (options: { readonly isForceRunAfter: boolean }) => boolean;
 }
-
-class SudoCommandError extends Schema.TaggedError<SudoCommandError>()("SudoCommandError", {
-  command: Schema.String,
-  exitCode: Schema.NullOr(Schema.Number),
-  stderr: Schema.String,
-}) {
-  override get message(): string {
-    const detail = this.stderr.trim();
-    return `Command ${this.command} exited with code ${this.exitCode}${detail ? `: ${detail}` : ""}`;
-  }
-}
-const isSudoCommandError = Schema.is(SudoCommandError);
 
 // DebUpdater runs pkexec/sudo and dpkg through spawnSync, which freezes the main thread for the
 // whole polkit prompt and install. This resolves the exact command it would run (sudo choice,
@@ -94,7 +83,7 @@ const runWithSudoInBackground = (updater: DebUpdaterInternals, commandWithArgs: 
     child.once("close", (status) => {
       if (status === 0) return resolve();
       updater._logger.error(stderr);
-      reject(new SudoCommandError({ command: cmd, exitCode: status, stderr }));
+      reject(new Error(`Command ${cmd} exited with code ${status}`));
     });
   });
 };
@@ -126,11 +115,6 @@ const installDebInBackground = async (
   try {
     await runWithSudoInBackground(updater, install!).catch((error) => {
       if (install![0] !== "dpkg") throw error;
-      // dpkg exits 0-2; 126/127 come from pkexec (dismissed, not authorized) or the shell,
-      // so dpkg never ran and apt-get would only prompt again and relaunch the old version.
-      if (isSudoCommandError(error) && (error.exitCode === 126 || error.exitCode === 127)) {
-        throw error;
-      }
       updater._logger.warn(String(error instanceof Error ? error.message : error));
       updater._logger.warn(
         "dpkg installation failed, trying to fix broken dependencies with apt-get",
@@ -191,13 +175,6 @@ export class ElectronUpdaterQuitAndInstallError extends Schema.TaggedError<Elect
     return `Electron updater failed to quit and install the update on channel ${this.channel ?? "default"} (silent: ${this.isSilent}, force run after: ${this.isForceRunAfter}).`;
   }
 }
-
-export const ElectronUpdaterError = Schema.Union([
-  ElectronUpdaterCheckForUpdatesError,
-  ElectronUpdaterDownloadUpdateError,
-  ElectronUpdaterQuitAndInstallError,
-]);
-export type ElectronUpdaterError = typeof ElectronUpdaterError.Type;
 
 export class ElectronUpdater extends Context.Service<
   ElectronUpdater,
@@ -363,12 +340,18 @@ export const make = ElectronUpdater.of({
       catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ channel, cause }),
     }).pipe(Effect.asVoid);
   }),
-  downloadUpdate: Effect.suspend(() => {
+  downloadUpdate: Effect.callback<void, ElectronUpdaterDownloadUpdateError>((resume) => {
     const channel = autoUpdater.channel;
-    return Effect.tryPromise({
-      try: () => autoUpdater.downloadUpdate(),
-      catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
-    }).pipe(Effect.asVoid);
+    const token = new CancellationToken();
+    const settled = Promise.try(() => autoUpdater.downloadUpdate(token)).then(
+      () => resume(Effect.void),
+      (cause) => resume(Effect.fail(new ElectronUpdaterDownloadUpdateError({ channel, cause }))),
+    );
+    // electron-updater reuses the same promise across channels until cancellation cleanup finishes.
+    return Effect.promise(() => {
+      token.cancel();
+      return settled;
+    });
   }),
   prepareInstall: prepareInstall(),
   quitAndInstall: Effect.fn("ElectronUpdater.quitAndInstall")(function ({

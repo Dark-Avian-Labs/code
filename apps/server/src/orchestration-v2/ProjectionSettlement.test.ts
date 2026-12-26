@@ -1,30 +1,43 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2Run,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   RunId,
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { makeMcpTestBaseLayer } from "../../testkit/McpToolkitSupport.ts";
+import {
+  gitManagerTestLayer,
+  pullRequestServiceTestLayer,
+} from "../../testkit/PullRequestFixtures.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { isAutoSettlementCandidate, resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
+import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const layerSql = ProjectionStore.layer.pipe(
   Layer.provide(NodeCrypto.layerDigest),
@@ -165,28 +178,7 @@ it.effect(
         yield* createRun(yield* createThread(status), status);
       }
       const queued = yield* createThread("queued");
-      const queuedRunId = yield* createRun(queued, "queued");
-      // thread.settle drops an automatic queued message, so the thread stays a candidate.
-      yield* store.apply({
-        id: EventId.make("event:settlement:queued:message"),
-        type: "message.updated",
-        threadId: queued,
-        occurredAt: old,
-        payload: {
-          createdBy: "agent",
-          creationSource: "mcp",
-          id: MessageId.make(`message:${queuedRunId}`),
-          threadId: queued,
-          runId: null,
-          nodeId: null,
-          role: "user",
-          text: "Queued by an agent",
-          attachments: [],
-          streaming: false,
-          createdAt: old,
-          updatedAt: old,
-        },
-      });
+      yield* createRun(queued, "queued");
       const blocked = yield* createThread("blocked");
       yield* store.apply({
         id: EventId.make("event:settlement:request"),
@@ -309,7 +301,7 @@ it.effect(
       const candidates = yield* store.getSettlementCandidates();
       const shell = yield* store.getShellSnapshot({ location: "active" });
       const eligible = candidates.filter((thread) =>
-        isAutoSettlementCandidate(thread, DateTime.toEpochMillis(now)),
+        ThreadSettlementService.isAutoSettlementCandidate(thread, DateTime.toEpochMillis(now)),
       );
       assert.deepEqual(
         new Set(eligible.map((thread) => thread.id)),
@@ -333,7 +325,12 @@ it.effect(
         new Set(eligible.map((thread) => thread.id)),
         new Set(
           shell.threads
-            .filter((thread) => isAutoSettlementCandidate(thread, DateTime.toEpochMillis(now)))
+            .filter((thread) =>
+              ThreadSettlementService.isAutoSettlementCandidate(
+                thread,
+                DateTime.toEpochMillis(now),
+              ),
+            )
             .map((thread) => thread.id),
         ),
       );
@@ -354,8 +351,8 @@ it.effect(
           autoSettleOnMerge: false,
         };
         assert.deepEqual(
-          resolveAutoSettlementAt({ ...settings, thread: candidate }),
-          resolveAutoSettlementAt({
+          ThreadSettlementService.resolveAutoSettlementAt({ ...settings, thread: candidate }),
+          ThreadSettlementService.resolveAutoSettlementAt({
             ...settings,
             thread: {
               ...expected,
@@ -386,57 +383,128 @@ const pullRequestLink = (number: number) => ({
   stack: null,
 });
 
-it.effect("sql: a failed thread holding a queued user message is not a settlement candidate", () =>
+it.effect("a shared branch lookup settles only threads that linked the PR before merge", () =>
   Effect.gen(function* () {
-    const store = yield* ProjectionStore.ProjectionStoreV2;
-    const threadId = yield* createThread("failed-with-queued");
-    const failedRunId = yield* createRun(threadId, "failed");
-    const messageId = MessageId.make("message:settlement:queued-after-failure");
-    yield* store.apply({
-      id: EventId.make("event:settlement:queued-after-failure:message"),
-      type: "message.updated",
-      threadId,
-      occurredAt: old,
-      payload: {
-        createdBy: "user",
-        creationSource: "web",
-        id: messageId,
-        threadId,
-        runId: null,
-        nodeId: null,
-        role: "user",
-        text: "Queued while the last turn failed",
-        attachments: [],
-        streaming: false,
-        createdAt: old,
-        updatedAt: old,
+    yield* TestClock.setTime(DateTime.toEpochMillis(now));
+    const staleLookup = yield* Deferred.make<void>();
+    const mergedLookup = yield* Deferred.make<void>();
+    let stale = true;
+    const mergedAt = DateTime.formatIso(DateTime.subtract(now, { hours: 2 }));
+    const link = {
+      ...pullRequestLink(42),
+      source: "agent" as const,
+      snapshot: {
+        state: "merged" as const,
+        title: "Branch change",
+        headBranch: "feature",
+        baseBranch: "main",
+        isDraft: false,
+        updatedAt: mergedAt,
+        syncedAt: mergedAt,
+        mergedAt,
       },
-    });
-    const failedRun = (yield* store.getThreadProjection(threadId)).runs.find(
-      (run) => run.id === failedRunId,
-    )!;
-    yield* store.apply({
-      id: EventId.make("event:settlement:queued-after-failure:run"),
-      type: "run.created",
-      threadId,
-      occurredAt: old,
-      payload: {
-        ...failedRun,
-        id: RunId.make("run:settlement:queued-after-failure"),
-        ordinal: 2,
-        userMessageId: messageId,
-        status: "queued",
-        startedAt: null,
-        completedAt: null,
-        queueHeld: true,
-      },
-    });
+    };
+    const dependencies = Layer.mergeAll(
+      PendingSettleScripts.layer,
+      pullRequestServiceTestLayer(),
+      gitManagerTestLayer({
+        branchPullRequest: () =>
+          Deferred.succeed(stale ? staleLookup : mergedLookup, undefined).pipe(
+            Effect.as({
+              number: link.number,
+              url: link.url,
+              repositoryKey: `${link.host}/${link.repository}`,
+              title: link.snapshot.title,
+              headRef: "feature",
+              baseRef: "main",
+              updatedAt: mergedAt,
+              ...(stale
+                ? {
+                    state: "closed" as const,
+                    closedAt: DateTime.formatIso(DateTime.subtract(now, { hours: 3 })),
+                  }
+                : { state: "merged" as const, mergedAt }),
+            }),
+          ),
+      }),
+    ).pipe(
+      Layer.provideMerge(
+        makeMcpTestBaseLayer({
+          settings: {
+            sidebarAutoSettleOnMerge: false,
+            sidebarAutoSettleAfterDays: 30,
+            sidebarAutoSettleKeepPullRequests: true,
+          },
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const fs = yield* FileSystem.FileSystem;
+      yield* projects.create({
+        projectId: ProjectId.make("project:settlement"),
+        commandId: CommandId.make("settlement:project"),
+        title: "Fork",
+        workspaceRoot: yield* fs.makeTempDirectoryScoped(),
+      });
+      const unlinked = yield* createThread("unlinked");
+      const owner = yield* createThread("owner", { pullRequests: [link] });
+      const missingTime = yield* createThread("missing-time", {
+        pullRequests: [{ ...link, snapshot: { ...link.snapshot, mergedAt: null } }],
+      });
+      const late = yield* createThread("late", {
+        pullRequests: [{ ...link, linkedAt: DateTime.formatIso(now) }],
+      });
+      const other = yield* createThread("other", {
+        pullRequests: [
+          {
+            ...link,
+            repository: "other/repository",
+            url: "https://github.com/other/repository/pull/42",
+          },
+        ],
+      });
+      const unfinished = yield* createThread("unfinished", {
+        pullRequests: [link, pullRequestLink(43)],
+      });
+      const stack = yield* createThread("stack", {
+        settledOverride: "active",
+        snoozedAt: DateTime.subtract(now, { hours: 1 }),
+        snoozedUntil: DateTime.add(now, { hours: 1 }),
+        pullRequests: [
+          link,
+          {
+            ...pullRequestLink(43),
+            source: "stack",
+            snapshot: {
+              ...link.snapshot,
+              headBranch: "next",
+              baseBranch: "feature",
+              mergedAt: DateTime.formatIso(now),
+            },
+          },
+        ],
+      });
+      const service = yield* ThreadSettlementService.make;
+      yield* service.start();
+      yield* Deferred.await(staleLookup);
+      yield* service.drain;
+      // A cached close before a reopen and merge must not bypass the merge setting.
+      assert.isNull((yield* store.getThread(owner)).settledAt);
 
-    const candidate = (yield* store.getSettlementCandidates()).find(
-      (thread) => thread.id === threadId,
-    )!;
-    assert.isFalse(isAutoSettlementCandidate(candidate, DateTime.toEpochMillis(now)));
-  }).pipe(Effect.provide(layerSql)),
+      stale = false;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({ sidebarAutoSettleOnMerge: true });
+      yield* Deferred.await(mergedLookup);
+      yield* service.drain;
+      const ids = [unlinked, owner, missingTime, late, other, unfinished, stack];
+      const settled = yield* Effect.filter(ids, (id) =>
+        store.getThread(id).pipe(Effect.map((thread) => thread.settledAt !== null)),
+      );
+      assert.deepEqual(settled, [owner, missingTime, stack]);
+    }).pipe(Effect.provide(dependencies));
+  }),
 );
 
 it.effect("sql: lists only active threads with pull request links, oldest first", () =>

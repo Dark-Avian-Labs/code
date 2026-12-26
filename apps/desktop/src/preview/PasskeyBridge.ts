@@ -197,38 +197,6 @@ const credentialFromGetResult = (data: Extract<GetCredentialResult, { success: t
 const abortReason = (signal: AbortSignal) =>
   signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 
-export function installPasskeyGate(allowed: () => Promise<unknown>) {
-  if (typeof CredentialsContainer === "undefined") return;
-  const container = CredentialsContainer.prototype;
-  const gate = (native: (options?: never) => Promise<Credential | null>) =>
-    async function (
-      this: CredentialsContainer,
-      options?: CreationOptions & CredentialRequestOptions,
-    ): Promise<Credential | null> {
-      if (options?.publicKey && options.mediation !== "conditional") {
-        const signal = options.signal;
-        if (signal?.aborted) throw abortReason(signal);
-        const allow = await new Promise<unknown>((resolve, reject) => {
-          const onAbort = () => signal && reject(abortReason(signal));
-          signal?.addEventListener("abort", onAbort, { once: true });
-          allowed()
-            .catch(() => false)
-            .then(resolve)
-            .finally(() => signal?.removeEventListener("abort", onAbort));
-        });
-        if (allow !== true) throw ceremonyError("NotAllowedError");
-      }
-      return Reflect.apply(native, this, [options]);
-    };
-  for (const key of ["create", "get"] as const) {
-    Object.defineProperty(container, key, {
-      value: gate(container[key]),
-      configurable: true,
-      writable: true,
-    });
-  }
-}
-
 /** Keep conditional requests native so autofill and upgrades cannot open a modal sheet unprompted. */
 export function installPasskeyBridge(invoke: InvokePasskeyCeremony) {
   if (typeof CredentialsContainer === "undefined" || typeof PublicKeyCredential === "undefined") {
@@ -272,9 +240,7 @@ export function installPasskeyBridge(invoke: InvokePasskeyCeremony) {
     container,
     "create",
     function create(this: CredentialsContainer, options?: CreationOptions) {
-      return options?.publicKey &&
-        options.mediation !== "conditional" &&
-        options.mediation !== "silent"
+      return options?.publicKey && options.mediation !== "conditional"
         ? run(PASSKEY_CREATE_CHANNEL, options.publicKey, options.signal)
         : Reflect.apply(nativeCreate, this, [options]);
     },
@@ -283,9 +249,7 @@ export function installPasskeyBridge(invoke: InvokePasskeyCeremony) {
     container,
     "get",
     function get(this: CredentialsContainer, options?: CredentialRequestOptions) {
-      return options?.publicKey &&
-        options.mediation !== "conditional" &&
-        options.mediation !== "silent"
+      return options?.publicKey && options.mediation !== "conditional"
         ? run(PASSKEY_GET_CHANNEL, options.publicKey, options.signal)
         : Reflect.apply(nativeGet, this, [options]);
     },

@@ -4,7 +4,7 @@ import {
   type IssueComment,
   type IssueEvent,
   type IssueState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
 import {
   IssueTrackerError,
   type IssueScopeTarget,
@@ -14,7 +14,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { definition, withoutOwnerMark } from "../shared/definition.ts";
+import { definition } from "../shared/definition.ts";
 import * as TanStackSourceApi from "./TanStackSourceApi.ts";
 import * as Hosts from "./tanStackSourceHosts.ts";
 import * as Json from "./tanStackSourceJson.ts";
@@ -95,10 +95,8 @@ type IssueDetail = typeof IssueDetail.Type;
 const Created = Schema.Struct({ number: Schema.Int });
 const PAGE_LIMIT = 5;
 
-const repositoryOf = (scope: string) =>
-  Hosts.tanStackSourceRepositoryPath(scope) ?? withoutOwnerMark(scope);
 const issueUrl = (host: string, scope: string, number: number | string) =>
-  `https://${host}/@${repositoryOf(scope)}/issues/${number}`;
+  `https://${host}/@${scope}/issues/${number}`;
 const assigneeLogin = (assignee: typeof Assignee.Type) =>
   typeof assignee === "string" ? assignee : assignee.username;
 const pullState = (state: string) =>
@@ -235,7 +233,6 @@ export const make = Effect.gen(function* () {
   const tracker: IssueTrackerApi = {
     kind: KIND,
     capabilities: CAPABILITIES,
-    readsPublicHostWithoutCheckout: true,
     getViewer: (input) =>
       read("getViewer", input, { path: "/user" }, Json.SourceUser).pipe(
         Effect.map((user) => user.username),
@@ -292,7 +289,6 @@ export const make = Effect.gen(function* () {
         return yield* failure("getIssue", `#${input.key} is a pull request, not an issue.`);
       const { comments, events } = toConversation(detail, input);
       const latest = detail.timeline.reduce((newest, entry) => Math.max(newest, entry.at), 0);
-      const repository = repositoryOf(input.scope);
       return {
         ...toSummary(detail, input, latest),
         commentCount: detail.comments ?? comments.length,
@@ -310,10 +306,10 @@ export const make = Effect.gen(function* () {
         commentsCursor: detail.next,
         events,
         linkedPullRequests: (detail.fixedBy ?? []).map((pull) => ({
-          repository,
+          repository: input.scope,
           number: pull.number,
           title: pull.title.trim() || `#${pull.number}`,
-          url: Json.pullUrl(input.host, repository, pull.number),
+          url: Json.pullUrl(input.host, input.scope, pull.number),
           state: pullState(pull.state),
           isDraft: false,
           closesIssue: true,

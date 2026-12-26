@@ -1,7 +1,7 @@
 import { routineSpan } from "@t3tools/shared/routineSpan";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -125,9 +125,8 @@ export class EnvironmentRegistry extends Context.Service<
     /** Counts sign-out cleanups, each of which ends the T3 Connect listings before it. */
     readonly relayGeneration: Effect.Effect<number>;
     /**
-     * Fails when the route would add a new address to a saved user environment, or names a
-     * platform-managed one. Pairing that does not target an environment checks this, because the
-     * server reports its own environment id.
+     * Fails when the route would add a new address to a saved user environment. Pairing that does
+     * not target an environment checks this, because the server reports its own environment id.
      */
     readonly assertKnownAddress: (
       route: ConnectionRoute,
@@ -329,7 +328,6 @@ export const make = Effect.gen(function* () {
   const pinnedEnvironmentIds = yield* Ref.make<ReadonlySet<EnvironmentId>>(
     initialPinnedEnvironmentIds,
   );
-  const settingsMaster = yield* SubscriptionRef.make<EnvironmentId | null>(initialSettingsMaster);
   const lastConnectedRoutes = yield* Ref.make<ReadonlyMap<EnvironmentId, string>>(
     initialLastConnectedRoutes,
   );
@@ -538,6 +536,7 @@ export const make = Effect.gen(function* () {
     },
   ) =>
     Stream.suspend(() => {
+      // Only removal resets; a replacement supervisor for the same environment keeps cached state.
       // Stays set until `onRemoved` finishes so a rapid re-add that interrupts a pending reset
       // still runs `onRemoved` before starting the replacement supervisor's stream.
       let hadSupervisor = false;
@@ -560,7 +559,7 @@ export const make = Effect.gen(function* () {
           (previous, current) => Option.getOrNull(previous) === Option.getOrNull(current),
         ),
         Stream.switchMap((current) => {
-          if (hadSupervisor) needsReset = true;
+          if (hadSupervisor && Option.isNone(current)) needsReset = true;
           hadSupervisor = Option.isSome(current);
           const reset =
             needsReset && options?.onRemoved !== undefined
@@ -668,15 +667,8 @@ export const make = Effect.gen(function* () {
     route: ConnectionRoute,
   ) {
     const environmentId = route.target.environmentId;
+    if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return;
     const saved = (yield* SubscriptionRef.get(entries)).get(environmentId);
-    if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
-      return yield* new ConnectionBlockedError({
-        reason: "configuration",
-        ...translatableDetail(
-          msg`That machine reports the same environment ID as ${{ host: saved?.target.label ?? "an environment this app already manages" }}, so it can't be added. This happens when one machine's T3 data was copied to another.`,
-        ),
-      });
-    }
     if (
       saved !== undefined &&
       findRouteToSameAddress(connectionRoutes(saved), route) === undefined
@@ -706,11 +698,11 @@ export const make = Effect.gen(function* () {
     const save = withLeaseLock(
       environmentId,
       Effect.gen(function* () {
-        if (options?.knownAddressOnly === true) {
-          yield* assertKnownAddress(incoming);
-        }
         if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
           return false;
+        }
+        if (options?.knownAddressOnly === true) {
+          yield* assertKnownAddress(incoming);
         }
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
         if (
@@ -740,13 +732,11 @@ export const make = Effect.gen(function* () {
         const pinned = (yield* Ref.get(pinnedEnvironmentIds)).has(environmentId);
         let entry: ConnectionCatalogEntry = pinned ? { ...registered, pinned: true } : registered;
         if (previous !== undefined) {
-          const replacedId =
-            sameAddress === undefined ? undefined : connectionRouteId(sameAddress.target);
-          // Routes that borrowed the replaced route's token would keep sending it.
-          const routes =
-            replacedId === undefined || replacedId === connectionRouteId(incoming.target)
-              ? existing
-              : routesAfterRemoving(existing, replacedId);
+          const routes = existing.filter(
+            (existing) =>
+              existing !== sameAddress ||
+              connectionRouteId(existing.target) === connectionRouteId(incoming.target),
+          );
           const next = withRoutes(previous, upsertRoute(routes, incoming));
           if (next.addressesChanged) {
             yield* forgetRoutingTrust(environmentId, "register-connection");
@@ -1059,10 +1049,10 @@ export const make = Effect.gen(function* () {
       next.delete(environmentId);
       return next;
     });
+    yield* forgetLastConnectedRoute(environmentId);
     if ((yield* SubscriptionRef.get(settingsMaster)) === environmentId) {
       yield* SubscriptionRef.set(settingsMaster, null);
     }
-    yield* forgetLastConnectedRoute(environmentId);
     yield* SubscriptionRef.update(entries, (current) => {
       const next = new Map(current);
       next.delete(environmentId);
@@ -1359,6 +1349,8 @@ export const make = Effect.gen(function* () {
       }),
     );
   });
+
+  const settingsMaster = yield* SubscriptionRef.make<EnvironmentId | null>(initialSettingsMaster);
 
   const setSettingsMaster = Effect.fn("EnvironmentRegistry.setSettingsMaster")(function* (
     environmentId: EnvironmentId | null,

@@ -137,6 +137,7 @@ private final class ComposerTextView: UITextView {
   var submitTitle = "Send Message"
   var alternateSubmitTitle = "Send Message"
   private var bypassTextPasteInterception = false
+  private var isShowingInlinePrediction = false
 
   override var keyCommands: [UIKeyCommand]? {
     var commands = super.keyCommands ?? []
@@ -366,7 +367,7 @@ private final class ComposerTextView: UITextView {
         let load = { (suggestedName: String?) in
           _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
             // The provider deletes its file when this handler returns.
-            let file = url.flatMap { Self.copyTemporaryFile($0, suggestedName: suggestedName, type: type) }
+            let file = Self.copyTemporaryFile(url, suggestedName: suggestedName, type: type)
             lock.lock()
             files[index] = file
             lock.unlock()
@@ -443,8 +444,38 @@ private final class ComposerTextView: UITextView {
     replaceDisplayRange(selectedRange)
   }
 
+  /// iOS shows an inline prediction by adding grey marked text after the caret. Compositions, such
+  /// as Japanese, use marked text too, but the user typed those, so they stay in the draft.
+  override func setAttributedMarkedText(_ markedText: NSAttributedString?, selectedRange: NSRange) {
+    isShowingInlinePrediction =
+      markedText.map {
+        $0.length > 0 && $0.attribute(.foregroundColor, at: 0, effectiveRange: nil) != nil
+      } == true && NSEqualRanges(selectedRange, NSRange(location: 0, length: 0))
+    super.setAttributedMarkedText(markedText, selectedRange: selectedRange)
+  }
+
+  override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+    isShowingInlinePrediction = false
+    super.setMarkedText(markedText, selectedRange: selectedRange)
+  }
+
+  private var inlinePredictionRange: NSRange? {
+    guard isShowingInlinePrediction, let marked = markedTextRange else { return nil }
+    return NSRange(
+      location: offset(from: beginningOfDocument, to: marked.start),
+      length: offset(from: marked.start, to: marked.end)
+    )
+  }
+
+  /// The draft: everything in the editor except an inline prediction the user has not accepted.
   func serializedText() -> String {
-    serializedText(in: NSRange(location: 0, length: attributedText.length))
+    let length = attributedText.length
+    guard let prediction = inlinePredictionRange else {
+      return serializedText(in: NSRange(location: 0, length: length))
+    }
+    let end = NSMaxRange(prediction)
+    return serializedText(in: NSRange(location: 0, length: prediction.location))
+      + serializedText(in: NSRange(location: end, length: length - end))
   }
 
   func serializedText(in range: NSRange) -> String {
@@ -492,6 +523,9 @@ private final class ComposerTextView: UITextView {
         sourceOffset += attributeRange.length
       }
     }
+    if let prediction = inlinePredictionRange, prediction.location < boundedOffset {
+      sourceOffset -= min(boundedOffset, NSMaxRange(prediction)) - prediction.location
+    }
     return sourceOffset
   }
 
@@ -526,25 +560,30 @@ private final class ComposerTextView: UITextView {
   }
 
   /// JS reads the attachment's name back from `<uuid>-<name>`.
-  private static func copyTemporaryFile(_ source: URL, suggestedName: String?, type: UTType) -> String? {
-    let fileExtension = source.pathExtension.isEmpty
+  /// A failed load or copy still returns the URL, so JS reports the missing file by name.
+  private static func copyTemporaryFile(_ source: URL?, suggestedName: String?, type: UTType) -> String? {
+    let sourceExtension = source?.pathExtension ?? ""
+    let fileExtension = sourceExtension.isEmpty
       ? type.preferredFilenameExtension ?? ""
-      : source.pathExtension
-    var name = (suggestedName ?? source.lastPathComponent).replacingOccurrences(of: "/", with: "-")
+      : sourceExtension
+    var name = (suggestedName ?? source?.lastPathComponent ?? "file").replacingOccurrences(of: "/", with: "-")
     if !fileExtension.isEmpty,
        (name as NSString).pathExtension.lowercased() != fileExtension.lowercased() {
       name += ".\(fileExtension)"
     }
-    do {
-      let destination = try temporaryPasteDirectory()
-        .appendingPathComponent("\(UUID().uuidString)-\(name)")
-      try FileManager.default.copyItem(at: source, to: destination)
-      // Copies keep the source's date, which the stale-file sweep reads.
-      try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
-      return destination.absoluteString
-    } catch {
+    let prefix = "\(UUID().uuidString)-"
+    // Keep the tail, which has the extension, within the 255-byte filename limit.
+    while prefix.utf8.count + name.utf8.count > 255 {
+      name.removeFirst()
+    }
+    guard let destination = try? temporaryPasteDirectory().appendingPathComponent(prefix + name) else {
       return nil
     }
+    if let source, (try? FileManager.default.copyItem(at: source, to: destination)) != nil {
+      // Copies keep the source's date, which the stale-file sweep reads.
+      try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+    }
+    return destination.absoluteString
   }
 
   private static func temporaryPasteDirectory() throws -> URL {
@@ -1518,8 +1557,11 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
       // its current height can clip TextKit's laid-out line fragments.
       let fittedHeight = textView.sizeThatFits(CGSize(width: bounds.width, height: .greatestFiniteMagnitude)).height
         - textView.textContainerInset.top - textView.textContainerInset.bottom
-      measuredHeight = min(lineHeight * 4, fittedHeight)
-      width = fittedHeight <= lineHeight + 0.5
+      // Stacked marks (Thai tone over vowel) fit a few points past the fixed line height,
+      // so anything under 1.5 lines is one line, matching useCompactComposerEditor.
+      let isSingleLine = fittedHeight < lineHeight * 1.5
+      measuredHeight = isSingleLine ? lineHeight : min(lineHeight * 4, fittedHeight)
+      width = isSingleLine
         ? textView.layoutManager.usedRect(for: textView.textContainer).width
         : 0
     }

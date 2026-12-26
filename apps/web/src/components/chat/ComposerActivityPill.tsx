@@ -1,5 +1,4 @@
 import {
-  approvalDetail,
   FULL_ACCESS_OVERRIDE_QUESTION,
   fullAccessOverrideExplanation,
   PUSH_HOOKS_APPROVAL_LABEL,
@@ -7,12 +6,9 @@ import {
 } from "@t3tools/client-runtime/state/thread-requests";
 import type { SecretRequestItem } from "@t3tools/client-runtime/secret-request";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
-import type {
-  EnvironmentId,
-  ProviderApprovalDecision,
-  RuntimeRequestId,
-  ScopedThreadRef,
-} from "@t3tools/contracts";
+import type { EnvironmentId, RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ChevronDownIcon,
@@ -30,6 +26,8 @@ import { cn } from "~/lib/utils";
 import { Button, InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Spinner } from "../ui/spinner";
+import { FileLinkOpenerContext } from "../files/fileLinkOpener";
+import { openFileLinkFromChat } from "../files/FilePreviewDialog";
 import { ApprovalText } from "./ApprovalText";
 import { resolveComposerActivityPill } from "./composerActivityPill.logic";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
@@ -67,8 +65,6 @@ export function ComposerActivityPill(props: {
   readonly cwd: string | null;
   readonly canOperateThread: boolean;
   readonly pendingUserInputs: PendingUserInput[];
-  readonly holdingUserInput: boolean;
-  readonly onRevealPendingQuestions: () => void;
   readonly pendingApprovals: ReadonlyArray<PendingApproval>;
   readonly heldApprovalRequestIds: ReadonlySet<string>;
   readonly pendingSecretRequests: ReadonlyArray<SecretRequestItem>;
@@ -140,16 +136,10 @@ export function ComposerActivityPill(props: {
     );
   }
 
-  const isHeldQuestion = state.kind === "question" && props.holdingUserInput;
-  const isCollapsed = isHeldQuestion || collapsedRequestId === state.requestId;
+  const isCollapsed = collapsedRequestId === state.requestId;
   const isExpanded = !isCollapsed;
 
   const toggleExpanded = () => {
-    if (isHeldQuestion) {
-      props.onRevealPendingQuestions();
-      setCollapsedRequestId((current) => (current === state.requestId ? null : current));
-      return;
-    }
     setCollapsedRequestId((current) => (current === state.requestId ? null : state.requestId));
   };
 
@@ -213,7 +203,7 @@ export function ComposerActivityPill(props: {
               </>
             ) : (
               <ApprovalText
-                text={approvalDetail(approval, m) || m(presentation.label)}
+                text={approval.detail || m(presentation.label)}
                 label={m(presentation.detailLabel)}
                 {...(approval.requestKind === "command"
                   ? {}
@@ -293,25 +283,26 @@ export function ComposerActivityPill(props: {
     }
     expandedContent = (
       <div data-activity="question" className="max-h-72 overflow-y-auto overscroll-contain">
-        <ComposerPendingUserInputPanel
-          embeddedInActivityPill
-          collapsed={isCollapsed}
-          pendingUserInputs={props.pendingUserInputs}
-          onReveal={props.holdingUserInput ? props.onRevealPendingQuestions : undefined}
-          cwd={props.cwd ?? undefined}
-          threadRef={props.threadRef}
-          disabled={!props.canOperateThread}
-          respondingRequestIds={
-            props.activePendingIsResponding
-              ? [...props.respondingRequestIds, prompt.requestId]
-              : props.respondingRequestIds
-          }
-          answers={props.activePendingDraftAnswers}
-          questionIndex={props.activePendingQuestionIndex}
-          onToggleOption={props.onSelectActivePendingUserInputOption}
-          onAdvance={props.onAdvanceActivePendingUserInput}
-          onDismiss={props.onDismissActivePendingUserInput}
-        />
+        <FileLinkOpenerContext value={openFileLinkFromChat}>
+          <ComposerPendingUserInputPanel
+            embeddedInActivityPill
+            collapsed={isCollapsed}
+            pendingUserInputs={props.pendingUserInputs}
+            cwd={props.cwd ?? undefined}
+            threadRef={props.threadRef}
+            disabled={!props.canOperateThread}
+            respondingRequestIds={
+              props.activePendingIsResponding
+                ? [...props.respondingRequestIds, prompt.requestId]
+                : props.respondingRequestIds
+            }
+            answers={props.activePendingDraftAnswers}
+            questionIndex={props.activePendingQuestionIndex}
+            onToggleOption={props.onSelectActivePendingUserInputOption}
+            onAdvance={props.onAdvanceActivePendingUserInput}
+            onDismiss={props.onDismissActivePendingUserInput}
+          />
+        </FileLinkOpenerContext>
       </div>
     );
   }
@@ -325,7 +316,6 @@ export function ComposerActivityPill(props: {
       {isCollapsed ? (
         <button
           type="button"
-          onMouseDown={isHeldQuestion ? (event) => event.preventDefault() : undefined}
           onClick={toggleExpanded}
           data-pending-user-input-toggle={state.kind === "question" ? "collapsed" : undefined}
           className={cn(

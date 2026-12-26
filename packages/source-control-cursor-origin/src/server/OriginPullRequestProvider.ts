@@ -12,8 +12,8 @@ import type {
   PullRequestMergeability,
   PullRequestReviewThread,
   PullRequestViewerPermissions,
-} from "@t3tools/contracts";
-import { SourceControlProviderKind } from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import {
   PullRequestProviderError,
   type ProviderChangeRequest,
@@ -136,12 +136,11 @@ function toThreads(
   for (const comment of comments) {
     const thread = comment.thread;
     if (!thread?.path) continue;
-    // Origin sends endLine 0 for a single-line thread.
-    const line = [thread.endLine, thread.startLine].find((value) => value != null && value > 0);
+    const line = thread.endLine ?? thread.startLine ?? null;
     const existing = threads.get(thread.id) ?? {
       id: thread.id,
       path: thread.path,
-      line: line ?? null,
+      line: line !== null && line > 0 ? line : null,
       side: thread.side === "left" ? ("left" as const) : ("right" as const),
       isResolved: Boolean(thread.resolvedAt),
       // Origin anchors a thread to the version it was left on and does not move it forward.
@@ -400,7 +399,7 @@ export const make = Effect.gen(function* () {
   // against the rate limit, so a definite answer is kept for that pair of commits.
   const mergeabilities = yield* Cache.makeWith(
     (key: string) => {
-      const [cwd = "", repository = "", number = "", head = "", base = ""] = key.split("\n");
+      const [cwd = "", repository = "", number = "", head = ""] = key.split("\n");
       return cli
         .api(
           {
@@ -416,9 +415,8 @@ export const make = Effect.gen(function* () {
         )
         .pipe(
           Effect.map((answer): PullRequestMergeability =>
-            // A head or base pushed since the key was made answers for other commits.
-            (answer.headSha && answer.headSha !== head) ||
-            (answer.baseSha && answer.baseSha !== base)
+            // A head pushed since the key was made answers for other commits.
+            answer.headSha && answer.headSha !== head
               ? "unknown"
               : (answer.blockers ?? []).some((blocker) => blocker.kind === "merge_conflict")
                 ? "conflicting"

@@ -1,4 +1,4 @@
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-i18n";
@@ -36,8 +36,8 @@ export function resolveThreadSyncPhase(input: {
     case "empty":
     case "cached":
     case "synchronizing":
-      if (!input.detailExists) return "loading";
-      return input.hasError ? "failed" : "syncing";
+      if (input.hasError) return "failed";
+      return input.detailExists ? "syncing" : "loading";
     case "deleted":
     case "live":
       return null;
@@ -53,11 +53,6 @@ export interface EnvironmentThreadState {
    * disconnect path.
    */
   readonly history: ThreadHistoryMeta;
-  /**
-   * A warm resume keeps its live status so returning does not flash sync
-   * progress. Until the server confirms it caught up, its data may be behind.
-   */
-  readonly resuming?: boolean;
   /** The last server sequence `data` reflects, so readers can tell a write has landed without searching paged-out history. */
   readonly sequence: number;
 }

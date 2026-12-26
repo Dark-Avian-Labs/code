@@ -6,18 +6,19 @@ import {
   CheckpointScopeId,
   EventId,
   NodeId,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Subagent,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   RunId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -34,8 +35,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
-import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
-import { isCheckpointRestoreIsolated, managedRestoreRoot } from "./CheckpointRestoreSafety.ts";
+import { isCheckpointRestoreIsolated } from "./CheckpointRestoreSafety.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
@@ -93,7 +93,6 @@ const checkIsolated = (
       readonly name: string;
     }>;
   } | null = null,
-  managedWorktree = false,
 ) =>
   Effect.gen(function* () {
     return yield* isCheckpointRestoreIsolated(thread, scope, taskFolder, {
@@ -101,7 +100,6 @@ const checkIsolated = (
       path: yield* Path.Path,
       projections: yield* ProjectionStore.ProjectionStoreV2,
       projects: yield* ProjectStore.ProjectStoreV2,
-      managedWorktree,
     });
   });
 
@@ -398,18 +396,21 @@ it.effect.each([
         : owner === "nested"
           ? nested
           : sibling;
-    const restoreFiles = owner !== "conversation";
-    const rejected = !["sibling", "shared-provider", "conversation"].includes(owner);
     const layerTest = makeRealGitRollbackLayer({
       worktreesDir,
       instanceId,
-      // Filesystem restore runs before provider rollback when restoreFiles is true.
+      // Provider rollback must run before filesystem restore removes the uncommitted marker.
       onRollbackThread: () =>
         Effect.gen(function* () {
           providerRollbackCalls += 1;
-          assert.equal(yield* fs.exists(otherFile).pipe(Effect.orDie), !restoreFiles);
+          assert.equal(
+            yield* fs.readFileString(otherFile).pipe(Effect.orDie),
+            "other thread's uncommitted work",
+          );
         }),
     });
+    const restoreFiles = owner !== "conversation";
+    const rejected = !["sibling", "shared-provider", "conversation"].includes(owner);
 
     yield* Effect.gen(function* () {
       const git = yield* initGitRepo(repoDir, { "README.md": "start\n" });
@@ -507,6 +508,102 @@ it.effect.each([
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each([
+  { name: "ends work an earlier rewind kept", kept: true, rollbacks: 1 },
+  { name: "leaves work no rewind kept running", kept: false, rollbacks: 0 },
+])("restoring files with no run to discard $name", ({ kept, rollbacks }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-v2-restore-kept-" }),
+    );
+    const repoDir = path.join(parent, "repo");
+    const worktreesDir = path.join(parent, "worktrees");
+    const worktreePath = path.join(worktreesDir, "worktree");
+    const readme = path.join(worktreePath, "README.md");
+    const threadId = ThreadId.make("restore-kept");
+    const providerThreadId = ProviderThreadId.make("restore-provider");
+    const providerSessionId = ProviderSessionId.make("restore-session");
+    const instanceId = ProviderInstanceId.make("restore-instance");
+    const checkpointId = CheckpointId.make("restore-checkpoint");
+    const scopeId = CheckpointScopeId.make("restore-scope");
+    let providerRollbackCalls = 0;
+
+    yield* Effect.gen(function* () {
+      const git = yield* initGitRepo(repoDir, { "README.md": "start\n" });
+      yield* fs.makeDirectory(worktreesDir, { recursive: true });
+      yield* git("worktree", "add", "-b", "feature", worktreePath);
+      yield* seedRealGitRollbackThread({
+        prefix: "kept",
+        threadId,
+        projectId: ProjectId.make("restore-project"),
+        workspaceRoot: repoDir,
+        instanceId,
+        providerThreadId,
+        providerSessionId,
+        scopeId,
+        checkpointId,
+        worktreePath,
+        branch: "feature",
+      });
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          runEvent(
+            "seed:kept:run-discarded",
+            "run.updated",
+            makeRun(threadId, RunId.make("later-run"), NOW, {
+              ordinal: 1,
+              status: "rolled_back",
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "test" },
+              providerThreadId,
+            }),
+          ),
+          providerThreadUpdatedEvent(
+            "seed:kept:provider-thread-working",
+            makeProviderThread(threadId, providerThreadId, NOW, {
+              driver: DRIVER,
+              providerInstanceId: instanceId,
+              providerSessionId,
+              nativeThreadRef: {
+                driver: DRIVER,
+                nativeId: "kept-native-thread",
+                strength: "strong",
+              },
+              pendingBackgroundTasks: [{ taskId: "review", kind: "subagent" }],
+              ...(kept ? { rollbackKeptBackgroundWork: true } : {}),
+            }),
+          ),
+        ],
+      });
+      yield* fs.writeFileString(readme, "dirty\n");
+
+      const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+      yield* service.execute({
+        threadId,
+        providerThreadId,
+        checkpointId,
+        scopeId,
+        restoreFiles: true,
+      });
+      assert.equal(providerRollbackCalls, rollbacks);
+      assert.equal(yield* fs.readFileString(readme), "start\n");
+    }).pipe(
+      Effect.provide(
+        makeRealGitRollbackLayer({
+          worktreesDir,
+          instanceId,
+          onRollbackThread: () =>
+            Effect.sync(() => {
+              providerRollbackCalls += 1;
+            }),
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("lets rollback recreate a worktree storage cleanup removed", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -583,6 +680,8 @@ it.effect("counts another thread's checkpoint scope folders as shared", () =>
         makeThread(otherId, NOW, {
           projectId: ProjectId.make("restore-project"),
           worktreePath: otherWorktree,
+          // Archived threads keep their checkouts, so their folders still count.
+          archivedAt: NOW,
         }),
       ),
     );
@@ -604,133 +703,76 @@ it.effect("counts another thread's checkpoint scope folders as shared", () =>
   }).pipe(Effect.scoped, Effect.provide(makeIsolationStoreLayer())),
 );
 
-it.effect("ignores an enclosing project root for a managed worktree", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const projects = yield* ProjectStore.ProjectStoreV2;
-    const parent = yield* fileSystem.realPath(
-      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-project-root-" }),
-    );
-    const worktreePath = path.join(parent, "worktrees", "repo", "feature");
-    yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
-    const projectId = ProjectId.make("restore-enclosing-project");
-    yield* projects.apply({
-      sequence: 0,
-      eventId: EventId.make("seed:enclosing:project"),
-      aggregateKind: "project",
-      aggregateId: projectId,
-      occurredAt: DateTime.formatIso(NOW),
-      commandId: null,
-      causationEventId: null,
-      correlationId: null,
-      metadata: {},
-      type: "project.created",
-      payload: {
-        projectId,
-        title: "Home",
-        workspaceRoot: parent,
-        defaultModelSelection: null,
-        scripts: [],
-        createdAt: DateTime.formatIso(NOW),
-        updatedAt: DateTime.formatIso(NOW),
-      },
-    });
-    yield* projections.apply(
-      threadCreatedEvent(
-        "seed:enclosing:other",
-        makeThread(ThreadId.make("restore-enclosing-other"), NOW, { projectId }),
-      ),
-    );
-    const check = (managed: boolean) =>
-      checkIsolated(
-        { id: ThreadId.make("restore-enclosing"), worktreePath },
-        { cwd: worktreePath },
-        null,
-        managed,
-      );
-
-    assert.isTrue(yield* check(true));
-    assert.isFalse(yield* check(false));
-
-    // Another thread's own worktree at the ignored project root still owns what it encloses.
-    yield* projections.apply(
-      threadCreatedEvent(
-        "seed:enclosing:worktree",
-        makeThread(ThreadId.make("restore-enclosing-worktree"), NOW, {
-          projectId,
-          worktreePath: parent,
-        }),
-      ),
-    );
-    assert.isFalse(yield* check(true));
-  }).pipe(Effect.scoped, Effect.provide(makeIsolationStoreLayer())),
-);
-
-it.effect("classifies a task folder's project checkout by its managed root", () =>
-  Effect.gen(function* () {
-    const path = yield* Path.Path;
-    const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
-    const { worktreesDir } = yield* ServerConfig.ServerConfig;
-    const root = path.join(worktreesDir, "x", "feature-0123456789abcdef");
-    const projectPath = path.join(root, "ctx");
-
-    assert.isFalse(yield* isManagedWorktreePath(projectPath));
-    assert.isTrue(
-      yield* isManagedWorktreePath(managedRestoreRoot(projectPath, { root, projectPath })),
-    );
-  }).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-restore-managed-" }),
-        ServerSettings.layerTest(),
-      ).pipe(Layer.provideMerge(NodeServices.layer)),
-    ),
-  ),
-);
-
-it.effect("keeps an exact cwd overlap even when the managed worktree encloses a repository", () =>
+it.effect("builds full thread shells only for threads in the restored worktree", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const parent = yield* fileSystem.realPath(
-      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-exact-" }),
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-shells-" }),
     );
-    const worktreePath = path.join(parent, "worktrees", "repo", "feature");
-    const nestedRepo = path.join(worktreePath, "nested");
-    yield* fileSystem.makeDirectory(nestedRepo, { recursive: true });
-    const otherId = ThreadId.make("restore-exact-other");
+    const worktreePath = path.join(parent, "restored");
+    yield* fileSystem.makeDirectory(worktreePath);
+    const parentId = ThreadId.make("restore-shells-parent");
     yield* projections.apply(
       threadCreatedEvent(
-        "seed:exact:other",
-        makeThread(otherId, NOW, {
+        "seed:shells:side-chat",
+        makeThread(ThreadId.make("restore-shells-side-chat"), NOW, {
           projectId: ProjectId.make("restore-project"),
-          worktreePath: path.join(parent, "other"),
+          worktreePath,
+          lineage: {
+            parentThreadId: parentId,
+            relationshipToParent: "fork",
+            rootThreadId: parentId,
+            sideChat: true,
+          },
         }),
       ),
     );
-    yield* projections.apply(
-      checkpointScopeCreatedEvent(
-        "seed:exact:other:scope",
-        makeCheckpointScope(otherId, CheckpointScopeId.make("restore-exact-other"), NOW, {
-          cwd: worktreePath,
-        }),
-      ),
-    );
-    const isolated = yield* checkIsolated(
-      { id: ThreadId.make("restore-exact"), worktreePath },
+    for (const [index, archived] of [false, false, true].entries()) {
+      yield* projections.apply(
+        threadCreatedEvent(
+          `seed:shells:other:${index}`,
+          makeThread(ThreadId.make(`restore-shells-other-${index}`), NOW, {
+            projectId: ProjectId.make("restore-project"),
+            worktreePath: path.join(parent, `other-${index}`),
+            archivedAt: archived ? NOW : null,
+          }),
+        ),
+      );
+    }
+    let shellsBuilt = 0;
+    const isolated = yield* isCheckpointRestoreIsolated(
+      { id: parentId, worktreePath },
       { cwd: worktreePath },
+      null,
       {
-        repositories: [
-          { repositoryPath: "/tracked/nested", worktreePath: nestedRepo, name: "nested" },
-        ],
+        fileSystem,
+        path,
+        projects: yield* ProjectStore.ProjectStoreV2,
+        projections: {
+          ...projections,
+          getShellSnapshot: (options) =>
+            projections.getShellSnapshot(options).pipe(
+              Effect.tap((snapshot) =>
+                Effect.sync(() => {
+                  shellsBuilt += snapshot.threads.length + snapshot.archivedThreads.length;
+                }),
+              ),
+            ),
+          getRestoreIsolationThreads: (threadId, peerPath) =>
+            projections.getRestoreIsolationThreads(threadId, peerPath).pipe(
+              Effect.tap(({ peers }) =>
+                Effect.sync(() => {
+                  shellsBuilt += peers.length;
+                }),
+              ),
+            ),
+        },
       },
-      true,
     );
-
-    assert.isFalse(isolated);
+    assert.isTrue(isolated);
+    assert.equal(shellsBuilt, 1, "full shells built for threads outside the restored worktree");
   }).pipe(Effect.scoped, Effect.provide(makeIsolationStoreLayer())),
 );
 

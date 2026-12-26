@@ -33,11 +33,8 @@ export interface PullRequestEventsInput {
  */
 export function frameReader(cursor: { lastEventId: string | undefined }) {
   let reports = false;
-  let pendingId: string | undefined;
   return (line: string): boolean => {
     if (line === "") {
-      if (pendingId !== undefined) cursor.lastEventId = pendingId;
-      pendingId = undefined;
       const ended = reports;
       reports = false;
       return ended;
@@ -46,7 +43,7 @@ export function frameReader(cursor: { lastEventId: string | undefined }) {
     const colon = line.indexOf(":");
     const field = colon < 0 ? line : line.slice(0, colon);
     const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /u, "");
-    if (field === "id") pendingId = value;
+    if (field === "id") cursor.lastEventId = value;
     else if (field === "event" || field === "data") reports = true;
     return false;
   };

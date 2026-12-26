@@ -1,7 +1,7 @@
 import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationPlatform,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/desktopAppActivation";
 import * as Schema from "effect/Schema";
 import { FolderPlusIcon } from "lucide-react";
 import { useGT } from "gt-react";
@@ -110,17 +110,9 @@ export function SidebarFolderDrop(props: { children: ReactNode }) {
         const claimedByRow = event.defaultPrevented;
         event.preventDefault();
         setActive(false);
-        const { files, folders, unreadyImages } = splitTransferredFiles(event.dataTransfer);
+        const { files, folders } = splitTransferredFiles(event.dataTransfer);
         if (folders.length > 0) void addFolders(folders);
-        if (unreadyImages > 0 && claimedByRow) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: gt`The pasted image has not finished copying. Paste again in a moment.`,
-            }),
-          );
-        }
-        if ((files.length > 0 || unreadyImages > 0) && !claimedByRow) {
+        if (files.length > 0 && !claimedByRow) {
           toastManager.add(
             stackedThreadToast({
               type: "info",

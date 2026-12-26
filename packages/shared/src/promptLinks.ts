@@ -84,7 +84,7 @@ export function sanitizeLinkedPrompt(raw: string): LinkedPrompt {
 
 // `owner/name` and `owner/name/123` (or `#123`) are short for GitHub.
 const SHORT_FORM_HOST = "github.com";
-const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9-])?$/;
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
 function shortFormRepositoryUrl(owner: string, name: string): string | null {
@@ -240,11 +240,10 @@ export function promptLinkAppPath(
   const url = parseUrl(value);
   if (!url) return null;
   if (APP_SCHEME.test(url.protocol)) {
-    const host = url.host.toLowerCase();
-    if (host === "new" && (url.pathname === "" || url.pathname === "/")) {
+    if (url.host === "new" && (url.pathname === "" || url.pathname === "/")) {
       return `/new${url.search}`;
     }
-    const thread = host === "threads" ? THREAD_PATH.exec(url.pathname) : null;
+    const thread = url.host === "threads" ? THREAD_PATH.exec(url.pathname) : null;
     return thread ? `/${thread[1]}/${thread[2]}${url.search}` : null;
   }
   if (url.origin !== parseUrl(hostedAppUrl)?.origin) return null;

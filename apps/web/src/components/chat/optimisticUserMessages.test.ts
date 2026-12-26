@@ -1,4 +1,4 @@
-import { MessageId, ThreadId } from "@t3tools/contracts";
+import { MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { ChatMessage } from "../../types";
@@ -65,25 +65,17 @@ describe("optimistic user messages", () => {
     ]);
     state = reconcileOptimisticUserMessages(state, threadB, ids());
     state = reconcileOptimisticUserMessages(state, threadA, ids());
-    expect(state.messages.map((item) => item.id)).toEqual([MessageId.make("a1")]);
+    expect(state).toEqual(emptyOptimisticUserMessages(threadA));
   });
 
-  it("a late update for a thread the view has left applies to that thread's pending sends", () => {
-    let state = reconcileOptimisticUserMessages(
+  it("drops a late update for a thread the view has left", () => {
+    const state = reconcileOptimisticUserMessages(
       applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
         message("a1"),
       ]),
       threadB,
       ids(),
     );
-    state = applyOptimisticUserMessagesAction(state, threadA, (existing) => [
-      ...existing,
-      message("a2"),
-    ]);
-    state = reconcileOptimisticUserMessages(state, threadA, ids());
-    expect(state.messages.map((item) => item.id)).toEqual([
-      MessageId.make("a1"),
-      MessageId.make("a2"),
-    ]);
+    expect(applyOptimisticUserMessagesAction(state, threadA, [message("a2")])).toBe(state);
   });
 });

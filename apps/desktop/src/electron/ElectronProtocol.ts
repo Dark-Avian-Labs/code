@@ -59,7 +59,6 @@ export type DesktopProtocolRegistrationInput = {
   readonly scheme: string;
   readonly clerkFrontendApiHostname: string | undefined;
   readonly custom: () => CustomFrontendSource | undefined;
-  readonly customRequest: () => (response: "document" | "failed") => Effect.Effect<void>;
 } & ({ readonly assetDirectory: string } | { readonly targetOrigin: URL });
 
 export class ElectronProtocol extends Context.Service<
@@ -96,8 +95,7 @@ function makeDesktopContentSecurityPolicy(input: DesktopProtocolRegistrationInpu
     "style-src 'self' 'unsafe-inline'",
     `font-src 'self' ${input.scheme}: data:`,
     "worker-src 'self' blob:",
-    // A frame link to a blocked scheme swaps the report for an error page; these hand off to the OS.
-    "frame-src 'self' blob: http: https: mailto: tel: sms:",
+    "frame-src 'self' blob: http: https:",
     "object-src 'self' blob: http: https:",
     "form-action 'self'",
   ].join("; ");
@@ -220,7 +218,6 @@ export const make = Effect.gen(function* () {
             Electron.protocol.handle(input.scheme, async (request) => {
               const custom = input.custom();
               const source = custom ?? input;
-              const served = custom && input.customRequest();
               const response = await runPromise(
                 "assetDirectory" in source
                   ? serveDesktopAsset(request, source.assetDirectory, !!custom)
@@ -233,14 +230,12 @@ export const make = Effect.gen(function* () {
                       }),
                     ),
               );
-              const document = request.method === "GET" && isDocumentRequest(request);
-              // The proxy answers 502 or 503 for a request the frontend did not answer or sign.
-              if (served && (response.status === 502 || response.status === 503)) {
-                await runPromise(served("failed"));
-              } else if (served && document && response.ok) {
-                await runPromise(served("document"));
-              }
-              if (custom && !response.ok && document) {
+              if (
+                custom &&
+                !response.ok &&
+                request.method === "GET" &&
+                isDocumentRequest(request)
+              ) {
                 await response.body?.cancel().catch(() => {});
                 return new Response(unavailableHtml(custom), {
                   status: 503,

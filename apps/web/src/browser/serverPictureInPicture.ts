@@ -1,4 +1,4 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useSyncExternalStore } from "react";
 
 import { makeNodesWithThisDocument, mirrorDocumentStyles } from "~/threadPopoutStore";

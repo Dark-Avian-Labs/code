@@ -1,30 +1,25 @@
-import { resolvePullRequestAuthorFilter, SourceControlProviderKind } from "@t3tools/contracts";
+import {
+  resolvePullRequestAuthorFilter,
+  type PullRequestAction,
+  type PullRequestCapabilities,
+  type PullRequestMergeMethod,
+  type PullRequestViewerPermissions,
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Result from "effect/Result";
-import * as Schedule from "effect/Schedule";
-import type {
-  PullRequestAction,
-  PullRequestCapabilities,
-  PullRequestMergeMethod,
-  PullRequestViewerPermissions,
-} from "@t3tools/contracts";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import * as ForgejoCli from "./ForgejoCli.ts";
 import { parseDiffFileRevisions } from "@t3tools/source-control-core/server/diffFileRevisions";
-import { rollupCheckStatuses } from "@t3tools/source-control-core/server/pullRequestChecks";
 import {
   PullRequestProviderError,
-  tailLogLines,
-  type ProviderCheckReference,
   type ProviderChangeRequestDetail,
   type ProviderChangeRequestSummary,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 import {
-  ForgejoActionRunJob,
-  ForgejoActionRunList,
   ForgejoPullRequest,
   ForgejoRepository,
   ForgejoUser,
@@ -47,36 +42,17 @@ import {
   forgejoChecks,
   forgejoReactions,
 } from "./forgejoPullRequestJson.ts";
+import {
+  addForgejoWipPrefix,
+  exceedsForgejoTitleByteLimit,
+  FORGEJO_TITLE_MAX_BYTES,
+  isForgejoWipTitle,
+  stripForgejoWipPrefix,
+} from "./forgejoPullRequests.ts";
 import { ForgejoBranchStatusChecks, markRequiredForgejoChecks } from "./forgejoRequiredChecks.ts";
 import { definition } from "../shared/definition.ts";
 
 const isForgejoCliError = Schema.is(ForgejoCli.ForgejoCliError);
-
-/** Forgejo added the Actions log API in 16 and job re-runs in 17; older servers answer 404. */
-function actionsFailure(error: PullRequestProviderError, operation: "logs" | "rerun") {
-  const status = isForgejoCliError(error.cause) ? error.cause.httpStatus : undefined;
-  if (status !== 404 && status !== 405) return error.detail;
-  return operation === "logs"
-    ? "This Forgejo server has no API for Actions logs (Forgejo 16 and later have one). Open the check's URL to read it."
-    : "This Forgejo server cannot re-run jobs through its API (Forgejo 17 and later can). Push a new commit to run the checks again.";
-}
-
-/** The run number and job index of a check that links to one of this repository's Actions jobs. */
-function actionsJobRef(check: ProviderCheckReference, input: ProviderRepositoryRef) {
-  const url = check.url === null ? null : URL.parse(check.url);
-  const path = url?.pathname ?? "";
-  const match = /\/actions\/runs\/(\d+)\/jobs\/(\d+)\/?$/.exec(path);
-  // A commit status may link anywhere; only this repository's own runs are read.
-  const host = input.host.toLowerCase();
-  if (
-    url === null ||
-    match === null ||
-    (url.host !== host && url.hostname !== host) ||
-    !path.toLowerCase().endsWith(`/${input.repository.toLowerCase()}${match[0]}`)
-  )
-    return null;
-  return { run: Number(match[1]), job: Number(match[2]) };
-}
 
 const CAPABILITIES: PullRequestCapabilities = {
   diff: true,
@@ -90,7 +66,7 @@ const CAPABILITIES: PullRequestCapabilities = {
   mentions: true,
   referenceSigils: [],
   labels: true,
-  // Forgejo's public API has no thread replies/resolution or draft conversion endpoint.
+  // Forgejo's public API has no thread replies or resolution endpoint.
   review: {
     inlineComment: true,
     reply: false,
@@ -137,12 +113,10 @@ const reviewCommentId = (review: typeof ForgejoReview.Type) =>
 
 const decodePullRequest = decodeJsonResult(ForgejoPullRequest);
 
-/** Only the PATCH reply carries the pull request; merge and update reply with an empty body. */
-function forgejoActionSummary(stdout: string): ProviderChangeRequestSummary | undefined {
-  const decoded = decodePullRequest(stdout);
-  if (Result.isFailure(decoded)) return undefined;
-  const pr = decoded.success;
-  // A state PATCH does not recompute conflicts, so "unknown" there would hide a known conflict.
+function forgejoActionSummaryFromPullRequest(
+  pr: typeof ForgejoPullRequest.Type,
+): ProviderChangeRequestSummary {
+  // A state or title PATCH does not recompute conflicts, so "unknown" there would hide a known conflict.
   const { mergeability, ...summary } = forgejoChangeRequest(pr);
   return {
     ...summary,
@@ -151,6 +125,13 @@ function forgejoActionSummary(stdout: string): ProviderChangeRequestSummary | un
     deletions: pr.deletions ?? undefined,
     ...(pr.head.sha.trim() === "" ? {} : { headSha: pr.head.sha }),
   };
+}
+
+/** Only the PATCH reply carries the pull request; merge and update reply with an empty body. */
+function forgejoActionSummary(stdout: string): ProviderChangeRequestSummary | undefined {
+  const decoded = decodePullRequest(stdout);
+  if (Result.isFailure(decoded)) return undefined;
+  return forgejoActionSummaryFromPullRequest(decoded.success);
 }
 
 export const make = Effect.gen(function* () {
@@ -181,9 +162,7 @@ export const make = Effect.gen(function* () {
                     ? "rate-limited"
                     : error.reason === "not-found"
                       ? "not-found"
-                      : error.reason === "forbidden"
-                        ? "forbidden"
-                        : "failed",
+                      : "failed",
           }),
       ),
     );
@@ -257,45 +236,15 @@ export const make = Effect.gen(function* () {
     );
   const getRepo = (input: ProviderRepositoryRef) =>
     read({ ...input, path: repoPath(input) }, ForgejoRepository);
-  /** The API id of a check's Actions job; Forgejo numbers a run's jobs in id order. */
-  const actionsJobId = Effect.fn("ForgejoPullRequestProvider.actionsJobId")(function* (
-    input: ProviderRepositoryRef,
-    ref: { readonly run: number; readonly job: number },
-  ) {
-    const runs = yield* read(
-      { ...input, path: `${repoPath(input)}/actions/runs?run_number=${ref.run}` },
-      ForgejoActionRunList,
-    );
-    const run = runs.workflow_runs?.[0];
-    if (run === undefined)
-      return yield* failure("actionsJob", "Forgejo has no run for this check.");
-    const jobs = yield* readArray(
-      { ...input, path: `${repoPath(input)}/actions/runs/${run.id}/jobs` },
-      ForgejoActionRunJob,
-    );
-    const job = jobs.map(({ id }) => id).toSorted((a, b) => a - b)[ref.job];
-    if (job === undefined)
-      return yield* failure("actionsJob", "Forgejo has no job for this check.");
-    return job;
-  });
   const getViewer = (input: {
     readonly cwd: string;
     readonly repository?: string;
     readonly host?: string;
   }) => read({ ...input, path: "user" }, ForgejoUser).pipe(Effect.map((user) => user.login));
-  // Tokens scoped to repositories and issues cannot read `GET /user`; the viewer only refines
-  // permissions and reactions, so those reads go on without it.
-  const getViewerIfReadable = (input: ProviderRepositoryRef) =>
-    getViewer(input).pipe(
-      Effect.catchIf(
-        (error) => error.reason === "forbidden",
-        () => Effect.succeed(null),
-      ),
-    );
   const permissions = (
     repo: typeof ForgejoRepository.Type,
     pr: typeof ForgejoPullRequest.Type,
-    viewer: string | null,
+    viewer: string,
   ): PullRequestViewerPermissions => {
     const canWrite = repo.permissions?.push ?? false;
     const canEdit = canWrite || pr.user?.login === viewer;
@@ -321,10 +270,10 @@ export const make = Effect.gen(function* () {
     input: ProviderRepositoryRef & { readonly number: number },
   ) {
     const [repo, pr, viewer] = yield* Effect.all(
-      [getRepo(input), getPull(input), getViewerIfReadable(input)],
+      [getRepo(input), getPull(input), getViewer(input)],
       { concurrency: 3 },
     );
-    return permissions(repo, pr, viewer);
+    return { ...permissions(repo, pr, viewer), headSha: pr.head.sha };
   });
   const readChecks = Effect.fn("ForgejoPullRequestProvider.readChecks")(function* (
     input: ProviderRepositoryRef,
@@ -364,19 +313,6 @@ export const make = Effect.gen(function* () {
     );
     return markRequiredForgejoChecks(forgejoChecks(statuses.items, pr.html_url), policy);
   });
-  // Undefined keeps the last known state; null would claim no checks exist.
-  const readChecksState = (input: ProviderRepositoryRef, pr: typeof ForgejoPullRequest.Type) =>
-    readChecks(input, pr).pipe(
-      Effect.map((checks) => rollupCheckStatuses(checks.map((check) => check.status))),
-      Effect.orElseSucceed(() => undefined),
-    );
-  const withChecksState = (input: ProviderRepositoryRef, pr: typeof ForgejoPullRequest.Type) =>
-    readChecksState(input, pr).pipe(
-      Effect.map((checksState) => ({
-        ...forgejoChangeRequest(pr),
-        ...(checksState === undefined ? {} : { checksState }),
-      })),
-    );
   /** Undefined when the timeline is too long to reach its end, or the server has none to read. */
   const readAutoMerge = Effect.fn("ForgejoPullRequestProvider.readAutoMerge")(
     function* (input: ProviderRepositoryRef & { readonly number: number }) {
@@ -407,31 +343,20 @@ export const make = Effect.gen(function* () {
     whenChecksSucceed: boolean,
   ) {
     const deleteBranch = (yield* getRepo(input)).default_delete_branch_after_merge ?? false;
-    yield* Effect.suspend(() =>
-      write({
-        ...input,
-        path: `${pullPath(input)}/merge`,
-        method: "POST",
-        body: {
-          Do:
-            input.mergeMethod === "fast-forward"
-              ? "fast-forward-only"
-              : (input.mergeMethod ?? "merge"),
-          delete_branch_after_merge: deleteBranch,
-          ...(input.expectedHeadSha === undefined ? {} : { head_commit_id: input.expectedHeadSha }),
-          ...(whenChecksSucceed ? { merge_when_checks_succeed: true } : {}),
-        },
-      }),
-    ).pipe(
-      // Forgejo refuses a merge while it is still computing mergeability, e.g. just after a push.
-      Effect.retry({
-        times: 5,
-        schedule: Schedule.exponential("500 millis"),
-        while: (error) =>
-          isForgejoCliError(error.cause) &&
-          error.cause.httpStatus === 405 &&
-          /try again later/i.test(error.detail),
-      }),
+    yield* write({
+      ...input,
+      path: `${pullPath(input)}/merge`,
+      method: "POST",
+      body: {
+        Do:
+          input.mergeMethod === "fast-forward"
+            ? "fast-forward-only"
+            : (input.mergeMethod ?? "merge"),
+        delete_branch_after_merge: deleteBranch,
+        ...(input.expectedHeadSha === undefined ? {} : { head_commit_id: input.expectedHeadSha }),
+        ...(whenChecksSucceed ? { merge_when_checks_succeed: true } : {}),
+      },
+    }).pipe(
       Effect.catchTags({
         // Forgejo merges before deleting the branch, so a refused deletion still merged.
         PullRequestProviderError: (error) =>
@@ -459,6 +384,85 @@ export const make = Effect.gen(function* () {
     const items = all.filter((label, i) => all.findIndex((x) => x.name === label.name) === i);
     const orgIds = new Set(org.items.map((label) => label.id));
     return { items, all, orgIds, truncated: repo.truncated || org.truncated };
+  });
+  const patchPullTitle = (
+    input: ProviderRepositoryRef & { readonly number: number },
+    title: string,
+  ) =>
+    request({ ...input, path: pullPath(input), method: "PATCH", body: { title } }).pipe(
+      Effect.flatMap((result) => {
+        const decoded = decodePullRequest(result.stdout);
+        return Result.isSuccess(decoded) ? Effect.succeed(decoded.success) : getPull(input);
+      }),
+    );
+  /** Forgejo has no draft API flag; a title starting with a WIP prefix is the draft. */
+  const setDraft = Effect.fn("ForgejoPullRequestProvider.setDraft")(function* (
+    input: ProviderRepositoryRef & { readonly number: number },
+    draft: boolean,
+  ) {
+    const pr = yield* getPull(input);
+    const isDraft = pr.draft ?? isForgejoWipTitle(pr.title);
+    if (draft) {
+      if (isDraft) return forgejoActionSummaryFromPullRequest(pr);
+      if (isForgejoWipTitle(pr.title)) {
+        return yield* failure(
+          "draft",
+          "This Forgejo server does not treat the WIP title prefix as a draft.",
+        );
+      }
+      const title = addForgejoWipPrefix(pr.title);
+      if (exceedsForgejoTitleByteLimit(title)) {
+        return yield* failure(
+          "draft",
+          `Adding the WIP prefix would exceed Forgejo's ${FORGEJO_TITLE_MAX_BYTES}-byte title limit and truncate the title. Shorten the pull request title first.`,
+        );
+      }
+      const updated = yield* patchPullTitle(input, title);
+      if (!(updated.draft ?? isForgejoWipTitle(updated.title))) {
+        return yield* failure(
+          "draft",
+          updated.draft === false && isForgejoWipTitle(updated.title)
+            ? "This Forgejo server does not treat the WIP title prefix as a draft. Remove the added WIP prefix from the pull request title if unwanted."
+            : "Forgejo did not mark this pull request as a draft.",
+        );
+      }
+      return forgejoActionSummaryFromPullRequest(updated);
+    }
+    let current = pr;
+    let patched = false;
+    while (current.draft ?? isForgejoWipTitle(current.title)) {
+      const title = stripForgejoWipPrefix(current.title);
+      if (title === current.title) {
+        return yield* failure(
+          "ready",
+          patched
+            ? "Forgejo still marks this pull request as a draft after removing the WIP prefix. Edit the pull request title to remove any remaining server WIP prefix."
+            : "Forgejo marks this pull request as a draft with a prefix DAL Code does not recognize. Edit the pull request title to remove the server's WIP prefix.",
+        );
+      }
+      if (title.trim() === "") {
+        return yield* failure(
+          "ready",
+          "Removing the WIP prefix would leave the pull request title empty. Edit the pull request title instead.",
+        );
+      }
+      const updated = yield* patchPullTitle(input, title);
+      patched = true;
+      if (
+        updated.title !== title &&
+        updated.title !== title.trim() &&
+        (updated.draft ?? isForgejoWipTitle(updated.title))
+      ) {
+        return yield* failure(
+          "ready",
+          updated.title === current.title
+            ? "Forgejo did not update the pull request title when removing the WIP prefix."
+            : "The pull request title changed while removing the WIP prefix and is still a draft. Try again.",
+        );
+      }
+      current = updated;
+    }
+    return forgejoActionSummaryFromPullRequest(current);
   });
   const unsupported = (operation: string) =>
     Effect.fail(failure(operation, `Forgejo does not expose ${operation} through its API.`));
@@ -538,10 +542,8 @@ export const make = Effect.gen(function* () {
         return { items, truncated: more, continues: true, cursorAdvance: consumed };
       },
     ),
-    getChangeRequestPreview: (input) =>
-      getPull(input).pipe(Effect.flatMap((pr) => withChecksState(input, pr))),
-    getChangeRequestSummary: (input) =>
-      getPull(input).pipe(Effect.flatMap((pr) => withChecksState(input, pr))),
+    getChangeRequestPreview: (input) => getPull(input).pipe(Effect.map(forgejoChangeRequest)),
+    getChangeRequestSummary: (input) => getPull(input).pipe(Effect.map(forgejoChangeRequest)),
     getChangeRequestChecks: Effect.fn("ForgejoPullRequestProvider.getChangeRequestChecks")(
       function* (input) {
         const pr = yield* getPull(input);
@@ -550,7 +552,7 @@ export const make = Effect.gen(function* () {
     ),
     getChangeRequest: Effect.fn("ForgejoPullRequestProvider.getChangeRequest")(function* (input) {
       const [pr, repo, viewer] = yield* Effect.all(
-        [getPull(input), getRepo(input), getViewerIfReadable(input)],
+        [getPull(input), getRepo(input), getViewer(input)],
         { concurrency: 3 },
       );
       const summary = forgejoChangeRequest(pr);
@@ -605,7 +607,7 @@ export const make = Effect.gen(function* () {
               ForgejoCommit,
             ),
             page({ ...input, path: `${issuePath(input)}/reactions` }, ForgejoReaction),
-            getViewerIfReadable(input),
+            getViewer(input),
           ],
           { concurrency: 5 },
         );
@@ -731,101 +733,6 @@ export const make = Effect.gen(function* () {
         return { oldContents, newContents };
       },
     ),
-    getCheckLogs: Effect.fn("ForgejoPullRequestProvider.getCheckLogs")(function* (input) {
-      return yield* Effect.forEach(
-        input.checks,
-        (check) => {
-          const { name, url } = check;
-          const ref = actionsJobRef(check, input);
-          if (ref === null) {
-            return Effect.succeed({
-              name,
-              url,
-              log: null,
-              truncated: false,
-              detail: "This check is not a Forgejo Actions job. Open its URL to read its output.",
-            });
-          }
-          return actionsJobId(input, ref).pipe(
-            Effect.flatMap((id) =>
-              request({ ...input, path: `${repoPath(input)}/actions/jobs/${id}/logs` }),
-            ),
-            Effect.map((result) => {
-              if (result.stdout === "") {
-                return {
-                  name,
-                  url,
-                  log: null,
-                  truncated: false,
-                  detail: "Forgejo returned an empty log for this job.",
-                };
-              }
-              return { name, url, ...tailLogLines(result.stdout, input.tailLines), detail: null };
-            }),
-            Effect.catchTags({
-              PullRequestProviderError: (error) =>
-                Effect.succeed({
-                  name,
-                  url,
-                  log: null,
-                  truncated: false,
-                  detail: actionsFailure(error, "logs"),
-                }),
-            }),
-          );
-        },
-        { concurrency: 4 },
-      );
-    }),
-    rerunChecks: Effect.fn("ForgejoPullRequestProvider.rerunChecks")(function* (input) {
-      const located = yield* Effect.forEach(
-        input.checks,
-        (check) => {
-          const ref = actionsJobRef(check, input);
-          if (ref === null) {
-            return Effect.succeed({
-              check,
-              id: null,
-              detail: "This check is not a Forgejo Actions job, so it cannot be re-run from here.",
-            });
-          }
-          return actionsJobId(input, ref).pipe(
-            Effect.map((id) => ({ check, id, detail: null })),
-            Effect.catchTags({
-              PullRequestProviderError: (error) =>
-                Effect.succeed({
-                  check,
-                  id: null,
-                  detail: actionsFailure(error, "rerun"),
-                }),
-            }),
-          );
-        },
-        { concurrency: 4 },
-      );
-      // Re-running a job also re-runs the jobs that need it, so each job is asked for once.
-      const outcomes = new Map<number, string | null>();
-      yield* Effect.forEach(
-        new Set(located.flatMap(({ id }) => (id === null ? [] : [id]))),
-        (id) =>
-          request({
-            ...input,
-            path: `${repoPath(input)}/actions/jobs/${id}/rerun`,
-            method: "POST",
-          }).pipe(
-            Effect.as<string | null>(null),
-            Effect.catchTags({
-              PullRequestProviderError: (error) => Effect.succeed(actionsFailure(error, "rerun")),
-            }),
-            Effect.tap((detail) => Effect.sync(() => outcomes.set(id, detail))),
-          ),
-        { discard: true },
-      );
-      return located.map(({ check, id, detail }) => {
-        const outcome = id === null ? detail : (outcomes.get(id) ?? null);
-        return { name: check.name, rerun: outcome === null, detail: outcome };
-      });
-    }),
     runAction: (input) => {
       switch (input.action) {
         case "merge":
@@ -834,6 +741,10 @@ export const make = Effect.gen(function* () {
           return merge(input, true);
         case "disable-auto-merge":
           return write({ ...input, path: `${pullPath(input)}/merge`, method: "DELETE" });
+        case "draft":
+          return setDraft(input, true);
+        case "ready":
+          return setDraft(input, false);
         case "close":
         case "reopen":
           return request({
@@ -928,8 +839,9 @@ export const make = Effect.gen(function* () {
                       id: user.login,
                       kind: "user" as const,
                       isRequested:
-                        pr.requested_reviewers?.some((reviewer) => reviewer.login === user.login) ??
-                        false,
+                        pr.requested_reviewers?.some(
+                          (reviewer) => reviewer?.login === user.login,
+                        ) ?? false,
                     },
                   ]
                 : [];

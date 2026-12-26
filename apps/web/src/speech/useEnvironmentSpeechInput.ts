@@ -7,6 +7,7 @@ import {
   getSpeechModelDownloadOutcome,
   prewarmEnvironmentSpeech,
   selectEnvironmentSpeechModel,
+  speechModelDownloadErrorDetail,
   VoiceTranscriptionError,
   voiceInputBlocksSubmission,
 } from "@t3tools/client-runtime/voice-input";
@@ -14,20 +15,25 @@ import type {
   EnvironmentPresentation as BaseEnvironmentPresentation,
   PreparedConnection,
 } from "@t3tools/client-runtime/connection";
-import { AuthOrchestrationOperateScope, CLOUD_SPEECH_LABELS } from "@t3tools/contracts";
-import type {
-  EnvironmentId,
-  EnvironmentSpeechModel,
-  EnvironmentSpeechStatus,
-  ProjectId,
-  SpeechBenchmarkTier,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import {
+  CLOUD_SPEECH_LABELS,
+  type EnvironmentSpeechModel,
+  type EnvironmentSpeechStatus,
+  type SpeechBenchmarkTier,
+} from "@t3tools/contracts/speech";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { chooseSetupSpeechModel, encodeSpeechWav } from "@t3tools/shared/speech";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { translatableMessage } from "@t3tools/client-runtime/errors";
+import {
+  type AttachmentAddition,
+  beginAttachmentAddition,
+  endAttachmentAddition,
+} from "@t3tools/client-runtime/state/attachments";
 import { useMessages, msg, useGT } from "gt-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -58,7 +64,6 @@ import {
   useRetainedVoiceInputSession,
   useVoiceInputSessionActivity,
   useVoiceInputSessionSnapshot,
-  VoiceInputSession,
   type VoiceInputSessionActivity,
   type VoiceInputTarget,
 } from "./voiceInputSession";
@@ -93,7 +98,7 @@ function probeSpeechStatus(prepared: PreparedConnection, refresh = false) {
   return probe;
 }
 
-// A slow status probe may still lead to model setup, but must never start a late recording.
+// A mic press that granted the local destination is dropped if recording cannot start this soon.
 const GRANT_RESUME_WINDOW_MS = 5_000;
 
 type DraftInput = {
@@ -110,7 +115,9 @@ export type VoiceInputPersistentDraft = {
 type HookInput = {
   /** Model support gates starting a recording. The same draft can still finish it after a switch. */
   readonly acceptsAudio?: boolean;
-  readonly attachAudio?: ((wav: Uint8Array<ArrayBuffer>) => Promise<void>) | undefined;
+  readonly attachAudio?:
+    | ((wav: Uint8Array<ArrayBuffer>, addition: AttachmentAddition) => Promise<void>)
+    | undefined;
   /** The draft's own environment. Optional transcript cleanup runs there, never on the audio destination. */
   readonly environmentId: EnvironmentId;
   /** The draft's project: its vocabulary on that environment and its name become recognition hints. */
@@ -291,11 +298,9 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   const busyElsewhere = !owns && voiceInputBlocksSubmission(snapshot.state);
 
   const startRequestRef = useRef(0);
-  const grantedPressRef = useRef<{
-    readonly owner: string;
-    readonly settle: () => void;
-    readonly setupOnly?: VoiceInputSession;
-  } | null>(null);
+  const grantedPressRef = useRef<{ readonly owner: string; readonly settle: () => void } | null>(
+    null,
+  );
   // Ends a granted press that will not start, so whoever awaits `start()` stops waiting.
   const dropGrantedPress = (owner?: string) => {
     const press = grantedPressRef.current;
@@ -429,18 +434,23 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     return {
       ownerKey: owner,
       attachRecording: rawAudio
-        ? async (uri, { signal }) => {
-            const response = await fetch(uri, { signal });
-            const samples = new Float32Array(await response.arrayBuffer());
-            signal.throwIfAborted();
-            const current = latestRef.current.input;
-            if (!live() || current.disabled || !current.attachAudio) {
-              throw new VoiceTranscriptionError({
-                code: "unavailable",
-                ...translatableMessage(msg("This draft is no longer available.")),
-              });
-            }
-            await current.attachAudio(encodeSpeechWav(samples));
+        ? (uri, { signal }) => {
+            // The recording has ended: what joins the draft while it is read goes behind it.
+            const addition = beginAttachmentAddition();
+            const attach = async () => {
+              const response = await fetch(uri, { signal });
+              const samples = new Float32Array(await response.arrayBuffer());
+              signal.throwIfAborted();
+              const current = latestRef.current.input;
+              if (!live() || current.disabled || !current.attachAudio) {
+                throw new VoiceTranscriptionError({
+                  code: "unavailable",
+                  ...translatableMessage(msg("This draft is no longer available.")),
+                });
+              }
+              await current.attachAudio(encodeSpeechWav(samples), addition);
+            };
+            return attach().finally(() => endAttachmentAddition(addition));
           }
         : null,
       label: latestRef.current.input.label ?? null,
@@ -527,16 +537,18 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         step: ready ? 1 : current.step,
         error: ready ? null : m(msg("The model is not ready. Try downloading it again.")),
       }));
-    } catch {
+    } catch (error) {
       if (request !== startRequestRef.current) return;
       setSetup((current) => ({
         ...current,
         open: true,
         inline: false,
         downloading: false,
-        error: m(
-          msg("Could not download the model. Check this environment's connection and try again."),
-        ),
+        error:
+          speechModelDownloadErrorDetail(error) ??
+          m(
+            msg("Could not download the model. Check this environment's connection and try again."),
+          ),
       }));
     }
   });
@@ -622,13 +634,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
           const press = { owner: latestRef.current.input.ownerKey, settle };
           grantedPressRef.current = press;
           window.setTimeout(() => {
-            if (grantedPressRef.current !== press) return;
-            const local = latestRef.current.destinationSession;
-            grantedPressRef.current =
-              local?.key.prepared?.environmentId === environmentId && !local.key.cloudProvider
-                ? { ...press, setupOnly: local }
-                : null;
-            settle();
+            if (grantedPressRef.current === press) dropGrantedPress();
           }, GRANT_RESUME_WINDOW_MS);
           chooseAudioDestination({ kind: "environment", environmentId });
         });
@@ -638,7 +644,6 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         await navigate({ to: "/settings/voice", hash: "voice-transcription-destination" });
       return;
     }
-    dropGrantedPress();
     if (!destinationSession) return;
     if (rawAudioChoice === null && input.acceptsAudio) {
       setRawAudioChoice(false);
@@ -712,11 +717,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   useEffect(() => {
     const press = grantedPressRef.current;
     if (!press) return;
-    const canResume =
-      press.owner === input.ownerKey &&
-      !input.disabled &&
-      !rawAudio &&
-      (!press.setupOnly || press.setupOnly === destinationSession);
+    const canResume = press.owner === input.ownerKey && !input.disabled && !rawAudio;
     // The status probe decides between recording and the model download, so the press waits for it.
     if (
       canResume &&
@@ -724,19 +725,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     )
       return;
     grantedPressRef.current = null;
-    if (press.setupOnly) {
-      const value = status?.value;
-      if (
-        canResume &&
-        prepared &&
-        value?.supported &&
-        value.state === "missing-model" &&
-        !voiceInputBlocksSubmission(press.setupOnly.state)
-      ) {
-        const request = ++startRequestRef.current;
-        void loadSetupCatalog(prepared, value.modelId, value.benchmarkTier, request);
-      }
-    } else if (canResume) void start().finally(press.settle);
+    if (canResume) void start().finally(press.settle);
     else press.settle();
   }, [
     grantId,
@@ -747,7 +736,6 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     input.disabled,
     rawAudio,
     start,
-    loadSetupCatalog,
   ]);
 
   const destinationReady =

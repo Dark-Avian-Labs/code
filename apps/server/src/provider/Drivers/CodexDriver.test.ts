@@ -5,7 +5,8 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -526,8 +527,6 @@ it.layer(layerTest)("CodexDriver", (it) => {
         "-c",
         "thread_unload_delay_secs=0",
         "-c",
-        "plugins.codex-app-tools@openai-bundled.enabled=false",
-        "-c",
         `marketplaces.openai-bundled.source=${JSON.stringify(bundledSource)}`,
         "-c",
         "model_auto_compact_token_limit=250000",
@@ -551,78 +550,6 @@ it.layer(layerTest)("CodexDriver", (it) => {
         });
         expect(instance.continuationIdentity.continuationKey).toBe(`codex:home:${codexHome}`);
       }
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn)),
-  );
-
-  it.effect("uses effective T3CODE_CODEX_LAUNCH_ARGS for continuation", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-driver-" });
-      const baseConfig = { ...CodexDriver.defaultConfig(), homePath: codexHome };
-
-      yield* Effect.gen(function* () {
-        const defaultArgs = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("host-default"),
-          displayName: "Host default",
-          enabled: false,
-          environment: [],
-          config: baseConfig,
-        });
-        const configuredArgs = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("host-configured"),
-          displayName: "Host configured",
-          enabled: false,
-          environment: [],
-          config: { ...baseConfig, launchArgs: '-c model_provider="proxy"' },
-        });
-        expect(defaultArgs.continuationIdentity.continuationKey).toBe(
-          configuredArgs.continuationIdentity.continuationKey,
-        );
-        expect(defaultArgs.continuationIdentity.continuationKey).not.toBe(
-          `codex:home:${codexHome}`,
-        );
-      }).pipe(
-        Effect.provideService(HostProcess.Environment, {
-          T3CODE_CODEX_LAUNCH_ARGS: '-c model_provider="override"',
-        }),
-      );
-
-      yield* Effect.gen(function* () {
-        const native = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("native"),
-          displayName: "Native",
-          enabled: false,
-          environment: [],
-          config: { ...baseConfig, launchArgs: "" },
-        });
-        const envProxy = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("env-proxy"),
-          displayName: "Env proxy",
-          enabled: false,
-          environment: [
-            {
-              name: "T3CODE_CODEX_LAUNCH_ARGS",
-              value: '-c model_provider="proxy"',
-              sensitive: false,
-            },
-          ],
-          config: { ...baseConfig, launchArgs: "" },
-        });
-        const configProxy = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("config-proxy"),
-          displayName: "Config proxy",
-          enabled: false,
-          environment: [],
-          config: { ...baseConfig, launchArgs: '-c model_provider="proxy"' },
-        });
-        expect(native.continuationIdentity.continuationKey).toBe(`codex:home:${codexHome}`);
-        expect(envProxy.continuationIdentity.continuationKey).not.toBe(
-          native.continuationIdentity.continuationKey,
-        );
-        expect(envProxy.continuationIdentity.continuationKey).toBe(
-          configProxy.continuationIdentity.continuationKey,
-        );
-      }).pipe(Effect.provideService(HostProcess.Environment, {}));
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn)),
   );
 

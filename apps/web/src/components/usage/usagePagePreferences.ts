@@ -1,4 +1,4 @@
-import { EnvironmentId, UsageProviderKind } from "@t3tools/contracts";
+import { UsageProviderKind } from "@t3tools/contracts/usage";
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
@@ -8,7 +8,6 @@ const UsagePagePreferencesSchema = Schema.Struct({
   metric: Schema.Literals(["cost", "tokens", "limits"]),
   windowDays: Schema.Literals([1, 7, 30, 90]),
   hiddenProviders: Schema.optional(Schema.Array(UsageProviderKind)),
-  hiddenEnvironments: Schema.optional(Schema.Array(EnvironmentId)),
 });
 export type UsagePagePreferences = typeof UsagePagePreferencesSchema.Type;
 

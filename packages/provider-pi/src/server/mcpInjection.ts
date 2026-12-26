@@ -1,4 +1,4 @@
-import { trimUnescapedCliArgEdges } from "@t3tools/contracts";
+import { trimUnescapedCliArgEdges } from "@t3tools/contracts/baseSchemas";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -94,28 +94,13 @@ function reservedPiArgument(arg: string): string | undefined {
   return undefined;
 }
 
-// Pi leaves a flag-shaped token after these options for the next option to read.
-const PI_ARGUMENTS_WITHOUT_FLAG_VALUES = new Set(["--tui-mode", "--use-theme"]);
-
-function piOptionTakesNext(option: string, next: string | undefined): boolean {
-  if (next === undefined || !PI_ARGUMENTS_WITH_VALUES.has(option)) return false;
-  return !(PI_ARGUMENTS_WITHOUT_FLAG_VALUES.has(option) && next.startsWith("-"));
-}
-
 function normalizePiBuiltInEqualsArguments(args: ReadonlyArray<string>): ReadonlyArray<string> {
-  const normalized: string[] = [];
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!;
+  return args.flatMap((arg) => {
     const equalsIndex = arg.indexOf("=");
+    if (equalsIndex <= 0) return [arg];
     const option = arg.slice(0, equalsIndex);
-    if (equalsIndex > 0 && PI_ARGUMENTS_WITH_VALUES.has(option)) {
-      normalized.push(option, arg.slice(equalsIndex + 1));
-      continue;
-    }
-    normalized.push(arg);
-    if (piOptionTakesNext(arg, args[index + 1])) normalized.push(args[++index]!);
-  }
-  return normalized;
+    return PI_ARGUMENTS_WITH_VALUES.has(option) ? [option, arg.slice(equalsIndex + 1)] : [arg];
+  });
 }
 
 export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution {
@@ -210,7 +195,6 @@ function withoutExplicitExtensions(args: ReadonlyArray<string>): ReadonlyArray<s
     }
     if (arg.startsWith("--extension=") || arg.startsWith("-e=")) continue;
     filtered.push(arg);
-    if (piOptionTakesNext(arg, args[index + 1])) filtered.push(args[++index]!);
   }
   return filtered;
 }
@@ -237,7 +221,6 @@ function withoutToolSelectionArgs(args: ReadonlyArray<string>): ReadonlyArray<st
       continue;
     }
     filtered.push(arg);
-    if (piOptionTakesNext(arg, args[index + 1])) filtered.push(args[++index]!);
   }
   return filtered;
 }

@@ -9,12 +9,10 @@ import {
   projectSubdirectory,
 } from "@t3tools/client-runtime/operations/projects";
 import { resolvePastedPath } from "@t3tools/shared/path";
-import {
-  type EnvironmentId,
-  type ProjectIgnoredFile,
-  type ScopedProjectRef,
-  resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ProjectIgnoredFile } from "@t3tools/contracts/project";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import {
   type CloneProtocol,
   cloneUrlForProtocol,
@@ -254,9 +252,6 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
           projectId: requestedId,
           title: project.title,
           remoteUrl,
-          provider: project.repositoryIdentity?.provider,
-          protocol:
-            protocol === "https" && cloneUrlProtocol(sourceUrl) !== "https" ? "https" : undefined,
           destinationPath: destinationPath.trim(),
           files: [...selectedFiles.keys()],
           base64:
@@ -330,17 +325,17 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                   <span className="h-px flex-1 bg-border" />
                   <ArrowRightIcon className="-ms-1 size-3.5" aria-hidden />
                 </span>
-                {selectedFiles.size > 0 ? (
-                  <span>
-                    {gt`${plural(
-                      { count: selectedFiles.size },
-                      {
-                        one: part`+ ${{ count: selectedFiles.size }} file`,
-                        other: part`+ ${{ count: selectedFiles.size }} files`,
-                      },
-                    )}`}
-                  </span>
-                ) : null}
+                <span>
+                  {selectedFiles.size === 0
+                    ? gt`no files`
+                    : gt`${plural(
+                        { count: selectedFiles.size },
+                        {
+                          one: part`+ ${{ count: selectedFiles.size }} file`,
+                          other: part`+ ${{ count: selectedFiles.size }} files`,
+                        },
+                      )}`}
+                </span>
               </div>
               <div className="flex min-w-0 flex-col gap-1">
                 {targets.length > 1 ? (
@@ -419,6 +414,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
               </Label>
               <Input
                 id={`${id}-path`}
+                dir="ltr"
                 value={destinationPath}
                 onChange={(event) => {
                   setPathOverride(resolvePastedPath(destinationPath, event.target.value));
@@ -452,6 +448,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                 {canSearchFiles && (allIgnoredFiles.data?.truncated || fileQuery.length > 0) ? (
                   // Native search inputs clear on Escape even during IME composition.
                   <Input
+                    dir="ltr"
                     size="sm"
                     type="text"
                     role="searchbox"

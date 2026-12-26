@@ -1,6 +1,6 @@
 import * as Path from "effect/Path";
-import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
-import { OpenCode } from "@opencode/client/effect";
+import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts/chatAttachment";
+import { Event, OpenCode } from "@opencode/client/effect";
 import { OpenCodeEvent } from "@opencode/protocol/groups/event";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,8 +14,6 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-
-import { splitServerUrl } from "../serverUrl.ts";
 
 import {
   EXECUTION_ENDS,
@@ -59,14 +57,34 @@ const SILENT_STREAM_TIMEOUT = "45 seconds";
 const SUBSCRIPTION_TIMEOUT = "10 seconds";
 
 const decodeEvent = Schema.decodeUnknownResult(Schema.fromJsonString(OpenCodeEvent));
+const decodeEventValue = Schema.decodeUnknownResult(OpenCodeEvent);
+const decodeCompactionFrame = Schema.decodeUnknownResult(
+  Schema.fromJsonString(
+    Schema.StructWithRest(
+      Schema.Struct({
+        type: Schema.Literals(["session.compaction.started", "session.compaction.ended"]),
+        data: Schema.Record(Schema.String, Schema.Unknown),
+      }),
+      [Schema.Record(Schema.String, Schema.Unknown)],
+    ),
+  ),
+);
+
+/** Live compactions lack `recent` for the reason `fillCompactionRecents` gives. */
+const decodeCompactionEvent = (text: string) =>
+  Result.flatMap(decodeCompactionFrame(text), (frame) =>
+    decodeEventValue({ ...frame, data: { recent: "", ...frame.data } }),
+  );
 const decodeEnvelope = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
+      id: Schema.optional(Schema.Unknown),
       type: Schema.String,
       data: Schema.optional(Schema.Struct({ sessionID: Schema.optional(Schema.String) })),
     }),
   ),
 );
+const decodeEventId = Schema.decodeUnknownOption(Event.ID);
 
 // Rejected stream frames can be frequent when the server introduces new event types.
 const undecodable = Effect.fnUntraced(function* (data: string) {
@@ -84,6 +102,10 @@ const undecodable = Effect.fnUntraced(function* (data: string) {
       type: "unreadable.execution.ended",
       executionType: type,
       sessionID,
+      eventID:
+        envelope._tag === "Some"
+          ? Option.getOrUndefined(decodeEventId(envelope.value.id))
+          : undefined,
     });
   }
   if (type === "session.execution.started" && sessionID !== undefined) {
@@ -114,7 +136,9 @@ const readEvents = HttpClient.HttpClient.pipe(
       Stream.decodeText,
       Stream.pipeThroughChannel(Sse.decode()),
       Stream.filterMapEffect((frame) => {
-        const decoded = decodeEvent(frame.data);
+        const decoded = Result.orElse(decodeEvent(frame.data), () =>
+          decodeCompactionEvent(frame.data),
+        );
         return Result.isSuccess(decoded)
           ? Effect.succeed(Result.succeed<OpenCode2StreamEvent>(decoded.success))
           : undecodable(frame.data);
@@ -161,6 +185,26 @@ const fillCompactionRecent = (message: unknown) =>
     ? { ...message, recent: isLegacyMetadata(message.metadata) ? message.metadata.recent : "" }
     : message;
 
+const fillCompactionBody = (text: string, list: boolean): string | undefined => {
+  // Valid JSON may spell the type with escapes, so only skip decoding when it can't.
+  if (!text.includes('"compaction"') && !text.includes("\\u")) return undefined;
+  if (list) {
+    const page = decodePage(text);
+    if (Option.isNone(page)) return undefined;
+    let changed = false;
+    const data = page.value.data.map((message) => {
+      const next = fillCompactionRecent(message);
+      if (next !== message) changed = true;
+      return next;
+    });
+    return changed ? encodePage({ ...page.value, data }) : undefined;
+  }
+  const envelope = decodeMessage(text);
+  if (Option.isNone(envelope)) return undefined;
+  const data = fillCompactionRecent(envelope.value.data);
+  return data !== envelope.value.data ? encodeMessage({ ...envelope.value, data }) : undefined;
+};
+
 /**
  * OpenCode 2.1 dropped a compaction's `recent`, which the bundled 2.0.28 schema requires.
  * Migrated pre-2.1 compactions keep it under `metadata.recent`; native 2.1 ones have none.
@@ -181,20 +225,14 @@ const fillCompactionRecents = HttpClient.transformResponse(
       return response;
     }
     const text = yield* response.text;
-    const filled = list
-      ? Option.map(decodePage(text), (page) =>
-          encodePage({ ...page, data: page.data.map(fillCompactionRecent) }),
-        )
-      : Option.map(decodeMessage(text), (envelope) =>
-          encodeMessage({ ...envelope, data: fillCompactionRecent(envelope.data) }),
-        );
+    const filled = fillCompactionBody(text, list);
     // The response caches its body, so the untouched one still decodes downstream.
-    if (Option.isNone(filled)) return response;
+    if (filled === undefined) return response;
     // The filled body is longer than the one the server measured.
     const { "content-length": _, ...headers } = response.headers;
     return HttpClientResponse.fromWeb(
       request,
-      new Response(filled.value, { status: response.status, headers }),
+      new Response(filled, { status: response.status, headers }),
     );
   }),
 );
@@ -205,29 +243,15 @@ export const make: Effect.Effect<OpenCode2Client["Service"], never, HttpClient.H
     const httpClient = yield* HttpClient.HttpClient;
     const paths = yield* Path.Path.pipe(Effect.provide(Path.layer));
     return OpenCode2Client.of({
-      connect: Effect.fn("OpenCode2Client.connect")(function ({ baseUrl: configured, password }) {
-        const { baseUrl, query } = splitServerUrl(configured);
+      connect: Effect.fn("OpenCode2Client.connect")(function ({ baseUrl, password }) {
         const authenticated = HttpClient.mapRequest(
-          HttpClient.mapRequest(httpClient, HttpClientRequest.appendUrlParams(query)),
+          httpClient,
           HttpClientRequest.setHeader("Authorization", basicAuthorization(password)),
         );
-        const clientOver = (http: HttpClient.HttpClient) =>
-          OpenCode.make({ baseUrl }).pipe(
-            Effect.provideService(HttpClient.HttpClient, fillCompactionRecents(http)),
-          );
-        return clientOver(authenticated).pipe(
+        return OpenCode.make({ baseUrl }).pipe(
+          Effect.provideService(HttpClient.HttpClient, fillCompactionRecents(authenticated)),
           Effect.map((client) => ({
             client,
-            inDirectory: (directory) =>
-              clientOver(
-                HttpClient.mapRequest(
-                  authenticated,
-                  HttpClientRequest.setHeader(
-                    "x-opencode-directory",
-                    encodeURIComponent(directory),
-                  ),
-                ),
-              ),
             usageLimits: (directory) =>
               readServerUsageLimits(directory).pipe(
                 Effect.provideService(
@@ -299,21 +323,11 @@ export const make: Effect.Effect<OpenCode2Client["Service"], never, HttpClient.H
                     urlParams: { "location[directory]": location },
                   })
                   .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
-                const chunks: Uint8Array[] = [];
-                let byteLength = 0;
-                yield* response.stream.pipe(
-                  Stream.runForEach((chunk) => {
-                    byteLength += chunk.byteLength;
-                    if (byteLength > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)
-                      return Effect.fail(
-                        new OpenCode2ImageError({ cause: "Image exceeds preview limit" }),
-                      );
-                    chunks.push(chunk);
-                    return Effect.void;
-                  }),
-                );
+                const bytes = yield* response.arrayBuffer;
+                if (bytes.byteLength > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)
+                  return yield* new OpenCode2ImageError({ cause: "Image exceeds preview limit" });
                 return {
-                  uri: `data:${mime};base64,${Buffer.concat(chunks, byteLength).toString("base64")}`,
+                  uri: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
                   mime,
                 };
               },

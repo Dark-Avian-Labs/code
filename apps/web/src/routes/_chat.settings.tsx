@@ -4,7 +4,6 @@ import { useState, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { RotateCcwIcon } from "lucide-react";
 import { Button } from "../components/ui/button";
-import { Spinner } from "../components/ui/spinner";
 import { useSettingsRestore } from "../components/settings/SettingsPanels";
 
 import { AppRouteModal, AppRouteModalClose } from "../components/AppRouteModal";
@@ -17,9 +16,11 @@ import {
 import { useEnvironments } from "../state/environments";
 import { SettingsScopeNotice } from "../components/settings/SettingsScopeNotice";
 import { SETTINGS_DEVICE_ONLY_PATHS } from "../components/settings/SettingsScopeSentence";
-import { SettingsPageContainer } from "../components/settings/settingsLayout";
+import {
+  SettingsLoadingNotice,
+  SettingsPageContainer,
+} from "../components/settings/settingsLayout";
 import { useRenderedSettingsPathname } from "../components/settings/useRenderedSettingsPathname";
-import { ALL_PROJECTS_VALUE, selectProjectAxis } from "../components/settings/settingsScopeAxis";
 import {
   redirectSettingsEntry,
   retainSettingsScope,
@@ -133,10 +134,7 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   if (scope.kind === "environment" && configPending) {
     return (
       <SettingsPageContainer>
-        <p role="status" className="inline-flex items-center gap-2 text-sm text-muted-foreground">
-          <Spinner size="sm" tone="muted" aria-hidden />
-          <T>Loading…</T>
-        </p>
+        <SettingsLoadingNotice />
       </SettingsPageContainer>
     );
   }
@@ -159,7 +157,7 @@ function SettingsContentLayout() {
   const contentArea = workspaceAreaProps("settings", 1, gt`Settings content`);
   const navPathname = useLocation({ select: (location) => location.pathname });
   const pathname = useRenderedSettingsPathname();
-  const { search, environment, selectScope } = useSettingsScope();
+  const { search, environment } = useSettingsScope();
   const contentScopeKey =
     pathname === "/settings/diagnostics" ||
     pathname === "/settings/providers" ||
@@ -167,13 +165,9 @@ function SettingsContentLayout() {
       ? environment?.environmentId
       : JSON.stringify(search);
   const [restoreSignal, setRestoreSignal] = useState(0);
-  const backToProjectList =
-    navPathname.replace(/\/+$/, "") === "/settings/projects" && search.project
-      ? () => selectScope(selectProjectAxis(search, ALL_PROJECTS_VALUE))
-      : undefined;
 
   return (
-    <AppRouteModal label={gt`Settings`} onEscapeBack={backToProjectList}>
+    <AppRouteModal label={gt`Settings`}>
       <div className="relative flex min-h-0 flex-1">
         <SettingsSidebarNav pathname={navPathname} />
         <div {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -185,7 +179,7 @@ function SettingsContentLayout() {
                   onRestored={() => setRestoreSignal((value) => value + 1)}
                 />
               ) : null}
-              <AppRouteModalClose escapeCloses={!backToProjectList} />
+              <AppRouteModalClose />
             </div>
           </header>
           <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">

@@ -15,7 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { beforeEach } from "vite-plus/test";
-import { settingsSecretLiteral } from "@t3tools/contracts";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 
 import { OpenCodeSettings } from "../settings.ts";
 import type { ProviderCompatibilityLookup } from "@t3tools/provider-core/server/compatibility";
@@ -97,45 +97,6 @@ it.effect("reads Go limits with the instance's XDG credentials and preserves res
         { kind: "monthly", usedPercent: 100, reset: resetsAt },
       ],
     );
-    for (const [monthlyResetsAt, days] of [
-      ["2026-12-26T15:51:00.000Z", 30],
-      ["2027-01-26T15:51:00.000Z", 31],
-      ["2027-03-26T15:51:00.000Z", 28],
-      ["2028-03-26T15:51:00.000Z", 29],
-      ["2026-12-01T00:00:00.000Z", 30],
-      ["2026-11-30T19:00:00.000-05:00", 30],
-      ["2026-12-26T16:51:00.000+01:00", 30],
-      ["2027-03-31T12:00:00.000Z", 31],
-    ] as const) {
-      const paced = yield* readOpenCodeGoUsageLimits({
-        enabled: true,
-        serverUrl: "",
-        environment: { OPENCODE_AUTH_CONTENT: '{"opencode-go":{"type":"api","key":"go-key"}}' },
-      }).pipe(
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make((request) =>
-            Effect.succeed(
-              HttpClientResponse.fromWeb(
-                request,
-                Response.json({
-                  usage: {
-                    rolling: { percent: 0, resetsAt: monthlyResetsAt },
-                    weekly: { percent: 10, resetsAt: monthlyResetsAt },
-                    monthly: { percent: 125, resetsAt: monthlyResetsAt },
-                  },
-                }),
-              ),
-            ),
-          ),
-        ),
-        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      );
-      NodeAssert.equal(
-        paced.windows.find((window) => window.id === "go_monthly")?.windowDurationMins,
-        days * 24 * 60,
-      );
-    }
   }),
 );
 
@@ -163,6 +124,7 @@ it.effect(
       const fingerprints = new Map([
         ["console-key", "3e45cfde9158185930d4cc7020a4e390895574fd54bd8f9631d23a336bbf94f0"],
         ["go-key", "d0e590e93fc9bd9353f2b993c0c287391cae505da2a78cb698b75418d2f5367e"],
+        ["env-key", "25fc7227fe1c3f8765a8f8bf5dd32d3ea866e9c72464fef182493ef72f85d8a3"],
         ["inline-key", "85649de18e63305548b6407e185f708483727ee6189cc4bc9512ddb17e23e776"],
       ]);
       for (const {
@@ -170,6 +132,7 @@ it.effect(
         active = 1,
         consoleStatus = 200,
         inline = false,
+        environmentKey,
         databaseFile,
         requested,
       } of [
@@ -181,6 +144,8 @@ it.effect(
         { consoleStatus: 403, requested: ["console-key", "go-key"] },
         { consoleStatus: 500, requested: ["console-key"] },
         { active: 0, requested: ["go-key"] },
+        { active: 0, environmentKey: "env-key", requested: ["go-key"] },
+        { consoleRow: null, environmentKey: "env-key", requested: ["env-key"] },
         {
           consoleRow: {
             type: "oauth",
@@ -201,17 +166,23 @@ it.effect(
         { active: null, requested: ["console-key"] },
       ]) {
         database.exec("DELETE FROM credential");
-        insert.run("cred_selected", "opencode", JSON.stringify(consoleRow), active, 2, 2);
-        // Legacy selections follow creation order, even when an older key was updated later.
-        insert.run(
-          "cred_older",
-          "opencode",
-          JSON.stringify({ type: "key", key: "old-key" }),
-          active === null ? null : 0,
-          1,
-          9,
-        );
+        if (consoleRow !== null) {
+          insert.run("cred_selected", "opencode", JSON.stringify(consoleRow), active, 2, 2);
+          // Legacy selections follow creation order, even when an older key was updated later.
+          insert.run(
+            "cred_older",
+            "opencode",
+            JSON.stringify({ type: "key", key: "old-key" }),
+            active === null ? null : 0,
+            1,
+            9,
+          );
+        }
         insert.run("cred_other", "other", JSON.stringify(consoleKey), 1, 10, 10);
+        if (environmentKey !== undefined) {
+          const storedGo = JSON.stringify({ type: "key", key: "go-key" });
+          insert.run("cred_go", "opencode-go", storedGo, 1, 2, 2);
+        }
         if (databaseFile === "selected.db") {
           yield* fs.writeFile(
             `${dataHome}/opencode/selected.db`,
@@ -228,6 +199,7 @@ it.effect(
           serverUrl: "",
           environment: {
             XDG_DATA_HOME: dataHome,
+            ...(environmentKey !== undefined ? { OPENCODE_API_KEY: environmentKey } : {}),
             ...(databaseFile !== undefined ? { OPENCODE_DB: databaseFile } : {}),
             ...(inline
               ? { OPENCODE_AUTH_CONTENT: '{"opencode-go":{"type":"api","key":"inline-key"}}' }
@@ -684,6 +656,8 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
         ["opencode", "flash-free", "flash", "2026-09-10", "active"],
         ["opencode", "big-pickle", undefined, "2025-10-17", "active"],
         ["openrouter", "opus-4-5", "claude-opus", "2025-11-24", "active"],
+        ["openrouter", "~vendor/flash-latest", "flash", "2026-09-10", "active", [1, 5]],
+        ["openrouter", "vendor/flash-2", "flash", "2026-11-17", "active", [1, 5]],
         ["opencode", "gemini-4-argon", "gemini", "2026-10-13", "active", [2, 10]],
         ["opencode", "gemini-4-carbon", "gemini", "2026-11-10", "active", [2, 10]],
         ["opencode", "gemini-4-hydrogen", "gemini", "2026-11-12", "active", [1.5, 7.5]],
@@ -757,33 +731,6 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
       NodeAssert.deepEqual(legacySlugs(openCode2.models), expected);
     }),
   );
-
-  it("keeps a model current when a later variant of another kind shares its family and price", () => {
-    const models = openCode2ProviderModels(
-      makeOpenCodeSettings(),
-      (
-        [
-          ["gpt-6.2-astra", "gpt-astra", "2026-11-17", "8/40"],
-          ["gpt-6.2-astra-pro", "gpt-astra", "2026-11-17", "8/40"],
-          ["gpt-6.2-astra-healthcare", "gpt-astra", "2026-11-24", "8/40"],
-          ["gpt-6.2-sol", "gpt-sol", "2026-11-17", "2/10"],
-          ["gpt-6.1-sol-healthcare", "gpt-sol", "2026-11-24", "2/10"],
-        ] as const
-      ).map(([id, family, released, price]) => ({
-        providerID: "openai",
-        id,
-        name: id,
-        variants: [],
-        family,
-        released: Date.parse(released),
-        price,
-      })),
-    );
-    NodeAssert.deepEqual(
-      models.filter((model) => model.isLegacy).map((model) => model.slug),
-      [],
-    );
-  });
 });
 
 it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (it) => {
@@ -828,23 +775,6 @@ it.layer(layerTest)("checkOpenCodeProviderStatus with configured server URL", (i
         "full-access",
       ]);
       NodeAssert.equal(runtimeMock.state.sdkClientInputs.length, 0);
-    }),
-  );
-
-  it.effect("points a 1.x user to OpenCode 2 when its database looks converted by 2.x", () =>
-    Effect.gen(function* () {
-      for (const error of [
-        // 1.19.6 against a database 2.5.1 converted.
-        "OpenCode server exited before startup completed (code: 1).\nstderr:\nError: Unexpected error\n\nDatabase is not empty and has no session table",
-        // 1.14.19 against the same database.
-        "DrizzleError: Failed to run the query 'CREATE TABLE `project` ( `id` text PRIMARY KEY );'",
-      ]) {
-        runtimeMock.state.inventoryError = new Error(error);
-        const snapshot = yield* checkProvider(makeOpenCodeSettings());
-        NodeAssert.equal(snapshot.status, "error");
-        NodeAssert.match(snapshot.message ?? "", /install OpenCode 2/);
-        NodeAssert.ok(snapshot.message?.endsWith(error.split("\n").at(-1)!));
-      }
     }),
   );
 
@@ -956,3 +886,26 @@ it.effect("keeps the last listed catalog once its server has stopped", () =>
     NodeAssert.deepEqual(seen.at(-1), next);
   }),
 );
+
+it("marks a default OpenCode 2 model so clients do not take the alphabetically first one", () => {
+  // OpenCode Go's Beam Contributor sorts first by name, is free, and trains on request data.
+  const catalog: ReadonlyArray<OpenCode2Model> = [
+    { providerID: "openai", id: "gpt-5.5", name: "GPT 5.5", variants: [] },
+    { providerID: "anthropic", id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", variants: [] },
+    {
+      providerID: "opencode-go",
+      id: "beam-contributor",
+      name: "Beam Contributor",
+      providerName: "OpenCode Go",
+      variants: [],
+      price: "0/0",
+    },
+  ];
+  const models = openCode2ProviderModels({ customModels: [] }, catalog);
+  const resolved =
+    models.find((model) => model.isDefault && !model.isCustom) ??
+    models.find((model) => !model.isCustom);
+
+  NodeAssert.notEqual(resolved?.slug, "opencode-go/beam-contributor");
+  NodeAssert.ok(models.some((model) => model.isDefault));
+});

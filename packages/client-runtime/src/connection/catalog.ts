@@ -1,4 +1,5 @@
-import { DesktopSshEnvironmentTargetSchema, EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { DesktopSshEnvironmentTargetSchema } from "@t3tools/contracts/ipc";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -76,8 +77,6 @@ export class DpopConnectionCredential extends Schema.TaggedClass<DpopConnectionC
   {
     accessToken: Schema.String,
     expiresAtEpochMs: Schema.Number,
-    /** The key the token is bound to. Credentials saved by older clients omit it until renewed. */
-    dpopThumbprint: Schema.optionalKey(Schema.String),
   },
 ) {}
 

@@ -1,10 +1,8 @@
 import { msg } from "gt-i18n";
 import { detailFromError, translatableDetail } from "../errors/translatable.ts";
-import type {
-  DesktopSshEnvironmentTarget,
-  EnvironmentId,
-  ExecutionEnvironmentDescriptor,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -190,22 +188,21 @@ const preparePairingRegistration = Effect.fn(
   // A key-bound session renews itself, but only on a host that can renew it. The proof is made
   // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
   const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
-  const dpop =
+  const dpopProof =
     descriptor.capabilities.accessTokenRenewal === true && Option.isSome(signer)
-      ? yield* Effect.all({
-          thumbprint: signer.value.thumbprint,
-          proof: signer.value.createProof({
+      ? yield* signer.value
+          .createProof({
             method: "POST",
             url: environmentEndpointUrl(target.httpBaseUrl, "/oauth/token"),
-          }),
-        }).pipe(Effect.option)
-      : Option.none<{ readonly thumbprint: string; readonly proof: string }>();
-  if (Option.isSome(dpop)) {
+          })
+          .pipe(Effect.option)
+      : Option.none<string>();
+  if (Option.isSome(dpopProof)) {
     const access = yield* exchangeRemoteDpopAccessToken({
       httpBaseUrl: target.httpBaseUrl,
       credential: target.credential,
       clientMetadata: presentation.metadata,
-      dpopProof: dpop.value.proof,
+      dpopProof: dpopProof.value,
     }).pipe(
       // A rejected pairing code carries no DPoP reason; only a reported DPoP failure gets its hint.
       Effect.mapError((error) =>
@@ -219,7 +216,6 @@ const preparePairingRegistration = Effect.fn(
       credential: new DpopConnectionCredential({
         accessToken: access.access_token,
         expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
-        dpopThumbprint: dpop.value.thumbprint,
       }),
     });
   }

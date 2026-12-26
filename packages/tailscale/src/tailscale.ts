@@ -1,4 +1,4 @@
-import { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { isLocalLoopbackHost, normalizeHostname } from "@t3tools/shared/hostClassification";
@@ -8,8 +8,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 export const DEFAULT_TAILSCALE_SERVE_PORT = 443;
 /**
@@ -27,8 +30,7 @@ const TAILSCALE_STATUS_TIMEOUT = Duration.millis(3_500);
  */
 const TAILSCALE_KILL_GRACE = Duration.millis(500);
 const TAILSCALE_SERVE_TIMEOUT = Duration.seconds(10);
-// The first HTTPS request to a new Serve route waits while Tailscale gets the certificate.
-const TAILSCALE_PROBE_TIMEOUT = Duration.seconds(60);
+const TAILSCALE_PROBE_TIMEOUT = Duration.millis(2_500);
 
 const tailscaleCommandForPlatform = (platform: NodeJS.Platform): "tailscale" | "tailscale.exe" =>
   platform === "win32" ? "tailscale.exe" : "tailscale";
@@ -312,7 +314,6 @@ export const readTailscaleStatus = readTailscaleOutput("status", ["status", "--j
 );
 
 const TailscaleExitNodeJson = Schema.Struct({
-  BackendState: Schema.optional(Schema.Unknown),
   ExitNodeStatus: Schema.optional(Schema.Struct({ Online: Schema.optional(Schema.Unknown) })),
   Peer: Schema.optional(
     Schema.Record(
@@ -346,7 +347,6 @@ const parseTailscaleExitNode = (
     Effect.mapError((cause) => new TailscaleStatusParseError({ cause })),
     Effect.map((parsed) => {
       if (parsed.ExitNodeStatus === undefined) return null;
-      if (parsed.BackendState !== undefined && parsed.BackendState !== "Running") return null;
       const peer = Object.values(parsed.Peer ?? {}).find(
         (candidate) => candidate.ExitNode === true,
       );
@@ -363,46 +363,6 @@ const parseTailscaleExitNode = (
 export const readTailscaleExitNode = readTailscaleOutput("status", ["status", "--json"]).pipe(
   Effect.flatMap(parseTailscaleExitNode),
 );
-
-const TailscaleNodeIps = Schema.Struct({
-  TailscaleIPs: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
-});
-
-const TailscaleTailnetJson = Schema.Struct({
-  BackendState: Schema.optional(Schema.Unknown),
-  TUN: Schema.optional(Schema.Unknown),
-  Self: Schema.optional(Schema.NullOr(TailscaleNodeIps)),
-  // Null while the node has no peers.
-  Peer: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, TailscaleNodeIps))),
-});
-
-const decodeTailscaleTailnetJson = Schema.decodeEffect(Schema.fromJsonString(TailscaleTailnetJson));
-
-/**
- * The tailnet addresses of this node and its peers, while the OS sends traffic
- * for them through Tailscale's tunnel. Stopped or in userspace networking (no
- * TUN), Tailscale still lists them, but traffic to them leaves without it.
- */
-export const parseTailscaleRoutedAddresses = (
-  rawStatusJson: string,
-): Effect.Effect<ReadonlySet<string>, TailscaleStatusParseError> =>
-  decodeTailscaleTailnetJson(rawStatusJson).pipe(
-    Effect.mapError((cause) => new TailscaleStatusParseError({ cause })),
-    Effect.map((parsed) =>
-      parsed.BackendState === "Running" && parsed.TUN === true
-        ? new Set(
-            [parsed.Self, ...Object.values(parsed.Peer ?? {})].flatMap((node) =>
-              (node?.TailscaleIPs ?? []).filter((ip) => typeof ip === "string"),
-            ),
-          )
-        : new Set<string>(),
-    ),
-  );
-
-export const readTailscaleRoutedAddresses = readTailscaleOutput("status", [
-  "status",
-  "--json",
-]).pipe(Effect.flatMap(parseTailscaleRoutedAddresses));
 
 const TailscalePrefsJson = Schema.Struct({
   RunSSH: Schema.optional(Schema.Unknown),

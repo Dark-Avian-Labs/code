@@ -1,33 +1,34 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
-  type ThreadPullRequestLink,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2PlanArtifact,
-  type OrchestrationV2Run,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2TurnItem,
   EventId,
   MessageId,
   PlanId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
   NodeId,
   ProviderThreadId,
   RunId,
-  RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2PlanArtifact,
+  OrchestrationV2Run,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
 
 import {
   applyOrchestrationV2ProjectionEvent,
   applyOrchestrationV2ThreadTextDelta,
   getProjectionArrayReplacementIndex,
+  restoreCachedProjectionVisibility,
 } from "./orchestrationV2Projection.ts";
 
 const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
@@ -117,63 +118,6 @@ const emptyProjection = {
 } as OrchestrationV2ThreadProjection;
 
 describe("applyOrchestrationV2ProjectionEvent", () => {
-  it("preserves recorded run fields across run lifecycle updates when omitted", () => {
-    const delegatedCompletion = {
-      disposition: "open" as const,
-      nextGeneration: 1,
-      delivery: null,
-    };
-    const restartCancelledBackgroundWork = [{ kind: "subagent" as const, label: "Worker" }];
-    const output = { value: { ok: true }, submittedAt: "2026-06-20T00:00:00.000Z" };
-    let projection: OrchestrationV2ThreadProjection | null = {
-      ...emptyProjection,
-      runs: [
-        {
-          ...run,
-          status: "running",
-          completedAt: null,
-          explicitQueue: true,
-          delegatedCompletion,
-        },
-      ],
-    };
-
-    projection = applyOrchestrationV2ProjectionEvent(projection, {
-      id: "event-run-bg-cancelled" as OrchestrationV2DomainEvent["id"],
-      type: "run.background-work-cancelled",
-      threadId,
-      runId,
-      occurredAt: now,
-      payload: { runId, restartCancelledBackgroundWork },
-    });
-
-    projection = applyOrchestrationV2ProjectionEvent(projection, {
-      id: "event-run-output-submitted" as OrchestrationV2DomainEvent["id"],
-      type: "run.output-submitted",
-      threadId,
-      runId,
-      occurredAt: now,
-      payload: { runId, output },
-    });
-
-    const completed = applyOrchestrationV2ProjectionEvent(projection, {
-      id: "event-run-completed" as OrchestrationV2DomainEvent["id"],
-      type: "run.updated",
-      threadId,
-      runId,
-      occurredAt: now,
-      payload: { ...run, status: "completed" },
-    });
-
-    expect(completed?.runs[0]).toMatchObject({
-      status: "completed",
-      explicitQueue: true,
-      delegatedCompletion,
-      restartCancelledBackgroundWork,
-      output,
-    });
-  });
-
   it("applies a compact PR sync without replacing other links or thread metadata", () => {
     const link = (number: number): ThreadPullRequestLink => ({
       host: "github.com",
@@ -510,76 +454,6 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
         expect(next).toBe(projection);
       }
     });
-
-    it("keeps a pending question asked between turns", () => {
-      const first = runItem("item-first", steerRunId, 3_000_001);
-      const later = runItem("item-later", steerRunId, 3_000_002);
-      const requestId = RuntimeRequestId.make("request-between-turns");
-      const nodeId = NodeId.make("node-between-turns");
-      const question: OrchestrationV2TurnItem = {
-        id: TurnItemId.make("item-between-turns-question"),
-        threadId,
-        runId: null,
-        nodeId,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 0,
-        status: "waiting",
-        title: "Pick one",
-        startedAt: now,
-        completedAt: null,
-        updatedAt: now,
-        type: "user_input_request",
-        requestId,
-        questions: [
-          {
-            id: "q",
-            header: "Question",
-            question: "Pick one",
-            required: true,
-            allowCustomAnswer: false,
-            options: [{ label: "A", description: "A" }],
-          },
-        ],
-      };
-      const requestEvent = {
-        id: "event-request-between-turns",
-        type: "runtime-request.updated",
-        threadId,
-        occurredAt: now,
-        payload: {
-          id: requestId,
-          nodeId,
-          providerTurnId: null,
-          nativeRequestRef: null,
-          kind: "user_input",
-          status: "pending",
-          responseCapability: {
-            type: "live",
-            providerSessionId: ProviderSessionId.make("session-between-turns"),
-          },
-          createdAt: now,
-          resolvedAt: null,
-        },
-      } as OrchestrationV2DomainEvent;
-
-      const next = [
-        requestEvent,
-        itemEvent(question),
-      ].reduce<OrchestrationV2ThreadProjection | null>(
-        (projection, event) =>
-          applyOrchestrationV2ProjectionEvent(projection, event, {
-            partialTimeline: true,
-            latestLocalTurnOrdinal: later.ordinal,
-          }),
-        windowOf([run, steerRun], [first, later]),
-      );
-
-      expect(next?.runtimeRequests.map((request) => request.status)).toEqual(["pending"]);
-      expect(next?.turnItems.map((item) => item.id)).toContain(question.id);
-    });
   });
 
   it("hides a steer that fell back to the queue until its run starts", () => {
@@ -662,6 +536,23 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     });
     expect(visibleIds(apply(requeued, [dispatchedSteer, starting]))).toEqual([steer.id, reply.id]);
     expect(visibleIds(apply(requeued, [starting, dispatchedSteer]))).toEqual([steer.id, reply.id]);
+    const delivered = apply(requeued, [dispatchedSteer, starting])!;
+    expect(restoreCachedProjectionVisibility(delivered)).toBe(delivered);
+    const stale = {
+      ...delivered,
+      visibleTurnItems: [
+        { ...delivered.visibleTurnItems[0]!, item: { ...steer, text: "old draft" } },
+        delivered.visibleTurnItems[1]!,
+      ],
+    };
+    expect(restoreCachedProjectionVisibility(stale)).toEqual(delivered);
+    expect(
+      restoreCachedProjectionVisibility({
+        ...delivered,
+        visibleTurnItems: requeued!.visibleTurnItems,
+      }),
+    ).toEqual(delivered);
+    expect(restoreCachedProjectionVisibility(requeued!)).toBe(requeued);
     const cancelled = event("run.updated", { ...queuedRun, status: "cancelled" });
     expect(visibleIds(apply(requeued, [cancelled]))).toEqual([reply.id]);
 
@@ -803,6 +694,161 @@ it("does not scan ordering or positions for a streamed replacement", () => {
   expect(rows.at(-1)?.item).toBe(items.at(-1));
 });
 
+function nodeOf(id: string, status: OrchestrationV2ExecutionNode["status"]) {
+  return {
+    id: NodeId.make(id),
+    threadId,
+    runId,
+    parentNodeId: null,
+    rootNodeId: NodeId.make("node-root"),
+    kind: "tool_call",
+    status,
+    countsForRun: true,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    runtimeRequestId: null,
+    checkpointScopeId: null,
+    startedAt: now,
+    completedAt: null,
+  } satisfies OrchestrationV2ExecutionNode;
+}
+
+it("reads loaded history ids once while a long partial thread streams new work", () => {
+  const size = 1000;
+  const added = 20;
+  let idReads = 0;
+  const items = Array.from({ length: size }, (_, index) => {
+    const item = commandItem(`item-${index}`, "before", index);
+    return {
+      ...item,
+      get id() {
+        idReads++;
+        return item.id;
+      },
+    };
+  });
+  const nodes = Array.from({ length: size }, (_, index) => {
+    const node = nodeOf(`node-${index}`, "completed");
+    return {
+      ...node,
+      get id() {
+        idReads++;
+        return node.id;
+      },
+    };
+  });
+  const rows = items.map((item, position) => ({
+    item,
+    position,
+    visibility: "local" as const,
+    sourceThreadId: threadId,
+    get sourceItemId() {
+      idReads++;
+      return TurnItemId.make(`item-${position}`);
+    },
+  }));
+  let projection: OrchestrationV2ThreadProjection | null = {
+    ...emptyProjection,
+    runs: [{ ...run, status: "running" }],
+    nodes,
+    turnItems: items,
+    visibleTurnItems: rows,
+  };
+  const apply = (event: Pick<OrchestrationV2DomainEvent, "type" | "payload">) => {
+    projection = applyOrchestrationV2ProjectionEvent(
+      projection,
+      { id: "live", threadId, occurredAt: now, ...event } as OrchestrationV2DomainEvent,
+      { partialTimeline: true, latestLocalTurnOrdinal: size - 1 },
+    );
+  };
+  for (let index = size; index < size + added; index += 1) {
+    const started = { ...commandItem(`item-${index}`, "", index), status: "running" as const };
+    apply({ type: "turn-item.updated", payload: started });
+    apply({ type: "node.updated", payload: nodeOf(`node-${index}`, "running") });
+    apply({ type: "turn-item.updated", payload: commandItem(`item-${index}`, "done", index) });
+    apply({ type: "node.updated", payload: nodeOf(`node-${index}`, "completed") });
+  }
+
+  expect(projection?.visibleTurnItems).toHaveLength(size + added);
+  expect(projection?.nodes).toHaveLength(size + added);
+  // Each new item still finds its visible position, which reads every row once.
+  expect(idReads, "historical id reads").toBeLessThan(size * (added + 5));
+});
+
+it("matches a full scan for long entity and item arrays across appends, rebuilds and branches", () => {
+  const size = 300;
+  const nodes = [
+    nodeOf("node-0", "pending"),
+    ...Array.from({ length: size }, (_, index) => nodeOf(`node-${index}`, "completed")),
+  ];
+  const items = [
+    commandItem("item-0", "duplicate"),
+    ...Array.from({ length: size }, (_, index) => commandItem(`item-${index}`, "before", index)),
+  ];
+  const base = { ...emptyProjection, runs: [run], nodes, turnItems: items };
+  const upsertFirst = <T extends { readonly id: unknown }>(list: ReadonlyArray<T>, entry: T) => {
+    const index = list.findIndex((candidate) => candidate.id === entry.id);
+    return index === -1 ? [...list, entry] : list.with(index, entry);
+  };
+  const upsertLast = <T extends { readonly id: unknown }>(list: ReadonlyArray<T>, entry: T) => {
+    const index = list.findLastIndex((candidate) => candidate.id === entry.id);
+    return index === -1 ? [...list, entry] : list.with(index, entry);
+  };
+  let step = 0;
+  const update = (projection: OrchestrationV2ThreadProjection, target: number) => {
+    step += 1;
+    const node = nodeOf(`node-${target}`, "running");
+    const item = commandItem(`item-${target}`, `v${step}`, target);
+    let next = projection;
+    for (const event of [
+      { type: "node.updated", payload: node },
+      { type: "turn-item.updated", payload: item },
+    ]) {
+      next = applyOrchestrationV2ProjectionEvent(next, {
+        ...event,
+        id: EventId.make(`event-${step}-${event.type}`),
+        threadId,
+        occurredAt: now,
+      } as OrchestrationV2DomainEvent)!;
+    }
+    return { next, node, item };
+  };
+  let live: OrchestrationV2ThreadProjection = base;
+  let expectedNodes: ReadonlyArray<OrchestrationV2ExecutionNode> = nodes;
+  let expectedItems: ReadonlyArray<OrchestrationV2TurnItem> = items;
+  const liveUpdate = (target: number) => {
+    const { next, node, item } = update(live, target);
+    live = next;
+    expectedNodes = upsertFirst(expectedNodes, node);
+    expectedItems = upsertLast(expectedItems, item);
+  };
+  const expectLive = () => {
+    expect(live.nodes).toEqual(expectedNodes);
+    expect(live.turnItems).toEqual(expectedItems);
+  };
+
+  // Duplicate ids: nodes replace the first match, turn items the last.
+  liveUpdate(0);
+  expectLive();
+  // Appended ids are found past the indexed prefix, then after it is rebuilt.
+  for (let target = size; target < size + 100; target += 1) liveUpdate(target);
+  liveUpdate(size);
+  expectLive();
+  for (let target = size + 100; target < size + 140; target += 1) liveUpdate(target);
+  expect(live.nodes.length - nodes.length).toBeGreaterThan(128);
+  liveUpdate(size + 1);
+  liveUpdate(0);
+  expectLive();
+
+  // A branch from the original base sees none of the live appends.
+  for (const target of [0, size + 1]) {
+    const { next, node, item } = update(base, target);
+    expect(next.nodes).toEqual(upsertFirst(nodes, node));
+    expect(next.turnItems).toEqual(upsertLast(items, item));
+  }
+});
+
 it("restores deduped bodies from the records it already holds, also in a partial timeline", () => {
   const messageId = MessageId.make("message-deduped");
   const subagentId = NodeId.make("node-deduped");
@@ -913,44 +959,6 @@ describe("provider-thread.updated", () => {
       payload,
     } as OrchestrationV2DomainEvent);
 
-  it("attributes pending background tasks to their originating run across roster refreshes", () => {
-    const runA = RunId.make("run-a");
-    const runB = RunId.make("run-b");
-    const afterRunA = applyOrchestrationV2ProjectionEvent(emptyProjection, {
-      id: "event-provider-thread-a",
-      type: "provider-thread.updated",
-      threadId,
-      runId: runA,
-      occurredAt: now,
-      payload: providerThread("provider-thread-bg", {
-        pendingBackgroundTasks: [{ taskId: "watch", kind: "monitor", awaited: true }],
-      }),
-    } as OrchestrationV2DomainEvent);
-
-    expect(afterRunA?.providerThreads[0]?.pendingBackgroundTasks).toEqual([
-      { taskId: "watch", kind: "monitor", awaited: true, runId: runA },
-    ]);
-
-    const afterRunB = applyOrchestrationV2ProjectionEvent(afterRunA, {
-      id: "event-provider-thread-b",
-      type: "provider-thread.updated",
-      threadId,
-      runId: runB,
-      occurredAt: now,
-      payload: providerThread("provider-thread-bg", {
-        pendingBackgroundTasks: [
-          { taskId: "watch", kind: "monitor", awaited: true },
-          { taskId: "follow-up", kind: "command" },
-        ],
-      }),
-    } as OrchestrationV2DomainEvent);
-
-    expect(afterRunB?.providerThreads[0]?.pendingBackgroundTasks).toEqual([
-      { taskId: "watch", kind: "monitor", awaited: true, runId: runA },
-      { taskId: "follow-up", kind: "command", runId: runB },
-    ]);
-  });
-
   it("moves the thread's active provider thread to the new one", () => {
     // The shell already knows the old thread, as it would after a provider switch.
     const projection = applyOrchestrationV2ProjectionEvent(emptyProjection, {
@@ -972,35 +980,6 @@ describe("provider-thread.updated", () => {
       payload: providerThread("provider-thread-next"),
     } as OrchestrationV2DomainEvent);
     expect(next?.thread.activeProviderThreadId).toBe(ProviderThreadId.make("provider-thread-next"));
-
-    const lateRoster = applyOrchestrationV2ProjectionEvent(next, {
-      id: "event-late-roster",
-      type: "provider-thread.updated",
-      threadId,
-      occurredAt: now,
-      backgroundRosterOnly: true,
-      payload: providerThread("provider-thread-previous", {
-        pendingBackgroundTasks: [{ taskId: "command", kind: "command", awaited: true }],
-      }),
-    } as OrchestrationV2DomainEvent);
-    expect(lateRoster?.thread.activeProviderThreadId).toBe(
-      ProviderThreadId.make("provider-thread-next"),
-    );
-    expect(lateRoster?.providerThreads[0]?.pendingBackgroundTasks).toMatchObject([
-      { taskId: "command", awaited: true },
-    ]);
-
-    const renamed = applyOrchestrationV2ProjectionEvent(next, {
-      id: "event-stale-branch",
-      type: "thread.metadata-updated",
-      threadId,
-      occurredAt: now,
-      payload: { ...next!.thread, branch: "renamed", activeProviderThreadId: null },
-    } as OrchestrationV2DomainEvent);
-    expect(renamed?.thread.branch).toBe("renamed");
-    expect(renamed?.thread.activeProviderThreadId).toBe(
-      ProviderThreadId.make("provider-thread-next"),
-    );
   });
 
   it("keeps the active provider thread for queued placeholders and other threads", () => {

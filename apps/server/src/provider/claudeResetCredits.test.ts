@@ -5,7 +5,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientResponse, UrlParams } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as UrlParams from "effect/http/UrlParams";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as ClaudeResetCredits from "./claudeResetCredits.ts";
@@ -37,13 +39,12 @@ const respond = (status: number, body: unknown) =>
   );
 
 describe("claudeResetCreditsToContract", () => {
-  it("counts banked grants, waiting ones too, and pins the next usable one", () => {
+  it("offers each kind of reset by its own grant", () => {
     const credits = ClaudeResetCredits.claudeResetCreditsToContract(
       {
         eligible: true,
         next_grant_id: "weekly_a",
         grants: [
-          grant({ id: "weekly_waiting", clears: ["seven_day"], usable_now: false }),
           grant({ id: "weekly_a", clears: ["seven_day"], ends_at: "2026-12-10T22:00:00Z" }),
           grant({
             id: "fable_a",
@@ -59,41 +60,17 @@ describe("claudeResetCreditsToContract", () => {
       NOW,
     );
     expect(
-      credits?.bankedOptions?.map(({ creditId, label, availableCount }) => [
+      credits?.options?.map(({ creditId, label, availableCount }) => [
         creditId,
         label,
         availableCount,
       ]),
     ).toEqual([
       ["session_a", "5-hour reset", 1],
-      ["weekly_a", "Weekly reset", 2],
+      ["weekly_a", "Weekly reset", 1],
       ["fable_a", "Fable reset", 2],
     ]);
     expect(credits).toMatchObject({ availableCount: 4, nextCreditId: "weekly_a" });
-  });
-
-  it("lists banked grants without a default and omits ineligible accounts", () => {
-    expect(
-      ClaudeResetCredits.claudeResetCreditsToContract(
-        { eligible: true, next_grant_id: "grant_a", grants: [grant({ usable_now: false })] },
-        NOW,
-      ),
-    ).toEqual({
-      availableCount: 0,
-      bankedOptions: [expect.objectContaining({ creditId: "grant_a", usableNow: false })],
-    });
-    expect(
-      ClaudeResetCredits.claudeResetCreditsToContract({ eligible: true, grants: [grant({})] }, NOW),
-    ).toEqual({
-      availableCount: 0,
-      bankedOptions: [expect.objectContaining({ creditId: "grant_a", availableCount: 1 })],
-    });
-    expect(
-      ClaudeResetCredits.claudeResetCreditsToContract(
-        { eligible: false, grants: [grant({})] },
-        NOW,
-      ),
-    ).toBeUndefined();
   });
 });
 

@@ -8,7 +8,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
-import { IssueTrackerKind, type ProjectId } from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
 import {
   IssueTrackerError,
   type StandaloneIssueTrackerApi,
@@ -193,77 +194,6 @@ describe("IssueTrackerConnections", () => {
       yield* (yield* SqlClient.SqlClient)`DROP TABLE issue_tracker_accounts`;
       yield* Effect.flip(connections.connect({ tracker: LINEAR, token: "home", addAccount: true }));
       expect(Object.keys(yield* readSecrets)).toHaveLength(1);
-    }).pipe(Effect.provide(layer));
-  });
-
-  it.effect("does not report a tracker that could not be reached once as a rejected key", () => {
-    let failures = 0;
-    const tracker: StandaloneIssueTrackerApi = {
-      kind: LINEAR,
-      capabilities: {
-        create: true,
-        edit: true,
-        comment: true,
-        labels: true,
-        assignees: true,
-        reactions: false,
-        templates: false,
-        linkedPullRequests: true,
-        events: true,
-        search: true,
-      },
-      standalone: {
-        tracker: LINEAR,
-        displayName: "Linear",
-        host: "linear.app",
-        scopeNoun: "team",
-        credential: { label: "API key", helpUrl: null },
-      },
-      getViewer: unexpectedTrackerCall("getViewer"),
-      listIssues: unexpectedTrackerCall("listIssues"),
-      getIssue: unexpectedTrackerCall("getIssue"),
-      getComments: unexpectedTrackerCall("getComments"),
-      parseIssueUrl: () => null,
-      probeCredential: () =>
-        failures-- > 0
-          ? Effect.fail(
-              new IssueTrackerError({
-                tracker: LINEAR,
-                operation: "viewer",
-                reason: "failed",
-                detail: "Linear could not be reached.",
-              }),
-            )
-          : Effect.succeed({ account: "user-work", scopes: [] }),
-    };
-    const layer = IssueTrackerConnections.layer.pipe(
-      Layer.provideMerge(IssueTrackerBindings.layer),
-      Layer.provideMerge(ServerSecretStore.layer),
-      Layer.provideMerge(
-        Layer.mergeAll(
-          SqlitePersistence.layerMemory,
-          ServerConfig.layerTest(process.cwd(), {
-            prefix: "t3-issue-tracker-unreachable-test-",
-          }),
-          Layer.succeed(
-            IssueTrackerRegistry.IssueTrackerRegistry,
-            IssueTrackerRegistry.fromTrackers([tracker]),
-          ),
-        ),
-      ),
-      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    );
-    return Effect.gen(function* () {
-      const connections = yield* IssueTrackerConnections.IssueTrackerConnections;
-      yield* connections.connect({ tracker: LINEAR, token: "work" });
-      failures = 1;
-      expect((yield* connections.list).trackers).toMatchObject([
-        { tracker: LINEAR, connected: true, account: "user-work" },
-      ]);
-      failures = 2;
-      expect((yield* connections.list).trackers).toMatchObject([
-        { tracker: LINEAR, connected: true, account: null, unverified: true },
-      ]);
     }).pipe(Effect.provide(layer));
   });
 });

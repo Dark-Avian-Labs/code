@@ -1,20 +1,29 @@
 import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 
-import { cachedTestInclude } from "../../scripts/lib/cached-tests.ts";
+import { testWorkerLimit } from "../shared/src/testing/workerLimit.ts";
 
-const cachedInclude = await cachedTestInclude();
 const vitestCacheDir = process.env.T3_VITEST_CACHE_DIR?.trim() || undefined;
 
 export default defineConfig({
+  run: {
+    tasks: {
+      test: {
+        command: "vp test run",
+        cache: {
+          // Vitest reads and rewrites these caches while running otherwise unchanged tests.
+          input: [{ auto: true }, "!**/node_modules/.vite/**", "!**/node_modules/.vitest-cache/**"],
+          output: [],
+          untrackedEnv: ["GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "T3_VITEST_CACHE_DIR"],
+        },
+      },
+    },
+  },
   test: {
-    environment: "node",
+    ...testWorkerLimit(),
     ...(vitestCacheDir ? { fsModuleCachePath: vitestCacheDir } : {}),
-    include: cachedInclude ?? [
-      "src/**/*.test.ts",
-      "stories/**/*.story.ts",
-      "benchmarks/**/*.test.ts",
-    ],
+    environment: "node",
+    include: ["src/**/*.test.ts", "stories/**/*.story.ts", "benchmarks/**/*.test.ts"],
     setupFiles: [
       "../shared/src/testing/i18n.ts",
       "../shared/src/testing/longTempDir.ts",

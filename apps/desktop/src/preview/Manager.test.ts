@@ -8,7 +8,7 @@ import type {
   DesktopPreviewRecordingInputEvent,
   PreviewAnnotationPayload,
   PreviewAnnotationRect,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/ipc";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { parseKeybindingShortcut } from "@t3tools/shared/keybindings";
 import * as Cause from "effect/Cause";
@@ -24,7 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -185,10 +185,6 @@ const layerFileSystem = FileSystem.layerNoop({
     } as unknown as FileSystem.File),
 });
 
-const attachPasskeyGuest = vi.fn(
-  (_guest: Electron.WebContents, _whenShown: () => Promise<void>) => () => {},
-);
-
 // A real artifact directory, when given, swaps the stubbed file system for a real one.
 const managerLayer = (
   platform: NodeJS.Platform = "darwin",
@@ -200,6 +196,7 @@ const managerLayer = (
         register: () => Effect.void,
         recordMetrics: () => Effect.void,
         shutdown: Effect.void,
+        mainRendererGone: Stream.empty,
       }),
     ),
     Layer.provideMerge(DesktopBrowserHost.layer),
@@ -212,9 +209,8 @@ const managerLayer = (
     Layer.provideMerge(
       Layer.mock(PreviewPasskeys.PreviewPasskeys)({
         bridgeEnabled: false,
-        gateEnabled: false,
         installSessionHandlers: () => {},
-        attachGuest: attachPasskeyGuest,
+        attachGuest: () => () => {},
       }),
     ),
     Layer.provideMerge(
@@ -305,10 +301,7 @@ const makeTestPreviewWebContents = (
     setBackgroundThrottling,
     isCurrentlyAudible: () => false,
     on: vi.fn(),
-    once: vi.fn(),
     off: vi.fn(),
-    removeAllListeners: vi.fn(),
-    listeners: () => [],
     ipc: { on: vi.fn(), off: vi.fn() },
     send: webviewSend,
     navigationHistory: { canGoBack: () => false, canGoForward: () => false },
@@ -469,9 +462,6 @@ const makeFaviconWebContents = (options?: {
     on: vi.fn((event: string, listener: (...args: never[]) => void) => {
       listeners.set(event, listener);
     }),
-    once: vi.fn((event: string, listener: (...args: never[]) => void) => {
-      listeners.set(event, listener);
-    }),
     off,
     ipc: { on: vi.fn(), off: vi.fn() },
     send: webviewSend,
@@ -481,10 +471,6 @@ const makeFaviconWebContents = (options?: {
     focusedFrame: {} as object | null,
     setIgnoreMenuShortcuts: vi.fn(),
     setWindowOpenHandler: vi.fn(),
-    listeners: (event: string) => {
-      const listener = listeners.get(event);
-      return listener ? [listener] : [];
-    },
     executeJavaScriptInIsolatedWorld,
     debugger: {
       isAttached: () => false,
@@ -510,9 +496,6 @@ const makeFaviconWebContents = (options?: {
     },
     setUrl: (url: string) => {
       currentUrl = url;
-    },
-    emit: (event: string, ...args: ReadonlyArray<unknown>) => {
-      (listeners.get(event) as ((...args: ReadonlyArray<unknown>) => void) | undefined)?.(...args);
     },
     webContents: webContents as never,
   };
@@ -849,6 +832,20 @@ describe("PreviewManager", () => {
         expect(
           (older.webContents as Electron.WebContents).setIgnoreMenuShortcuts,
         ).toHaveBeenLastCalledWith(false);
+        // Dvorak types "," on KeyW: Settings stays live and the tab is not closed as mod+w.
+        yield* manager.setForwardedShortcuts([
+          { command: "view.reopenClosed", shortcut },
+          { command: "rightPanel.close", shortcut: parseKeybindingShortcut("mod+w")! },
+        ]);
+        beforeInput(
+          { preventDefault: vi.fn() } as never,
+          { ...key, key: ",", code: "KeyW", shift: false } as never,
+        );
+        expect(
+          (older.webContents as Electron.WebContents).setIgnoreMenuShortcuts,
+        ).toHaveBeenLastCalledWith(false);
+        expect(send).not.toHaveBeenCalled();
+        yield* manager.setForwardedShortcuts([{ command: "view.reopenClosed", shortcut }]);
 
         const preventDefault = vi.fn();
         beforeInput({ preventDefault } as never, { ...key, key: "T", shift: true } as never);
@@ -896,117 +893,6 @@ describe("PreviewManager", () => {
         );
         expect(agentPreventDefault).not.toHaveBeenCalled();
         expect(send).not.toHaveBeenCalled();
-      }),
-    ),
-  );
-
-  effectIt.effect("holds a page dialog on its tab until it is answered", () =>
-    withManager((manager) =>
-      Effect.gen(function* () {
-        const preview = makeFaviconWebContents();
-        fromId.mockReturnValue(preview.webContents);
-        const states: PreviewManager.PreviewTabState[] = [];
-        const answer = vi.fn();
-        yield* manager.subscribeStateChanges((_tabId, state) =>
-          Effect.sync(() => {
-            states.push(state);
-          }),
-        );
-        yield* manager.createTab("tab_dialog");
-        yield* manager.prepareWebview(preview.webContents);
-        yield* manager.registerWebview("tab_dialog", 42);
-        yield* Effect.yieldNow;
-
-        preview.emit(
-          "-run-dialog",
-          { dialogType: "confirm", messageText: "Delete it?", defaultPromptText: "" },
-          answer,
-        );
-        yield* Effect.yieldNow;
-        expect(states.at(-1)?.dialog).toEqual({
-          id: expect.any(Number),
-          type: "confirm",
-          message: "Delete it?",
-          defaultValue: "",
-        });
-        expect(answer).not.toHaveBeenCalled();
-
-        yield* manager.answerDialog("tab_dialog", states.at(-1)!.dialog!.id, true);
-        yield* Effect.yieldNow;
-        expect(answer).toHaveBeenCalledExactlyOnceWith(true, "");
-        expect(states.at(-1)?.dialog).toBeUndefined();
-      }),
-    ),
-  );
-
-  effectIt.effect("keeps an active page dialog when navigate emits a loading update", () =>
-    withManager((manager) =>
-      Effect.gen(function* () {
-        const preview = makeFaviconWebContents();
-        fromId.mockReturnValue(preview.webContents);
-        const states: PreviewManager.PreviewTabState[] = [];
-        const answer = vi.fn();
-        yield* manager.subscribeStateChanges((_tabId, state) =>
-          Effect.sync(() => {
-            states.push(state);
-          }),
-        );
-        yield* manager.createTab("tab_dialog_nav");
-        yield* manager.prepareWebview(preview.webContents);
-        yield* manager.registerWebview("tab_dialog_nav", 42);
-        yield* Effect.yieldNow;
-
-        preview.emit(
-          "-run-dialog",
-          { dialogType: "confirm", messageText: "Leave page?", defaultPromptText: "" },
-          answer,
-        );
-        yield* Effect.yieldNow;
-        const dialog = states.at(-1)?.dialog;
-        expect(dialog).toBeDefined();
-
-        yield* manager.navigate("tab_dialog_nav", "http://localhost:3200/next");
-        yield* Effect.yieldNow;
-        expect(states.at(-1)?.navStatus).toMatchObject({
-          kind: "Loading",
-          url: "http://localhost:3200/next",
-        });
-        expect(states.at(-1)?.dialog).toEqual(dialog);
-      }),
-    ),
-  );
-
-  effectIt.effect("holds passkeys until the renderer reports the tab shown", () =>
-    withManager((manager) =>
-      Effect.gen(function* () {
-        const preview = makeFaviconWebContents();
-        fromId.mockReturnValue(preview.webContents);
-        yield* manager.createTab("tab_passkey");
-        yield* manager.registerWebview("tab_passkey", 42);
-        const whenShown = attachPasskeyGuest.mock.calls.at(-1)?.[1];
-        expect(whenShown, "guest was not attached to passkeys").toBeDefined();
-        const settles = (promise: Promise<void>) => {
-          const state = { settled: false };
-          void promise.then(() => {
-            state.settled = true;
-          });
-          return state;
-        };
-        const flush = Effect.promise(() => Promise.resolve());
-
-        const first = settles(whenShown!());
-        yield* flush;
-        expect(first.settled).toBe(false);
-        yield* manager.setShown("tab_passkey", true);
-        yield* flush;
-        expect(first.settled).toBe(true);
-        yield* manager.setShown("tab_passkey", false);
-        const hidden = settles(whenShown!());
-        yield* flush;
-        expect(hidden.settled).toBe(false);
-        yield* manager.setShown("tab_passkey", true);
-        yield* flush;
-        expect(hidden.settled).toBe(true);
       }),
     ),
   );
@@ -1197,126 +1083,6 @@ describe("PreviewManager", () => {
     ),
   );
 
-  effectIt.effect("holds an HTTP sign-in for the tab until it is answered", () =>
-    withManager((manager) =>
-      Effect.gen(function* () {
-        const preview = makeFaviconWebContents();
-        fromId.mockReturnValue(preview.webContents);
-        let challenge: PreviewManager.PreviewTabState["authChallenge"];
-        yield* manager.subscribeStateChanges((_tabId, state) =>
-          Effect.sync(() => {
-            challenge = state.authChallenge;
-          }),
-        );
-        yield* manager.createTab("tab_auth");
-        yield* manager.registerWebview("tab_auth", 42);
-        const login = preview.listeners.get("login") as unknown as (
-          event: { preventDefault: () => void },
-          details: { url: string },
-          authInfo: Electron.AuthInfo,
-          callback: (username?: string, password?: string) => void,
-        ) => void;
-        const challengeFor = (callback: (username?: string, password?: string) => void) => {
-          const preventDefault = vi.fn();
-          login(
-            { preventDefault },
-            { url: "http://127.0.0.1:18714/" },
-            { isProxy: false, scheme: "basic", host: "127.0.0.1", port: 18714, realm: "test" },
-            callback,
-          );
-          expect(preventDefault).toHaveBeenCalledOnce();
-        };
-
-        const first = vi.fn();
-        challengeFor(first);
-        yield* Effect.yieldNow;
-        expect(challenge?.message).toBe(
-          "http://127.0.0.1:18714 asks you to sign in. It says: test",
-        );
-        const firstId = challenge!.id;
-
-        // Only one sign-in is answered at a time.
-        const second = vi.fn();
-        challengeFor(second);
-        expect(second.mock.calls).toEqual([[]]);
-
-        yield* manager.respondToAuth("tab_auth", "stale", null);
-        expect(first).not.toHaveBeenCalled();
-        yield* manager.respondToAuth("tab_auth", firstId, {
-          username: "tester",
-          password: "secret",
-        });
-        expect(first.mock.calls).toEqual([["tester", "secret"]]);
-        expect(challenge).toBeUndefined();
-
-        // A new navigation abandons a pending sign-in.
-        const third = vi.fn();
-        challengeFor(third);
-        yield* Effect.yieldNow;
-        expect(challenge).toBeDefined();
-        const navigationStarted = preview.listeners.get(
-          "did-start-navigation",
-        ) as unknown as (event: { isMainFrame: boolean; isSameDocument: boolean }) => void;
-        navigationStarted({ isMainFrame: true, isSameDocument: false });
-        yield* Effect.yieldNow;
-        expect(third.mock.calls).toEqual([[]]);
-        expect(challenge).toBeUndefined();
-      }),
-    ),
-  );
-
-  effectIt.effect("reports a server tab's HTTP sign-in to the server and takes its answer", () =>
-    Effect.gen(function* () {
-      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
-      const manager = yield* PreviewManager.PreviewManager;
-      const preview = makeFaviconWebContents();
-      fromId.mockReturnValue(preview.webContents);
-      const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
-      const sent = yield* Queue.unbounded<Record<string, unknown>>();
-      yield* host.events.pipe(
-        Stream.runForEach((line) =>
-          Queue.offer(sent, JSON.parse(new TextDecoder().decode(line)) as Record<string, unknown>),
-        ),
-        Effect.forkScoped,
-      );
-      const nextOfType = (type: string) =>
-        Effect.gen(function* () {
-          let event = yield* Queue.take(sent);
-          while (event["type"] !== type) event = yield* Queue.take(sent);
-          return event;
-        });
-      yield* manager.createTab("tab_auth", { serverTab });
-      yield* manager.registerWebview("tab_auth", 42);
-      yield* nextOfType("attached");
-      const login = preview.listeners.get("login") as unknown as (
-        event: { preventDefault: () => void },
-        details: { url: string },
-        authInfo: Electron.AuthInfo,
-        callback: (username?: string, password?: string) => void,
-      ) => void;
-      const callback = vi.fn();
-      login(
-        { preventDefault: vi.fn() },
-        { url: "http://127.0.0.1:18714/" },
-        { isProxy: false, scheme: "basic", host: "127.0.0.1", port: 18714, realm: "test" },
-        callback,
-      );
-
-      // Agents and streamed viewers see it through the server's dialog.
-      const reported = yield* nextOfType("authChallenge");
-      expect(reported).toMatchObject({
-        ...serverTab,
-        challenge: { message: "http://127.0.0.1:18714 asks you to sign in. It says: test" },
-      });
-      const challengeId = (reported["challenge"] as { id: string }).id;
-      yield* host.handleCommandLine(
-        JSON.stringify({ type: "authRespond", ...serverTab, challengeId, credentials: null }),
-      );
-      expect(yield* nextOfType("authChallenge")).toMatchObject({ challenge: null });
-      expect(callback.mock.calls).toEqual([[]]);
-    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
-  );
-
   effectIt.effect("preserves postBody on in-place window-open navigations", () =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -1495,13 +1261,24 @@ describe("PreviewManager", () => {
     const detachListeners = new Set<(event: unknown, reason?: string) => void>();
     let chromiumDetaches = 0;
     let destroyed = false;
+    let devToolsOpened = false;
+    const openDevTools = vi.fn(() => {
+      devToolsOpened = true;
+    });
+    const closeDevTools = vi.fn(() => {
+      devToolsOpened = false;
+      listeners.get("devtools-closed")?.();
+    });
     const wc = {
       id,
       isDestroyed: () => destroyed,
       isDevToolsOpened: () => {
         if (destroyed) throw new TypeError("Object has been destroyed");
-        return false;
+        return devToolsOpened;
       },
+      devToolsWebContents: { focus: vi.fn() },
+      openDevTools,
+      closeDevTools,
       getType: () => "webview",
       getURL: () => "http://localhost:5173/README.md",
       getTitle: () => "README.md",
@@ -1544,6 +1321,8 @@ describe("PreviewManager", () => {
       attach,
       detach,
       sendCommand,
+      openDevTools,
+      closeDevTools,
       chromiumDetach,
       detachListenerCount: () => detachListeners.size,
       destroy: () => {
@@ -1552,6 +1331,65 @@ describe("PreviewManager", () => {
       },
     };
   };
+
+  effectIt.effect("closes open DevTools when DevTools is requested again", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const guest = makeAttachingGuest(49);
+        fromId.mockReturnValue(guest.wc);
+        yield* manager.createTab("tab_devtools");
+        yield* manager.registerWebview("tab_devtools", 49);
+
+        yield* manager.openDevTools("tab_devtools");
+        expect(guest.openDevTools).toHaveBeenCalledTimes(1);
+
+        yield* manager.openDevTools("tab_devtools");
+        expect(
+          guest.closeDevTools,
+          "a second request should close the open DevTools",
+        ).toHaveBeenCalledTimes(1);
+      }),
+    ),
+  );
+
+  effectIt.effect("closes DevTools when the close arrives before they finish opening", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const guest = makeAttachingGuest(50);
+        const events = new NodeEvents.EventEmitter();
+        let state = "closed" as "closed" | "opening" | "open";
+        // Electron reports DevTools closed until "devtools-opened", but a close cancels the opening.
+        Object.assign(guest.wc, {
+          on: events.on.bind(events),
+          once: events.once.bind(events),
+          off: events.off.bind(events),
+          isDevToolsOpened: () => state === "open",
+          devToolsWebContents: { executeJavaScript: async () => undefined },
+          openDevTools: () => {
+            state = "opening";
+          },
+          closeDevTools: () => {
+            if (state === "closed") return;
+            state = "closed";
+            events.emit("devtools-closed");
+          },
+        });
+        fromId.mockReturnValue(guest.wc);
+        yield* manager.createTab("tab_devtools_opening");
+        yield* manager.registerWebview("tab_devtools_opening", 50);
+
+        yield* manager.openDevTools("tab_devtools_opening");
+        yield* manager.closeDevTools("tab_devtools_opening");
+        if (state === "opening") {
+          state = "open";
+          events.emit("devtools-opened");
+        }
+        yield* Effect.yieldNow;
+
+        expect(state, "DevTools should not stay open after a close").toBe("closed");
+      }),
+    ),
+  );
 
   effectIt.effect(
     "releases a Chromium-detached debugger session without reattaching before destroy",
@@ -1751,7 +1589,7 @@ describe("PreviewManager", () => {
     ),
   );
 
-  effectIt.effect("tells the server when a tab it renders natively closes", () =>
+  effectIt.effect("tells the server when a tab it renders natively is recorded and closes", () =>
     Effect.gen(function* () {
       const host = yield* DesktopBrowserHost.DesktopBrowserHost;
       const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
@@ -1779,6 +1617,10 @@ describe("PreviewManager", () => {
       yield* manager.createTab("tab_1", { serverTab });
       yield* manager.registerWebview("tab_1", 42);
       expect(yield* nextType).toBe("attached");
+      yield* manager.startRecording("tab_1");
+      expect(yield* Queue.take(lines)).toContain('"recording":true');
+      yield* manager.stopRecording("tab_1");
+      expect(yield* Queue.take(lines)).toContain('"recording":false');
       yield* manager.closeTab("tab_1");
       expect(yield* nextType).toBe("detached");
     }).pipe(Effect.provide(managerLayer())),

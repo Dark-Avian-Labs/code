@@ -25,12 +25,17 @@ export function resolveChatListAnchoredEndSpace<Item, AnchorId>(
       continue;
     }
 
-    if (getAnchorId(item) === anchorId) {
-      return {
-        anchorIndex: index,
-        anchorOffset: options.anchorOffset ?? CHAT_LIST_ANCHOR_OFFSET,
-      };
+    const itemAnchorId = getAnchorId(item);
+    if (itemAnchorId === null) {
+      continue;
     }
+
+    return itemAnchorId === anchorId
+      ? {
+          anchorIndex: index,
+          anchorOffset: options.anchorOffset ?? CHAT_LIST_ANCHOR_OFFSET,
+        }
+      : undefined;
   }
 
   return undefined;

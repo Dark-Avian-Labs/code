@@ -126,12 +126,17 @@ export function foldLatinDiacritics(text: string): string {
 }
 
 /** Lowercases and folds accented Latin letters, leaving marks on other scripts intact. */
-export function foldSearchText(text: string): string {
+export function foldLatinLowercase(text: string): string {
   if (!/[^\x00-\x7f]/.test(text)) return text.toLowerCase();
   return text
     .toLowerCase()
     .normalize("NFC")
     .replace(/\p{Script=Latin}\p{M}*/gu, (letter) => foldLatinDiacritics(letter));
+}
+
+/** `foldLatinLowercase` for matching: a query ending in Σ lowercases to final ς, names keep σ. */
+export function foldSearchText(text: string): string {
+  return foldLatinLowercase(text).replace(/ς/g, "σ");
 }
 
 export function newProjectFolderName(name: string): string {
@@ -250,17 +255,8 @@ export function resolvePastedPath(previous: string, next: string): string {
   // Without a trailing separator, `/a` then `/a/b` is a longer path, not one pasted after a folder.
   const afterFolder = /[/\\]$/.test(previous) && next.startsWith(previous);
   const path = afterFolder ? next.slice(previous.length) : next;
-  if (isPastedFolderPath(path)) return unescapeShellPath(path);
-  // A full path pasted over the folder it starts with arrives as that folder plus a name. Only the
-  // pasted name is shell-escaped; the folder already in the box stays as it was typed. `~/`, `//`
-  // and `/` folders can all be on Windows, so a `\` that is not a shell escape keeps the name as is.
-  if (!afterFolder || !previous.startsWith("/") || previous.startsWith("//")) return next;
-  if (path.replace(SHELL_ESCAPE, "").includes("\\")) return next;
-  return previous + unescapeShellPath(path);
-}
-
-// `\` separates folders in Windows paths, so it only escapes in `/` and `~/` paths.
-function unescapeShellPath(path: string): string {
+  if (!isPastedFolderPath(path)) return next;
+  // `\` separates folders in Windows paths, so it only escapes in `/` and `~/` paths.
   if (isWindowsAbsolutePath(path)) return path;
   // A //host/share (or /\host/share, as Windows reads either separator) is ambiguous without the
   // destination platform, so keep its `\,` rather than strip a possible Windows separator.

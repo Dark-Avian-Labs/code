@@ -38,6 +38,7 @@ function targetPersistenceError(
     | "list-disabled-targets"
     | "list-pinned-targets"
     | "list-settings-master"
+    | "list-settings-inherited"
     | "register-connection"
     | "set-connection-routes"
     | "remove-connection"
@@ -85,11 +86,12 @@ export const layer = Layer.effectContext(
       ),
       listSettingsInherited: catalog.read.pipe(
         Effect.map((document) =>
-          settingsInheritedEnvironmentIdsFromCatalog(document, [
-            ...new Set(document.targets.map((target) => target.environmentId)),
-          ]),
+          settingsInheritedEnvironmentIdsFromCatalog(
+            document,
+            document.targets.map((target) => target.environmentId),
+          ),
         ),
-        Effect.mapError((error) => targetPersistenceError("list-settings-master", error)),
+        Effect.mapError((error) => targetPersistenceError("list-settings-inherited", error)),
       ),
       listLastConnectedRoutes: catalog.read.pipe(
         Effect.map(lastConnectedRoutesFromCatalog),

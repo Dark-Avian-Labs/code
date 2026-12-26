@@ -399,6 +399,11 @@ export const AuthClientSession = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtc),
   connected: Schema.Boolean,
   current: Schema.Boolean,
+  /**
+   * The device key the session is bound to, which `AuthConnectDevice` names too. Revoking a session
+   * that has one ends every session of that key. Absent without a key, and from older servers.
+   */
+  proofKeyThumbprint: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type AuthClientSession = typeof AuthClientSession.Type;
 
@@ -590,7 +595,6 @@ export type AuthMcpClientRegistration = typeof AuthMcpClientRegistration.Type;
 export const AuthMcpRegisteredClient = Schema.Struct({
   client_id: Schema.String,
   client_name: Schema.String,
-  software_id: Schema.optionalKey(Schema.Literal(MCP_PEER_LINK_SOFTWARE_ID)),
   redirect_uris: Schema.Array(Schema.String),
   grant_types: Schema.Array(Schema.Literal("authorization_code")),
   response_types: Schema.Array(Schema.Literal("code")),
@@ -671,7 +675,7 @@ export class AuthMcpApprovalError extends Schema.TaggedError<AuthMcpApprovalErro
 ) {}
 
 export const AuthMcpTokenRequest = Schema.Struct({
-  grant_type: Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
+  grant_type: Schema.optionalKey(Schema.String),
   code: Schema.optionalKey(Schema.RedactedFromValue(Schema.String)),
   redirect_uri: Schema.optionalKey(Schema.String),
   client_id: Schema.optionalKey(Schema.String),

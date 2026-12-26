@@ -1,21 +1,28 @@
+import type {
+  McpServerConfig,
+  McpServerOAuth,
+  McpServerVariable,
+} from "@t3tools/contracts/agentTools";
+import type {
+  KeybindingRule,
+  KeybindingShortcut,
+  KeybindingWhenNode,
+  ResolvedKeybindingsConfig,
+} from "@t3tools/contracts/keybindings";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  ClientServerSettingsPatch,
-  encodeSparseServerSettings,
-  isSecretReference,
   ProviderInstanceConfigMap,
-  type McpServerConfig,
-  type McpServerOAuth,
-  type McpServerVariable,
-  type KeybindingRule,
-  type KeybindingShortcut,
-  type KeybindingWhenNode,
-  type ModelSelection,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
-  type ResolvedKeybindingsConfig,
-  type ServerProvider,
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import {
+  ClientServerSettingsPatch as ClientServerSettingsPatchSchema,
+  encodeSparseServerSettings,
+  type ClientServerSettingsPatch,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
+import { isSecretReference } from "@t3tools/contracts/settingsSecretValue";
 import { DEFAULT_RESOLVED_KEYBINDINGS, extractKeybindingOverrides } from "./keybindings.ts";
 import * as Schema from "effect/Schema";
 
@@ -70,7 +77,7 @@ const MODEL_SELECTION_KEYS = [
 
 const PROVIDER_PATH_KEYS = new Set(["binaryPath", "homePath", "shadowHomePath"]);
 
-const decodePatch = Schema.decodeUnknownSync(ClientServerSettingsPatch);
+const decodePatch = Schema.decodeUnknownSync(ClientServerSettingsPatchSchema);
 const encodeProviderInstances = Schema.encodeSync(ProviderInstanceConfigMap);
 
 export type MasterKeybindingInheritOperation =
@@ -85,7 +92,7 @@ export type MasterKeybindingInheritOperation =
     };
 
 export interface MasterSettingsInheritPlan {
-  readonly patch: typeof ClientServerSettingsPatch.Type;
+  readonly patch: ClientServerSettingsPatch;
   readonly keybindings: ReadonlyArray<KeybindingRule>;
   readonly keybindingOperations: ReadonlyArray<MasterKeybindingInheritOperation>;
 }
@@ -113,6 +120,8 @@ function encodeWhenAst(node: KeybindingWhenNode): string {
       return `(${encodeWhenAst(node.left)} && ${encodeWhenAst(node.right)})`;
     case "or":
       return `(${encodeWhenAst(node.left)} || ${encodeWhenAst(node.right)})`;
+    default:
+      return "";
   }
 }
 

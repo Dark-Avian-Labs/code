@@ -13,8 +13,8 @@ import {
 } from "./toolOutput.ts";
 
 describe("compactDynamicToolOutput", () => {
-  it("extracts IDs through the MCP result envelopes used by T3 summaries", () => {
-    const metadata = { threadId: "thread-1", messageId: "message-1" };
+  it("extracts IDs and outcomes through the MCP result envelopes used by T3 summaries", () => {
+    const metadata = { threadId: "thread-1", messageId: "message-1", watching: false };
     const json = JSON.stringify({ ...metadata, response: "Private response body" });
     for (const value of [
       { ...metadata, response: "Private response body" },
@@ -160,9 +160,6 @@ describe("toolOutputImages", () => {
     ]);
     expect(toolOutputImages([mcpImage])).toEqual([{ mimeType: "image/png", data: "AAAA" }]);
     expect(toolOutputImages(mcpImage)).toEqual([{ mimeType: "image/png", data: "AAAA" }]);
-    expect(
-      toolOutputImages({ type: "image", mimeType: "image/png", attachmentId: "thread-1-abc-png" }),
-    ).toEqual([{ mimeType: "image/png", attachmentId: "thread-1-abc-png" }]);
     const structuredContent = { screenshot: { mimeType: "image/png", width: 728, height: 354 } };
     const content = [text, mcpImage];
     const output = mcpToolResultOutput({ content, structuredContent });

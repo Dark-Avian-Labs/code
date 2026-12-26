@@ -1,4 +1,4 @@
-import type { ClaudeSettings } from "@t3tools/contracts";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -149,7 +149,7 @@ export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> =
     const configured = config.homePath.trim();
     const home = configured
       ? expandHomePath(configured, homeDirectory)
-      : environment.CLAUDE_CONFIG_DIR || path.join(homeDirectory, ".claude");
+      : environment.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDirectory, ".claude");
     return [{ dir: path.resolve(home, "projects") }];
   }),
 };

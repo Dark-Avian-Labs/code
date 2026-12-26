@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { buildSshChildEnvironment, isSshAuthFailure } from "./auth.ts";
@@ -24,35 +24,8 @@ describe("ssh auth", () => {
         true,
       );
       assert.equal(isSshAuthFailure(new Error("Permission denied (publickey).")), true);
-      assert.equal(
-        isSshAuthFailure(
-          new Error("julius@devbox: Permission denied (gssapi-keyex,gssapi-with-mic,password)."),
-        ),
-        true,
-      );
       assert.equal(isSshAuthFailure(new Error("Connection timed out")), false);
       assert.equal(isSshAuthFailure(new Error("mkdir: Permission denied")), false);
-    }),
-  );
-
-  it.effect("does not treat a ProxyCommand reauthentication error as an ssh auth failure", () =>
-    Effect.sync(() => {
-      assert.equal(
-        isSshAuthFailure(
-          new Error(
-            [
-              "ERROR: (gcloud.compute.start-iap-tunnel) There was a problem refreshing your current auth tokens: Reauthentication failed. cannot prompt during non-interactive execution.",
-              "Please run:",
-              "",
-              "  $ gcloud auth login",
-              "",
-              "Connection closed by UNKNOWN port 65535",
-            ].join("\n"),
-          ),
-        ),
-        false,
-      );
-      assert.equal(isSshAuthFailure(new Error("ProxyCommand: Authentication failed.")), false);
     }),
   );
 
@@ -163,11 +136,7 @@ describe("ssh auth", () => {
       }
 
       assert.equal(yield* fs.exists(`${dir}\\ssh-askpass.cmd`), false);
-      assert.include(
-        yield* fs.readFileString(`${dir}\\ssh-askpass.cjs`),
-        "process.env.T3_SSH_AUTH_SECRET",
-      );
-      assert.notInclude(yield* fs.readFileString(`${dir}\\ssh-askpass.cjs`), "process.argv[2]");
+      assert.notInclude(yield* fs.readFileString(`${dir}\\ssh-askpass.cjs`), "process.argv");
       assert.include(
         yield* fs.readFileString(`${dir}\\ssh-askpass.sh`),
         'printf "%s\\n" "$T3_SSH_AUTH_SECRET"',

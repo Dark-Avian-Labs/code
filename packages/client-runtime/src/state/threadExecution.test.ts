@@ -4,17 +4,22 @@ import {
   MessageId,
   ProviderThreadId,
   ProviderSessionId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  WORKSPACE_MISSING_ERROR_CODE,
   type OrchestrationV2RunStatus,
   type OrchestrationV2RuntimeRequest,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
-import { usageLimitBlockedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  usageLimitBlockedRun,
+  usageLimitNoticeResetAt,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { describe, expect, it } from "vite-plus/test";
 
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
@@ -25,7 +30,6 @@ import {
   deriveThreadActivityRun,
   deriveThreadRuntime,
   formatSelectedEffort,
-  formatSubagentEffort,
   isBackgroundWorkStopPending,
   presentRunStop,
   threadRuntimeHasInterruptibleRun,
@@ -251,25 +255,23 @@ describe("thread execution presentation", () => {
       status: "queued",
       lastErrorClass: null,
     });
-    expect(deriveResumableRunId(providerError, deriveThreadRuntime(providerError))).toBe(failed.id);
-  });
-
-  it("offers no continuation for a failed worktree setup until the worktree exists", () => {
-    const failed = {
-      ...run("setup-failed", 1, "failed"),
-      startedAt: null,
-      completedAt: now,
-      workspacePreparation: { type: "worktree" as const, baseRef: "main" },
+    expect(deriveResumableRunId(providerError, deriveThreadRuntime(providerError))).toBeNull();
+    const workspaceMissing = {
+      ...projection,
+      turnItems: [
+        {
+          ...item,
+          failure: {
+            ...item.failure,
+            class: "provider_error" as const,
+            code: WORKSPACE_MISSING_ERROR_CODE,
+          },
+        },
+      ],
     };
-    const projection = { ...v2Projection, runs: [failed] };
-
-    expect(deriveResumableRunId(projection)).toBeNull();
-    expect(
-      deriveResumableRunId({
-        ...projection,
-        thread: { ...projection.thread, worktreePath: "/tmp/worktree" },
-      }),
-    ).toBe(failed.id);
+    expect(deriveResumableRunId(workspaceMissing, deriveThreadRuntime(workspaceMissing))).toBe(
+      failed.id,
+    );
   });
 
   it("keeps live activity attached to an executing run when a newer run is queued", () => {
@@ -408,73 +410,6 @@ describe("thread execution presentation", () => {
       deriveThreadActivityRun(projection, [{ instanceId, driver, displayName: undefined }])
         ?.providerStartingLabel,
     ).toBe("Starting ACP Registry");
-  });
-});
-
-describe("formatSubagentEffort", () => {
-  const claudeProvider = {
-    driver: ProviderDriverKind.make("claudeAgent"),
-    models: [
-      {
-        slug: "claude-opus-4-6",
-        name: "Claude Opus 4.6",
-        aliases: ["claude-opus-4-6-20260301"],
-        isCustom: false,
-        capabilities: {
-          optionDescriptors: [
-            {
-              id: "effort",
-              label: "Effort",
-              type: "select" as const,
-              role: "reasoning" as const,
-              options: [
-                { id: "medium", label: "Medium" },
-                { id: "high", label: "High" },
-              ],
-            },
-          ],
-        },
-      },
-    ],
-  };
-
-  it("formats catalog effort labels when the selection uses an alias or dated model id", () => {
-    expect(
-      formatSubagentEffort({
-        modelSlug: "claude-opus-4-6",
-        modelSelection: {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          model: "claude-opus-4-6-20260301",
-          options: [{ id: "effort", value: "high" }],
-        },
-        provider: claudeProvider,
-      }),
-    ).toBe("High");
-  });
-
-  it.each([
-    ["claude-opus-4-6", "claude-opus-4-6-20260301", "High"],
-    ["uncataloged", "uncataloged", "high"],
-    ["uncataloged", "other", null],
-  ])("matches reported effort for %s against %s", (modelSlug, reportedModel, expected) => {
-    const instanceId = ProviderInstanceId.make("claudeAgent");
-    const input = {
-      provider: claudeProvider,
-      modelSlug,
-      modelSelection: { instanceId, model: modelSlug },
-    };
-    const reportedSelection = {
-      instanceId,
-      model: reportedModel,
-      options: [{ id: "effort", value: "high" }],
-    };
-    expect(formatSubagentEffort({ ...input, reportedSelection })).toBe(expected);
-    expect(
-      formatSubagentEffort({
-        ...input,
-        reportedSelection: { ...reportedSelection, instanceId: ProviderInstanceId.make("other") },
-      }),
-    ).toBeNull();
   });
 });
 
@@ -699,5 +634,81 @@ describe("deriveThreadPendingBackgroundTasks", () => {
         }),
       ),
     ).toEqual([{ taskId: "task-1", kind: "background_task" }]);
+  });
+});
+
+describe("usageLimitNoticeResetAt", () => {
+  const runId = RunId.make("limited-run");
+  const stoppedAt = "2026-07-28T10:00:00.000Z";
+  const retryAt = "2026-07-28T10:02:00.000Z";
+  const expired = "2026-07-28T09:00:00.000Z";
+  const later = "2026-07-28T11:00:00.000Z";
+  const recovery = { runId, resetAt: retryAt, autoResume: true, snooze: false };
+  const cancelled = { ...recovery, autoResume: false };
+  const snoozed = { ...cancelled, snooze: true };
+  const otherRun = { ...recovery, runId: RunId.make("earlier-run") };
+  it.each([
+    ["the provider's later reset", later, recovery, null, stoppedAt, later],
+    [
+      "a retry armed for the run when the provider gave no reset",
+      null,
+      recovery,
+      null,
+      stoppedAt,
+      retryAt,
+    ],
+    [
+      "a retry armed for the run over an expired reset",
+      expired,
+      recovery,
+      null,
+      stoppedAt,
+      retryAt,
+    ],
+    ["a retry the recovery's pending snooze holds", null, snoozed, retryAt, stoppedAt, retryAt],
+    [
+      "the expired reset when the recovery is for another run",
+      expired,
+      otherRun,
+      null,
+      stoppedAt,
+      expired,
+    ],
+    [
+      "nothing when the recovery's own reset has expired",
+      null,
+      { ...recovery, resetAt: expired },
+      null,
+      stoppedAt,
+      null,
+    ],
+    [
+      "the expired reset after auto-resume is cancelled",
+      expired,
+      cancelled,
+      null,
+      stoppedAt,
+      expired,
+    ],
+    [
+      "nothing after Stop holds the retry without auto-resume",
+      null,
+      cancelled,
+      null,
+      stoppedAt,
+      null,
+    ],
+    ["nothing once the recovery's snooze has passed", null, snoozed, retryAt, retryAt, null],
+  ] as const)("offers %s", (_label, resetAt, limitRecovery, snoozedUntil, now, expected) => {
+    expect(
+      usageLimitNoticeResetAt({
+        runId,
+        resetAt,
+        stoppedAtMs: Date.parse(stoppedAt),
+        recovery: limitRecovery,
+        snoozedUntilMs: snoozedUntil === null ? null : Date.parse(snoozedUntil),
+        nowMs: Date.parse(now),
+      }),
+    ).toBe(expected);
   });
 });

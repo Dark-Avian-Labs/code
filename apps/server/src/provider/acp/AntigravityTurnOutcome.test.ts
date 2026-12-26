@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
-import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 
 import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
 
@@ -76,22 +76,41 @@ const MISSING_SIGNATURE_ERROR = errorPayload(
 const INVALID_SIGNATURE_ERROR = errorPayload(
   'Error 400, Message: {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0: Invalid `signature` in `thinking` block"}}, Status: INVALID_ARGUMENT, Details: []',
 );
-// Context summarization replays a stored failed checkpoint step on every later prompt.
-const FAILED_CHECKPOINT_ERROR = errorPayload(
-  'context summarization: checkpoint step 841 failed: error executing cascade step: CORTEX_STEP_TYPE_CHECKPOINT: doRequest: error sending request: auth: "invalid_grant" "reauth related error (invalid_rapt)"',
-);
-const FAILED_CHECKPOINT_QUOTA_ERROR = errorPayload(
-  "context summarization: checkpoint step 841 failed: Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:3600s] reason:QUOTA_EXHAUSTED]]",
-);
-const FAILED_CHECKPOINT_TRANSPORT_ERROR = errorPayload(
-  "context summarization: checkpoint step 841 failed: request failed: stream idle timeout (5m0s): context deadline exceeded",
-);
-const FAILED_CHECKPOINT_NOT_FOUND_ERROR = errorPayload(
-  "context summarization: checkpoint step 841 failed: Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []",
-);
 // Trimmed from Antigravity 1.5.31 after one turn read two videos with read_file.
 const MEDIA_BUDGET_ERROR = errorPayload(
   "generating and executing: resolving message[47] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824",
+);
+// Gemini rejects a saved empty, corrupted, or malformed media item on every later prompt.
+const INVALID_MEDIA_JSON_ERROR = errorPayload(
+  `Agent execution terminated due to error.\u0012INVALID_ARGUMENT (code 400): Request failed.\u001aHTTP 400 Bad Request\n\n${JSON.stringify(
+    {
+      error: {
+        code: 400,
+        details: [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            domain: "cloudcode-pa.googleapis.com",
+            metadata: { error_number: "2011" },
+            reason: "INVALID_MEDIA",
+          },
+        ],
+        message: "Media input rejected.",
+        status: "INVALID_ARGUMENT",
+      },
+    },
+  )}\n`,
+);
+const INVALID_MEDIA_GO_MAP_ERROR = errorPayload(
+  "Error 400, Message: Media input rejected., Status: INVALID_ARGUMENT, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:cloudcode-pa.googleapis.com metadata:map[error_number:2011] reason:INVALID_MEDIA]]",
+);
+const INVALID_MEDIA_STATUS_ERROR = errorPayload(
+  "INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.",
+);
+const GENERIC_INVALID_ARGUMENT_ERROR = errorPayload(
+  "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+);
+const EMPTY_DETAILS_QUOTING_INVALID_MEDIA = errorPayload(
+  "Error 400, Message: Unknown field reason:INVALID_MEDIA, Status: INVALID_ARGUMENT, Details: []",
 );
 const NOT_FOUND_ERROR = errorPayload(
   "Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: []",
@@ -103,46 +122,13 @@ const STATUS_NOT_FOUND_ERROR = Buffer.concat([
     'NOT_FOUND (code 404): Requested entity was not found.\u001a\u0080\u0001HTTP 404 Not Found\n\n{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}',
   ),
 ]);
-const varint = (value: number) => {
-  const bytes: number[] = [];
-  let remaining = value;
-  do {
-    let byte = remaining & 0x7f;
-    remaining >>>= 7;
-    if (remaining > 0) byte |= 0x80;
-    bytes.push(byte);
-  } while (remaining > 0);
-  return Buffer.from(bytes);
-};
-const protoField = (field: number, body: Uint8Array) =>
-  Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
-// Step field 24 contains the error message. Its field 3 holds the individual strings.
-const statusStep = (status: string, nextField = Buffer.alloc(0)) =>
-  Buffer.concat([
-    Buffer.from([0x08, ERROR_MESSAGE, 0x20, 3]),
-    protoField(
-      24,
-      Buffer.concat([
-        protoField(
-          3,
-          Buffer.concat([
-            protoField(1, Buffer.from("Agent execution terminated due to error.")),
-            protoField(2, Buffer.from(status)),
-            nextField,
-          ]),
-        ),
-        Buffer.from([0x28, 0x01]),
-      ]),
-    ),
-  ]);
-// Field 6 starts with "2", which looks like part of the reset duration after the period.
-const STATUS_QUOTA_ERROR = statusStep(
-  "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4m42s.",
-  protoField(6, Buffer.from("request-id")),
-);
-// The length byte before this status is "B". The next outer field starts with "(".
-const INVALID_ARGUMENT_STATUS =
-  "INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+// Antigravity 1.5 states the quota reset only as a Go duration in its message.
+const STATUS_QUOTA_ERROR = Buffer.concat([
+  Buffer.from([0x12, 0x6e]),
+  Buffer.from(
+    "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s.",
+  ),
+]);
 // Antigravity 1.5 can attach the quota details only as the HTTP JSON body, pretty-printed or compact.
 const jsonQuotaError = (metadata: Record<string, string>, compact = false) => {
   const response = {
@@ -314,72 +300,18 @@ describe("watchAntigravityPromptOutcome", () => {
           resetAt: "1970-01-01T00:00:42.000Z",
         }),
       );
-      for (const error of [
-        INVALID_ARGUMENT_ERROR,
-        statusStep(INVALID_ARGUMENT_STATUS),
-        statusStep(
-          INVALID_ARGUMENT_STATUS,
-          protoField(3, Buffer.from(`HTTP 400 Bad Request\n${"x".repeat(20_000)}`)),
-        ),
-      ]) {
-        assert.deepEqual(
-          yield* turn([
-            [USER_INPUT, input],
-            [ERROR_MESSAGE, error],
-          ]),
-          reusable({
-            class: "provider_error",
-            message: "Request contains an invalid argument.",
-            code: "INVALID_ARGUMENT",
-            retryable: false,
-          }),
-        );
-      }
-      const mcpEnumError = errorPayload(
-        "INVALID_ARGUMENT (code 400): * GenerateContentRequest.tools[0].function_declarations[63].parameters.properties[lang].enum[0]: cannot be empty",
-      );
-      assert.include(
-        (yield* turn([
+      assert.deepEqual(
+        yield* turn([
           [USER_INPUT, input],
-          [ERROR_MESSAGE, mcpEnumError],
-        ]))?.failure.message,
-        "function_declarations[63].parameters.properties[lang].enum[0]: cannot be empty",
-      );
-      const mcpServer = path.join(profileDirectory, "antigravity-acp", "mcp", "capture");
-      yield* fs.makeDirectory(mcpServer, { recursive: true });
-      yield* fs.writeFileString(
-        path.join(mcpServer, "demo_capture.json"),
-        JSON.stringify({
-          name: "demo_capture",
-          parameters: { properties: { lang: { enum: ["", "en", "ja"] } } },
-        }),
-      );
-      assert.deepInclude(
-        (yield* turn([
-          [USER_INPUT, input],
-          [ERROR_MESSAGE, mcpEnumError],
-        ]))?.failure,
-        {
+          [ERROR_MESSAGE, INVALID_ARGUMENT_ERROR],
+        ]),
+        reusable({
           class: "provider_error",
+          message: "Request contains an invalid argument.",
           code: "INVALID_ARGUMENT",
-          message:
-            'Gemini rejected an empty enum value for "lang" in MCP tool "capture" / "demo_capture". Remove the empty value from that tool\'s schema.',
           retryable: false,
-        },
-      );
-      yield* fs.writeFileString(
-        path.join(mcpServer, "long.json"),
-        JSON.stringify({
-          name: "x".repeat(4096),
-          parameters: { properties: { lang: { enum: [""] } } },
         }),
       );
-      const longFailure = yield* turn([
-        [USER_INPUT, input],
-        [ERROR_MESSAGE, mcpEnumError],
-      ]);
-      assert.include(longFailure?.failure.message, "Gemini rejected an empty enum");
-      assert.isAtMost(longFailure!.failure.message.length, 4096);
       assert.deepInclude(
         (yield* turn([
           [USER_INPUT, input],
@@ -390,6 +322,24 @@ describe("watchAntigravityPromptOutcome", () => {
           message: "Bad Gateway: Failed to connect to backend API",
           retryable: true,
         },
+      );
+      // A gateway can return the HTTP code as the status. "D" is the protobuf length byte.
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [
+            ERROR_MESSAGE,
+            Buffer.from(
+              "\u0012D402 (code 402): insufficient credit balance, add credits to continue\u001a",
+            ),
+          ],
+        ]),
+        reusable({
+          class: "provider_error",
+          message: "insufficient credit balance, add credits to continue",
+          code: "402",
+          retryable: false,
+        }),
       );
       // A prompt the watchdog retired keeps an absolute reset time but drops a relative one.
       assert.deepEqual(
@@ -603,6 +553,9 @@ describe("watchAntigravityPromptOutcome", () => {
         [MISSING_SIGNATURE_ERROR, "INVALID_THINKING_SIGNATURE"],
         [INVALID_SIGNATURE_ERROR, "INVALID_THINKING_SIGNATURE"],
         [MEDIA_BUDGET_ERROR, "INLINE_MEDIA_BUDGET_EXCEEDED"],
+        [INVALID_MEDIA_JSON_ERROR, "INVALID_MEDIA"],
+        [INVALID_MEDIA_GO_MAP_ERROR, "INVALID_MEDIA"],
+        [INVALID_MEDIA_STATUS_ERROR, "INVALID_MEDIA"],
       ] as const) {
         const outcome = yield* turn([
           [USER_INPUT, input],
@@ -611,39 +564,17 @@ describe("watchAntigravityPromptOutcome", () => {
         assert.equal(outcome?.failure.code, code);
         assert.equal(outcome?.threadDisposition, "broken");
       }
-      const checkpoint = yield* turn([
-        [USER_INPUT, input],
-        [ERROR_MESSAGE, FAILED_CHECKPOINT_ERROR],
-      ]);
-      assert.equal(checkpoint?.failure.code, "CHECKPOINT_FAILED");
-      assert.equal(checkpoint?.threadDisposition, "broken");
-      // A checkpoint that failed on quota keeps the reset time usage-limit recovery waits for.
-      assert.deepEqual(
-        yield* turn([
-          [USER_INPUT, input],
-          [ERROR_MESSAGE, FAILED_CHECKPOINT_QUOTA_ERROR],
-        ]),
-        {
-          failure: {
-            class: "usage_limit",
-            message: "You have reached your Antigravity quota for this period.",
-            code: "RESOURCE_EXHAUSTED",
-            retryable: true,
-            resetAt: "1970-01-01T01:00:00.000Z",
-          },
-          threadDisposition: "broken",
-        },
-      );
-      // A failed checkpoint after the turn reached the model must still settle as broken, not auto-resume.
-      for (const error of [FAILED_CHECKPOINT_TRANSPORT_ERROR, FAILED_CHECKPOINT_NOT_FOUND_ERROR]) {
+      // Other 400s, including ones that only quote INVALID_MEDIA, stay reusable.
+      for (const [error, code] of [
+        [GENERIC_INVALID_ARGUMENT_ERROR, "INVALID_ARGUMENT"],
+        [EMPTY_DETAILS_QUOTING_INVALID_MEDIA, "INVALID_ARGUMENT"],
+      ] as const) {
         const outcome = yield* turn([
           [USER_INPUT, input],
-          [PLANNER_RESPONSE, reply],
           [ERROR_MESSAGE, error],
         ]);
-        assert.equal(outcome?.failure.code, "CHECKPOINT_FAILED");
-        assert.equal(outcome?.threadDisposition, "broken");
-        assert.isUndefined(outcome?.resumeWith);
+        assert.equal(outcome?.failure.code, code);
+        assert.equal(outcome?.threadDisposition, "reusable");
       }
       // A completed tool keeps its usage, and the turn still fails.
       assert.equal(
@@ -681,7 +612,7 @@ describe("watchAntigravityPromptOutcome", () => {
   );
 
   it.effect(
-    "marks a retired prompt completed only for a final DONE planner response without tool calls",
+    "marks a retired prompt completed only for a final DONE planner response without tool calls, and a blank reply failed",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -690,6 +621,19 @@ describe("watchAntigravityPromptOutcome", () => {
         const sessionId = "b8c4a0d2-3d17-42b0-9a14-0e7d6c5b4a32";
         const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
         yield* fs.makeDirectory(conversations, { recursive: true });
+        const varint = (value: number) => {
+          const bytes: number[] = [];
+          let remaining = value;
+          do {
+            let byte = remaining & 0x7f;
+            remaining >>>= 7;
+            if (remaining > 0) byte |= 0x80;
+            bytes.push(byte);
+          } while (remaining > 0);
+          return Buffer.from(bytes);
+        };
+        const protoField = (field: number, body: Uint8Array) =>
+          Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
         const finalPlannerPayload = protoField(20, protoField(1, Buffer.from("All done.")));
         const toolCallPlannerPayload = protoField(
           20,
@@ -702,6 +646,7 @@ describe("watchAntigravityPromptOutcome", () => {
         const runRetired = (
           steps: ReadonlyArray<readonly [number, number, number, Uint8Array]>,
           steered = false,
+          retired = true,
         ) =>
           Effect.gen(function* () {
             const turnStart = steered
@@ -726,7 +671,7 @@ describe("watchAntigravityPromptOutcome", () => {
             } finally {
               database.close();
             }
-            return yield* check({ stopReason: "end_turn" }, { retired: true });
+            return yield* check({ stopReason: "end_turn" }, { retired });
           });
 
         assert.equal(
@@ -735,13 +680,6 @@ describe("watchAntigravityPromptOutcome", () => {
             [PLANNER_RESPONSE, 3, 0, finalPlannerPayload],
           ]),
           "completed",
-        );
-        assert.isUndefined(
-          yield* runRetired([
-            [USER_INPUT, 3, 0, Buffer.from("Continue")],
-            [PLANNER_RESPONSE, 3, 0, finalPlannerPayload.subarray(0, -1)],
-          ]),
-          "a truncated planner response cannot prove that the turn finished",
         );
         assert.isUndefined(
           yield* runRetired([
@@ -770,6 +708,35 @@ describe("watchAntigravityPromptOutcome", () => {
           ),
           "completed",
         );
+
+        // agy writes the reply to field 1. Only whitespace there is blank; a missing field is not.
+        const outcomeOf = (payload: Uint8Array, steered = false) =>
+          runRetired(
+            [
+              [USER_INPUT, 3, 0, Buffer.from("Continue")],
+              [PLANNER_RESPONSE, 3, 0, payload],
+            ],
+            steered,
+            false,
+          ).pipe(Effect.map(failureOf));
+        const blank = protoField(1, Buffer.from("\n"));
+        const thought = protoField(3, Buffer.from("Let me think."));
+        for (const steered of [false, true]) {
+          const outcome = yield* outcomeOf(
+            protoField(20, Buffer.concat([blank, thought])),
+            steered,
+          );
+          assert.equal(outcome?.failure.code, "EMPTY_RESPONSE");
+          assert.equal(outcome?.failure.retryable, true);
+          assert.equal(outcome?.threadDisposition, "reusable");
+        }
+        for (const payload of [
+          finalPlannerPayload,
+          protoField(20, Buffer.concat([blank, protoField(7, protoField(1, Buffer.from("call")))])),
+          protoField(20, thought),
+        ]) {
+          assert.isUndefined(yield* outcomeOf(payload));
+        }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

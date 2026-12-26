@@ -1,10 +1,10 @@
-import {
-  EnvironmentId,
-  type ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageLimits,
-  type UsageLimitSourceSnapshots,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProviderUsageLimits,
+  UsageLimitSourceSnapshots,
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   collectLimitAccounts,
   collectLimitPools,
@@ -36,34 +36,20 @@ export function resolveThreadDetailsLimits(
   const report = collectProviderUsageLimits(provider.instanceId, providers, sources, now, model);
   // Only this instance's data: the report keeps one instance per login, and any other entry may be
   // a different login or workspace, so fall back to the instance's own snapshot.
-  const routed = report?.accounts.find((entry) => entry.instanceId === provider.instanceId)?.limits;
   const fallbackOwn = provider.usageLimits;
   const fallbackWindows = fallbackOwn
     ? sortUsageWindows(provider.driver, fallbackOwn.windows)
     : undefined;
   const own =
-    routed ??
+    report?.accounts.find((entry) => entry.instanceId === provider.instanceId)?.limits ??
     (fallbackOwn && fallbackWindows !== fallbackOwn.windows
       ? { ...fallbackOwn, windows: fallbackWindows! }
       : fallbackOwn);
   if (!own) return null;
   const hubs = instanceHubs(provider, sources);
-  // A report without this instance means its hub doesn't route to the local login, so the
-  // snapshot's limits belong to another account.
-  if (hubs.length === 0 || (routed !== undefined && limitsNotice(routed) === null)) {
-    return { kind: "instance", limits: own };
-  }
+  if (limitsNotice(own) === null || hubs.length === 0) return { kind: "instance", limits: own };
   // An instance sent to a hub reads no limits of its own; its hub pools the accounts it spends.
-  return (
-    hubPool(provider.driver, model, providers, hubs, now) ?? {
-      kind: "instance",
-      limits: routed ?? {
-        checkedAt: own.checkedAt,
-        windows: [],
-        unavailable: { reason: "probeFailed" },
-      },
-    }
-  );
+  return hubPool(provider.driver, model, providers, hubs, now) ?? { kind: "instance", limits: own };
 }
 
 export function resolveThreadHttpQuotas(

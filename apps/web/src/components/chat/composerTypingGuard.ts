@@ -10,16 +10,9 @@ export function createComposerTypingGuardState() {
 }
 
 type TypingGuardEvent =
-  | {
-      type: "requests";
-      requestIds: readonly string[];
-      draftQuestionIds?: readonly string[];
-      now: number;
-    }
+  | { type: "requests"; requestIds: readonly string[]; now: number }
   | { type: "type"; now: number }
-  | { type: "idle"; draftQuestionIds?: readonly string[] }
-  | { type: "reveal"; requestIds: readonly string[] }
-  | { type: "focus" | "blur" | "send" };
+  | { type: "focus" | "blur" | "send" | "idle" };
 
 export function updateComposerTypingGuard(
   state: ReturnType<typeof createComposerTypingGuardState>,
@@ -33,8 +26,7 @@ export function updateComposerTypingGuard(
         if (
           !seen.has(id) &&
           state.focused &&
-          (event.draftQuestionIds?.includes(id) ||
-            event.now - state.lastTypedAt < COMPOSER_TYPING_IDLE_MS)
+          event.now - state.lastTypedAt < COMPOSER_TYPING_IDLE_MS
         ) {
           held.add(id);
         }
@@ -53,16 +45,9 @@ export function updateComposerTypingGuard(
       return { ...state, lastTypedAt: event.now };
     case "focus":
       return { ...state, focused: true };
-    case "idle": {
-      const held = new Set(event.draftQuestionIds?.filter((id) => state.held.has(id)));
-      return { ...state, held: held.size === state.held.size ? state.held : held };
-    }
-    case "reveal": {
-      const held = new Set([...state.held].filter((id) => !event.requestIds.includes(id)));
-      return held.size === state.held.size ? state : { ...state, held };
-    }
     case "blur":
     case "send":
+    case "idle":
       return {
         ...state,
         held: state.held.size === 0 ? state.held : new Set<string>(),

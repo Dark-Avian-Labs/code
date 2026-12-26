@@ -17,7 +17,7 @@ import {
   type IssueInvolvement,
   type IssueLinkedPullRequest,
   type IssueViewerPermissions,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
 import {
   IssueTrackerError,
   type IssueTrackerApi,
@@ -36,10 +36,7 @@ import {
   type AzureDevOpsWorkItem,
   type ClosedStates,
 } from "./azureDevOpsIssueJson.ts";
-import {
-  decodePullRequestJson,
-  type AzureDevOpsRepositoryLocation,
-} from "./azureDevOpsPullRequestJson.ts";
+import { decodePullRequestJson } from "./azureDevOpsPullRequestJson.ts";
 
 const KIND = IssueTrackerKind.make("azure-devops");
 
@@ -92,7 +89,6 @@ const LIST_FIELDS = [
   "System.CommentCount",
   "System.Tags",
   "System.TeamProject",
-  "System.WorkItemType",
   "Microsoft.VSTS.Common.ClosedDate",
 ];
 
@@ -158,16 +154,6 @@ function parseScope(
   return { organization: `https://${host}/${encodeURIComponent(organization)}`, project };
 }
 
-/**
- * A linked pull request's repository as its pull request URL spells it below the work item's
- * host: `organization/project/_git/repository`, or `project/_git/repository` on a legacy host.
- * Clients open it on that host, and `project/repository` names no organization or route there.
- */
-function linkedRepository(organization: string, location: AzureDevOpsRepositoryLocation): string {
-  const path = new URL(organization).pathname.split("/").filter(Boolean).map(decodeURIComponent);
-  return [...path, location.project, "_git", location.repository].join("/");
-}
-
 function parseNumber(key: string): number | null {
   return /^[1-9]\d{0,9}$/.test(key) ? Number(key) : null;
 }
@@ -177,56 +163,27 @@ function quoted(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-// A search that is a work item number (`46`, `#46`) also matches that ID. Nine digits stay
-// within WIQL's integer field, so a longer number cannot turn the query into an error.
-function searchClause(text: string): string {
-  if (text.length === 0) return "";
-  const title = `[System.Title] CONTAINS ${quoted(text)}`;
-  const id = /^#?(\d{1,9})$/.exec(text)?.[1];
-  return id === undefined ? ` AND ${title}` : ` AND (${title} OR [System.Id] = ${Number(id)})`;
-}
-
 function involvementClause(involvement: IssueInvolvement): string {
   switch (involvement) {
     case "assigned":
       return " AND [System.AssignedTo] = @Me";
     case "authored":
       return " AND [System.CreatedBy] = @Me";
-    // Azure keeps mentions for 30 days only, so older ones drop out of this list.
+    // WIQL over REST has no way to ask who was mentioned (`@RecentMentions` is a web portal
+    // macro), so a mention filter has nothing to narrow by.
     case "mentioned":
-      return " AND [System.Id] IN (@RecentMentions)";
     case "all":
       return "";
   }
 }
 
 function stateClause(state: "all" | "open" | "closed", closedStates: ClosedStates): string {
-  const list = (names: Iterable<string>) => `(${[...names].map(quoted).join(", ")})`;
-  const everyType = [...closedStates].flatMap(([name, owners]) => (owners === null ? [name] : []));
-  const someTypes = [...closedStates].flatMap(([name, owners]) =>
-    owners === null ? [] : [{ name, owners }],
-  );
+  const closed = `(${[...closedStates].map(quoted).join(", ")})`;
   switch (state) {
     case "open":
-      return (
-        (everyType.length === 0 ? "" : ` AND [System.State] NOT IN ${list(everyType)}`) +
-        someTypes
-          .map(
-            ({ name, owners }) =>
-              ` AND ([System.State] <> ${quoted(name)} OR [System.WorkItemType] NOT IN ${list(owners)})`,
-          )
-          .join("")
-      );
-    case "closed": {
-      const terms = [
-        ...(everyType.length === 0 ? [] : [`[System.State] IN ${list(everyType)}`]),
-        ...someTypes.map(
-          ({ name, owners }) =>
-            `([System.State] = ${quoted(name)} AND [System.WorkItemType] IN ${list(owners)})`,
-        ),
-      ];
-      return terms.length === 1 ? ` AND ${terms[0]}` : ` AND (${terms.join(" OR ")})`;
-    }
+      return ` AND [System.State] NOT IN ${closed}`;
+    case "closed":
+      return ` AND [System.State] IN ${closed}`;
     case "all":
       return "";
   }
@@ -551,13 +508,14 @@ export const make: Effect.Effect<
     readonly cursor?: string | undefined;
   }) => toComments(input.operation, run({ ...input, args: commentsArgs(input) }));
 
-  const updatePages = Effect.fn("AzureDevOpsIssueTracker.updatePages")(function* (input: {
+  const updates = Effect.fn("AzureDevOpsIssueTracker.updates")(function* (input: {
     readonly cwd: string;
     readonly organization: string;
     readonly project: string;
     readonly number: number;
+    readonly closed: Effect.Effect<ClosedStates, IssueTrackerError>;
   }) {
-    const pages: string[] = [];
+    const events: IssueEvent[] = [];
     for (let page = 0; page < UPDATE_PAGE_LIMIT; page += 1) {
       const raw = yield* run({
         cwd: input.cwd,
@@ -569,26 +527,14 @@ export const make: Effect.Effect<
           query: [`$top=${PAGE_SIZE}`, ...(page === 0 ? [] : [`$skip=${page * PAGE_SIZE}`])],
         }),
       });
-      pages.push(raw);
-      const decoded = decodeUpdatesJson(raw, null, new Map());
-      if (Result.isFailure(decoded) || decoded.success.count < PAGE_SIZE) break;
+      const decoded = decodeUpdatesJson(raw, yield* input.closed);
+      if (Result.isFailure(decoded)) return yield* unreadable("getIssue", decoded.failure);
+      const answer = decoded.success;
+      events.push(...answer.events);
+      if (answer.count < PAGE_SIZE) break;
     }
-    return pages;
+    return events;
   });
-
-  const decodeUpdatePages = (
-    pages: ReadonlyArray<string>,
-    type: string | null,
-    closed: ClosedStates,
-  ) => {
-    const events: IssueEvent[] = [];
-    for (const raw of pages) {
-      const decoded = decodeUpdatesJson(raw, type, closed);
-      if (Result.isFailure(decoded)) return Result.fail(decoded.failure);
-      events.push(...decoded.success.events);
-    }
-    return Result.succeed(events);
-  };
 
   const linkedPullRequests = (input: {
     readonly cwd: string;
@@ -626,7 +572,7 @@ export const make: Effect.Effect<
                   ? []
                   : [
                       {
-                        repository: linkedRepository(input.organization, pullRequest.location),
+                        repository: `${pullRequest.location.project}/${pullRequest.location.repository}`,
                         number: pullRequest.number,
                         title: pullRequest.title,
                         url: pullRequest.url,
@@ -742,7 +688,7 @@ export const make: Effect.Effect<
                 `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = ${quoted(scope.project)}` +
                 stateClause(input.state, closed) +
                 involvementClause(input.involvement) +
-                searchClause(text) +
+                (text.length === 0 ? "" : ` AND [System.Title] CONTAINS ${quoted(text)}`) +
                 (input.labels ?? [])
                   .map((label) => ` AND [System.Tags] CONTAINS ${quoted(label)}`)
                   .join("") +
@@ -815,7 +761,7 @@ export const make: Effect.Effect<
             const closed = Effect.map(typesRead, closedStateNames);
             // Every `az` call costs seconds of startup, so nothing that needs only the id waits on
             // another read. A failed workflow read still decides the error, then the item's own.
-            const [types, [itemRead, conversationRead], pagesRead] = yield* Effect.all(
+            const [types, [itemRead, conversationRead], eventsRead] = yield* Effect.all(
               [
                 typesRead,
                 azure
@@ -832,22 +778,13 @@ export const make: Effect.Effect<
                       ]),
                     ),
                   ),
-                Effect.result(updatePages(at)),
+                Effect.result(updates({ ...at, closed })),
               ],
               { concurrency: "unbounded" },
             );
             const item = yield* Effect.fromResult(itemRead);
             const conversation = yield* Effect.fromResult(conversationRead);
-            const pages = yield* Effect.fromResult(pagesRead);
-            const decodedEvents = decodeUpdatePages(
-              pages,
-              item.workItemType,
-              closedStateNames(types),
-            );
-            if (Result.isFailure(decodedEvents)) {
-              return yield* unreadable("getIssue", decodedEvents.failure);
-            }
-            const events = decodedEvents.success;
+            const events = yield* Effect.fromResult(eventsRead);
             const states = workItemStates(types, item);
             const links = yield* linkedPullRequests({
               cwd: input.cwd,
@@ -982,7 +919,7 @@ export const make: Effect.Effect<
             ...scope,
             cwd: input.cwd,
             operation: "update",
-            closed: Effect.succeed(new Map()),
+            closed: Effect.succeed(new Set()),
           }).pipe(Effect.map((item) => ({ scope, fields, bodyField: item.bodyField }))),
         ),
         Effect.flatMap(({ scope, fields, bodyField }) => {
@@ -1033,7 +970,7 @@ export const make: Effect.Effect<
             ...scope,
             cwd: input.cwd,
             operation: "setState",
-            closed: Effect.succeed(new Map()),
+            closed: Effect.succeed(new Set()),
           }).pipe(
             Effect.zipWith(
               workItemTypes({ ...scope, cwd: input.cwd, operation: "setState" }),

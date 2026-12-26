@@ -15,7 +15,7 @@ import {
   type EditorId,
   type FileManagerRevealKind,
   type LaunchEditorInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/editor";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -49,7 +49,7 @@ export {
   ExternalLauncherUnknownEditorError,
   ExternalLauncherUnsupportedEditorError,
   ExternalLauncherUnsupportedTargetError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/editor";
 export type { LaunchEditorInput };
 interface EditorLaunch {
   readonly editor: EditorId;
@@ -1186,7 +1186,6 @@ const GRAPHICAL_SESSION_ENV_KEYS: ReadonlySet<string> = new Set([
   "DISPLAY",
   "WAYLAND_DISPLAY",
   "XAUTHORITY",
-  "XDG_SESSION_TYPE",
 ]);
 
 // The user manager's environment over D-Bus. `systemctl show-environment` would
@@ -1196,7 +1195,7 @@ const decodeManagerEnvironment = Schema.decodeUnknownEffect(
 );
 
 // Boot services miss the desktop environment imported later into the systemd user manager.
-export const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSessionEnv")(
+const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSessionEnv")(
   function* () {
     const hostEnv = yield* HostProcess.Environment;
     if ((yield* HostProcess.Platform) !== "linux" || hasGraphicalLinuxSession(hostEnv)) {

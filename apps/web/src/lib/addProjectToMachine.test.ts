@@ -1,24 +1,39 @@
-import { EnvironmentId, ProjectId, type ProjectCloneSnapshot } from "@t3tools/contracts";
-import type { Atom } from "effect/reactivity";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectCloneSnapshot } from "@t3tools/contracts/projectClone";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { addProjectToMachine, withDecodedBom } from "./addProjectToMachine";
 
-const { clonesAtom, startReply, startHandled } = vi.hoisted(() => ({
+const { clonesAtom, startReply, startHandled, target } = vi.hoisted(() => ({
   clonesAtom: { current: null as Atom.Writable<ReadonlyArray<ProjectCloneSnapshot>> | null },
   startReply: { projectId: "" },
   startHandled: { resolve: () => {} },
+  target: { projectRoot: "/work/repo", files: new Map<string, string>() },
 }));
 
 vi.mock("@t3tools/client-runtime/state/runtime", async () => {
   const { AsyncResult } = await import("effect/reactivity");
+  const Cause = await import("effect/Cause");
   return {
-    executeAtomQuery: vi.fn(),
-    squashAtomCommandFailure: vi.fn(),
-    runAtomCommand: vi.fn(async () =>
-      AsyncResult.success({ projectId: startReply.projectId, cwd: "/work/repo" }),
+    executeAtomQuery: vi.fn(async () =>
+      AsyncResult.success({ contents: "KEY=value\n", byteLength: 10, truncated: false }),
     ),
+    squashAtomCommandFailure: (result: AsyncResult.Failure<unknown, unknown>) =>
+      Cause.squash(result.cause),
+    runAtomCommand: vi.fn(async (_registry: unknown, command: unknown, { input }) => {
+      if (command !== "writeFile")
+        return AsyncResult.success({ projectId: startReply.projectId, cwd: "/work/repo" });
+      // The server only writes below a registered project's folder.
+      if (input.cwd !== target.projectRoot && !input.cwd.startsWith(`${target.projectRoot}/`))
+        return AsyncResult.failure(
+          Cause.fail(new Error(`'${input.cwd}' is not a registered project`)),
+        );
+      target.files.set(`${input.cwd}/${input.relativePath}`, input.contents);
+      return AsyncResult.success({ relativePath: input.relativePath });
+    }),
   };
 });
 vi.mock("../state/projectClones", async () => {
@@ -27,7 +42,9 @@ vi.mock("../state/projectClones", async () => {
   return { environmentProjectClonesAtom: () => clonesAtom.current };
 });
 vi.mock("../state/sourceControl", () => ({ sourceControlEnvironment: {} }));
-vi.mock("../state/projects", () => ({ projectEnvironment: {} }));
+vi.mock("../state/projects", () => ({
+  projectEnvironment: { readFile: vi.fn(), writeFile: "writeFile" },
+}));
 vi.mock("../components/sourceControlAppAccessToast", () => ({
   suggestAppAccessForRemote: vi.fn(() => startHandled.resolve()),
 }));
@@ -80,6 +97,7 @@ describe("addProjectToMachine", () => {
         remoteUrl: "https://github.com/acme/repo.git",
         destinationPath: "/work/repo",
         files: [],
+        base64: true,
       },
       { waitUntilReady: true },
     );
@@ -90,83 +108,47 @@ describe("addProjectToMachine", () => {
     await expect(added).resolves.toBe(reusedId);
   });
 
-  it("transfers raw base64 contents without running withDecodedBom when base64 is true", async () => {
-    const { executeAtomQuery, runAtomCommand } =
-      await import("@t3tools/client-runtime/state/runtime");
-    const { AsyncResult } = await import("effect/reactivity");
-    const { projectEnvironment } = await import("../state/projects");
-    const { sourceControlEnvironment } = await import("../state/sourceControl");
-    const readFileSpy = vi.fn((input: unknown) => input);
-    const writeFileSpy = vi.fn();
-    Object.assign(projectEnvironment, {
-      readFile: readFileSpy,
-      writeFile: writeFileSpy,
-    });
-    Object.assign(sourceControlEnvironment, { startProjectClone: vi.fn() });
-    const reusedId = ProjectId.make("project-base64");
-    startReply.projectId = reusedId;
-    vi.mocked(executeAtomQuery).mockResolvedValueOnce(
-      AsyncResult.success({
-        relativePath: "logo.png",
-        contents: "iVBORw0K",
-        byteLength: 20,
-        truncated: false,
-      }) as never,
-    );
-    const atom = clonesAtom.current!;
-    appAtomRegistry.set(atom, []);
+  it("copies ignored files into a nested project's own folder", async () => {
+    const projectId = ProjectId.make("project-nested");
+    startReply.projectId = projectId;
+    target.projectRoot = "/work/repo/apps/web";
     const handled = new Promise<void>((resolve) => {
       startHandled.resolve = resolve;
     });
+
     const added = addProjectToMachine(
       {
-        source: { environmentId: EnvironmentId.make("source"), cwd: "/src/repo" },
-        subdirectory: "",
+        source: { environmentId: EnvironmentId.make("source"), cwd: "/src/repo/apps/web" },
+        subdirectory: "apps/web",
         target: { environmentId: EnvironmentId.make("target"), label: "Target" },
-        projectId: reusedId,
-        title: "repo",
+        projectId,
+        title: "web",
         remoteUrl: "https://github.com/acme/repo.git",
         destinationPath: "/work/repo",
-        files: ["logo.png"],
-        base64: true,
+        files: [".env"],
+        base64: false,
       },
       { waitUntilReady: true },
     );
     await handled;
-    appAtomRegistry.set(atom, [
+    appAtomRegistry.set(clonesAtom.current!, [
       {
-        projectId: reusedId,
+        projectId,
         remoteUrl: "https://github.com/acme/repo.git",
         destinationPath: "/work/repo",
         repository: null,
         phase: "done",
-        stage: "checkout",
-        percent: 100,
+        stage: "connecting",
+        percent: null,
         detail: null,
         error: null,
-        startedAt: "2026-12-09T10:05:00.000Z",
-        endedAt: "2026-12-09T10:05:01.000Z",
+        startedAt: "2026-12-09T10:00:00.000Z",
+        endedAt: null,
         sequence: 1,
       },
     ]);
-    await added;
-    expect(readFileSpy).toHaveBeenCalledWith({
-      environmentId: EnvironmentId.make("source"),
-      input: { cwd: "/src/repo", relativePath: "logo.png", encoding: "base64" },
-    });
-    expect(runAtomCommand).toHaveBeenLastCalledWith(
-      appAtomRegistry,
-      writeFileSpy,
-      {
-        environmentId: EnvironmentId.make("target"),
-        input: {
-          cwd: "/work/repo",
-          relativePath: "logo.png",
-          contents: "iVBORw0K",
-          encoding: "base64",
-        },
-      },
-      { label: "Copy file to machine", reportFailure: false },
-    );
+
+    await expect(added).resolves.toBe(projectId);
+    expect([...target.files]).toEqual([["/work/repo/apps/web/.env", "KEY=value\n"]]);
   });
 });

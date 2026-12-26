@@ -1,19 +1,15 @@
-import {
-  SecretProviderId,
-  SecretProviderKind,
-  SecretRequestAnswerInput,
-  SecretRequestError,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
-
-const decodeSecretRequestAnswer = Schema.decodeSync(SecretRequestAnswerInput);
+import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
+import { SecretRequestError } from "@t3tools/contracts/secretRequest";
+import { SecretProviderKind } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   detectPastedSecret,
   detectPastedSecrets,
+  pastedSecretsInEdit,
+  secretForUrl,
+  secretForUrlOrSaved,
   secretRequestAnswerInput,
   secretRequestDisplay,
   secretRequestFailureMessage,
@@ -48,49 +44,25 @@ describe("secretRequestAnswerInput", () => {
   } as const;
   const ids = { threadId: "thread", turnItemId: "item" };
 
-  it("answers a single request with its exact secret including whitespace", () => {
+  it("answers a single request with its trimmed secret", () => {
     expect(
       secretRequestAnswerInput(single as never, { type: "save", values: { "": " t " } }),
-    ).toEqual({ ...ids, answer: { type: "save", secret: " t " } });
-    expect(
-      secretRequestAnswerInput(single as never, { type: "save", values: { "": " " } }),
-    ).toEqual({ ...ids, answer: { type: "save", secret: " " } });
-    expect(secretRequestAnswerInput(single as never, { type: "save", values: { "": "" } })).toBe(
+    ).toEqual({ ...ids, answer: { type: "save", secret: "t" } });
+    expect(secretRequestAnswerInput(single as never, { type: "save", values: { "": " " } })).toBe(
       null,
     );
-    expect(
-      decodeSecretRequestAnswer({
-        ...ids,
-        answer: { type: "save", secret: " t " },
-      }).answer,
-    ).toEqual({ type: "save", secret: " t " });
   });
 
-  it("answers a fields request once every required field has a value, preserving whitespace", () => {
+  it("answers a fields request once every required field has a value, keyed by name", () => {
     expect(
       secretRequestAnswerInput(login as never, {
         type: "save",
-        values: { email: "a@acme.dev ", password: " pw " },
+        values: { email: "a@acme.dev ", password: "pw" },
       }),
     ).toEqual({
       ...ids,
-      answer: { type: "save", values: { email: "a@acme.dev ", password: " pw " } },
+      answer: { type: "save", values: { email: "a@acme.dev", password: "pw" } },
     });
-    expect(
-      secretRequestAnswerInput(login as never, {
-        type: "save",
-        values: { email: "a@acme.dev", password: " " },
-      }),
-    ).toEqual({
-      ...ids,
-      answer: { type: "save", values: { email: "a@acme.dev", password: " " } },
-    });
-    expect(
-      decodeSecretRequestAnswer({
-        ...ids,
-        answer: { type: "save", values: { password: " pw " } },
-      }).answer,
-    ).toEqual({ type: "save", values: { password: " pw " } });
     expect(
       secretRequestAnswerInput(login as never, { type: "save", values: { email: "a@acme.dev" } }),
     ).toBe(null);
@@ -335,5 +307,101 @@ describe("detectPastedSecret", () => {
     ]) {
       expect(detectPastedSecret(text), text).toBeNull();
     }
+  });
+});
+
+describe("pastedSecretsInEdit", () => {
+  const key = `ghp_${"aB3dEF5gH7jK9mN1pQ2rS4tU6vW8xY0zA".repeat(2).slice(0, 36)}`;
+
+  it("finds a key one edit inserted mid-message, with its range in the new text", () => {
+    const next = `Use ${key} now`;
+    expect(pastedSecretsInEdit("Use  now", next)).toMatchObject({
+      start: 4,
+      end: 4 + key.length,
+      text: "",
+      secrets: [{ name: "GITHUB_TOKEN", value: key }],
+    });
+  });
+
+  it("finds a key pasted over a selection or next to a word sharing its first letter", () => {
+    expect(pastedSecretsInEdit(`x ${"s".repeat(32)} y`, `x ${key} y`)?.start).toBe(2);
+    // The shared "g" makes the insert ambiguous; the whole key is still found and "git" kept.
+    expect(pastedSecretsInEdit("Use git", `Use ${key}\ngit`)).toMatchObject({
+      start: 4,
+      text: "git",
+      secrets: [{ value: key }],
+    });
+  });
+
+  it("ignores typing, deletions and pastes without a recognized key", () => {
+    expect(pastedSecretsInEdit(key.slice(0, -1), key)).toBeNull();
+    expect(pastedSecretsInEdit(`${key} more`, key)).toBeNull();
+    expect(pastedSecretsInEdit("", "a pasted sentence that is long but plain")).toBeNull();
+  });
+});
+
+describe("saving an entry with a secret", () => {
+  const url = "https://hub.test";
+  const moved = "https://other.test";
+  const reference = { provider: SecretProviderId.make("work"), reference: "op://Work/Hub/key" };
+  const typed = "typed-fixture";
+  const marker = "marker-fixture";
+  it.each([
+    {
+      secret: marker,
+      to: url,
+      entered: "",
+      value: marker,
+      stored: true,
+      leftBehind: false,
+      refused: false,
+    },
+    {
+      secret: marker,
+      to: moved,
+      entered: "",
+      value: "",
+      stored: false,
+      leftBehind: true,
+      refused: false,
+    },
+    {
+      secret: marker,
+      to: moved,
+      entered: typed,
+      value: typed,
+      stored: false,
+      leftBehind: true,
+      refused: false,
+    },
+    {
+      secret: reference,
+      to: url,
+      entered: reference,
+      value: reference,
+      stored: false,
+      leftBehind: false,
+      refused: false,
+    },
+    {
+      secret: reference,
+      to: moved,
+      entered: reference,
+      value: reference,
+      stored: false,
+      leftBehind: true,
+      refused: true,
+    },
+  ])(
+    "keeps a saved secret only for its own address: %#",
+    ({ secret, to, entered, ...expected }) => {
+      expect(secretForUrl({ url, secret }, to, entered)).toEqual(expected);
+    },
+  );
+
+  it("keeps a reference that a form for several environments can't show", () => {
+    const saved = { url, secret: reference };
+    expect(secretForUrlOrSaved(saved, url, "").value).toEqual(reference);
+    expect(secretForUrlOrSaved(saved, moved, "")).toMatchObject({ value: "", leftBehind: true });
   });
 });

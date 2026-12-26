@@ -1,5 +1,6 @@
-import { RunId, type OrchestrationV2Run } from "@t3tools/contracts";
-import { DateTime } from "effect";
+import { RunId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -103,15 +104,5 @@ describe("offeredPromptSuggestion", () => {
   it("keeps hiding the suggestion when its own run was rolled back", () => {
     const runs = [ranRun(firstRun, 1, "rolled_back"), ranRun(secondRun, 2, "rolled_back")];
     expect(offeredPromptSuggestion(suggestion, latest(runs[1]!), runs)).toBeNull();
-  });
-
-  it("withholds the suggestion while background work will resume the thread", () => {
-    const runs = [ranRun(firstRun, 1, "completed")];
-    expect(
-      offeredPromptSuggestion(suggestion, latest(runs[0]!), runs, [{ kind: "subagent" }]),
-    ).toBeNull();
-    expect(offeredPromptSuggestion(suggestion, latest(runs[0]!), runs, [{ kind: "command" }])).toBe(
-      suggestion,
-    );
   });
 });

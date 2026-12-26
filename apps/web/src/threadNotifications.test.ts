@@ -1,30 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const audio = { state: "running", sounds: [] as { onended: (() => void) | null }[] };
+const SOUND_SECONDS = 0.6;
+
+const audio = { currentTime: 0, started: 0 };
 
 class FakeAudioContext {
+  state = "running";
   destination = {};
-  get state() {
-    return audio.state;
+  get currentTime() {
+    return audio.currentTime;
   }
   resume() {
-    audio.state = "running";
-    return Promise.resolve();
-  }
-  suspend() {
-    audio.state = "suspended";
     return Promise.resolve();
   }
   decodeAudioData() {
-    return Promise.resolve({});
+    return Promise.resolve({ duration: SOUND_SECONDS });
   }
   createBufferSource() {
     return {
       buffer: null,
-      onended: null,
       connect() {},
       start() {
-        audio.sounds.push(this);
+        audio.started += 1;
       },
     };
   }
@@ -38,8 +35,8 @@ async function loadUnlocked() {
 
 beforeEach(() => {
   vi.resetModules();
-  audio.state = "running";
-  audio.sounds = [];
+  audio.currentTime = 0;
+  audio.started = 0;
   vi.stubGlobal("AudioContext", FakeAudioContext);
   vi.stubGlobal(
     "fetch",
@@ -59,36 +56,6 @@ describe("playNotificationSound", () => {
     await playNotificationSound("completion", () => true);
     await playNotificationSound("input", () => true);
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(audio.sounds).toHaveLength(2);
-  });
-
-  it("releases desktop audio after the last chime and plays the next alert without a gesture", async () => {
-    vi.stubGlobal("window", { desktopBridge: {} });
-    const { unlockNotificationAudio, playNotificationSound } = await loadUnlocked();
-    await playNotificationSound("completion", () => true);
-    await playNotificationSound("input", () => true);
-    audio.sounds[0]?.onended?.();
-    expect(audio.state).toBe("running");
-    audio.sounds[1]?.onended?.();
-    expect(audio.state).toBe("suspended");
-    unlockNotificationAudio();
-    expect(audio.state).toBe("suspended");
-    await playNotificationSound("completion", () => true);
-    expect(audio.sounds).toHaveLength(3);
-    expect(audio.state).toBe("running");
-  });
-
-  it("releases desktop audio when sounds are turned off while it resumes", async () => {
-    vi.stubGlobal("window", { desktopBridge: {} });
-    const { playNotificationSound } = await loadUnlocked();
-    let enabled = true;
-    const shouldPlay = () => {
-      const result = enabled;
-      if (audio.state === "suspended") enabled = false;
-      return result;
-    };
-    await playNotificationSound("completion", shouldPlay);
-    expect(audio.sounds).toHaveLength(0);
-    expect(audio.state).toBe("suspended");
+    expect(audio.started).toBe(2);
   });
 });

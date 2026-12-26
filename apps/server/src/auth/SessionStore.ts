@@ -1,15 +1,15 @@
 import {
-  AuthSessionId,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
+  AuthWebSocketTicketUse,
   type AuthClientMetadata,
   type AuthClientSession,
   type AuthEnvironmentScope,
-  AuthWebSocketTicketUse,
-  RuntimeMode,
   type ServerAuthSessionMethod,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { AuthSessionId } from "@t3tools/contracts/baseSchemas";
+import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -138,8 +138,6 @@ export class SessionTokenNotRenewableError extends Schema.TaggedError<SessionTok
   "SessionTokenNotRenewableError",
   {
     sessionId: AuthSessionId,
-    /** The token is renewable but bound to another key, as after a client lost its key. */
-    proofKeyMismatch: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -648,6 +646,9 @@ const make = Effect.gen(function* () {
         expiresAt: row.value.expiresAt,
         lastConnectedAt: row.value.lastConnectedAt,
         connected,
+        ...(row.value.proofKeyThumbprint
+          ? { proofKeyThumbprint: row.value.proofKeyThumbprint }
+          : {}),
       }),
     );
   });
@@ -741,12 +742,6 @@ const make = Effect.gen(function* () {
       const expiresAt = DateTime.add(issuedAt, {
         milliseconds: Duration.toMillis(input?.ttl ?? DEFAULT_SESSION_TTL),
       });
-      if (Number.isNaN(expiresAt.epochMilliseconds)) {
-        return yield* new SessionCredentialIssueError({
-          sessionId,
-          cause: new RangeError("The TTL puts the expiry date out of range."),
-        });
-      }
       const sessionExpiresAt = input?.renewalWindow
         ? DateTime.add(issuedAt, { milliseconds: Duration.toMillis(input.renewalWindow) })
         : expiresAt;
@@ -820,6 +815,7 @@ const make = Effect.gen(function* () {
           expiresAt: sessionExpiresAt,
           lastConnectedAt: null,
           connected: false,
+          ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
         }),
       );
 
@@ -1014,14 +1010,8 @@ const make = Effect.gen(function* () {
         Effect.mapError((cause) => new InvalidSessionTokenPayloadError({ cause })),
       );
       // The token's own expiry is ignored here: the session row's expiry is the renewal window.
-      if (claims.rnw !== 1) {
+      if (claims.rnw !== 1 || claims.jkt !== input.proofKeyThumbprint) {
         return yield* new SessionTokenNotRenewableError({ sessionId: claims.sid });
-      }
-      if (claims.jkt !== input.proofKeyThumbprint) {
-        return yield* new SessionTokenNotRenewableError({
-          sessionId: claims.sid,
-          proofKeyMismatch: true,
-        });
       }
       const row = yield* authSessions
         .getById({ sessionId: claims.sid })
@@ -1217,6 +1207,7 @@ const make = Effect.gen(function* () {
           expiresAt: row.expiresAt,
           lastConnectedAt: row.lastConnectedAt,
           connected: connectedSessions.has(row.sessionId),
+          ...(row.proofKeyThumbprint ? { proofKeyThumbprint: row.proofKeyThumbprint } : {}),
         }),
       );
     },

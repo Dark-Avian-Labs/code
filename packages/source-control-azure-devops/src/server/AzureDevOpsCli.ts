@@ -9,10 +9,9 @@ import {
   NonNegativeInt,
   TrimmedNonEmptyString,
   trimAsciiWhitespace,
-  type SourceControlRepositoryVisibility,
-  type VcsError,
-  type VcsProcessExitFailureKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { SourceControlRepositoryVisibility } from "@t3tools/contracts/sourceControl";
+import type { VcsError, VcsProcessExitFailureKind } from "@t3tools/contracts/vcs";
 
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -412,20 +411,19 @@ function scopeFromRemoteUrl(remote: string) {
       remote.includes("://") ? remote : scp ? `ssh://${scp[1]}/${scp[2]}` : remote,
     );
     if (url.search || url.hash) return null;
-    const hostname = url.hostname.toLowerCase();
-    const legacy = hostname.endsWith(".visualstudio.com");
+    const legacy = url.hostname.endsWith(".visualstudio.com");
     const parts = url.pathname.slice(1).replace(/\/+$/u, "").split("/").map(decodeURIComponent);
     let organization: string | undefined;
     if (
       url.protocol === "ssh:" &&
-      (hostname === "ssh.dev.azure.com" || hostname === "vs-ssh.visualstudio.com")
+      (url.hostname === "ssh.dev.azure.com" || url.hostname === "vs-ssh.visualstudio.com")
     ) {
       if (parts.length !== 4 || parts.shift() !== "v3") return null;
       organization = parts.shift();
     } else if (url.protocol === "https:") {
-      if (hostname === "dev.azure.com") organization = parts.shift();
+      if (url.hostname === "dev.azure.com") organization = parts.shift();
       else {
-        organization = /^([^.]+)\.visualstudio\.com$/u.exec(hostname)?.[1];
+        organization = /^([^.]+)\.visualstudio\.com$/u.exec(url.hostname)?.[1];
         if (!organization) return null;
         if (parts[0]?.toLowerCase() === "defaultcollection") parts.shift();
       }

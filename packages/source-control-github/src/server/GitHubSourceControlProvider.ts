@@ -1,43 +1,34 @@
+import { TrimmedNonEmptyString, trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
+import { requireSettingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import {
-  requireSettingsSecretLiteral,
   SourceControlFailureReason,
   SourceControlProviderKind,
-} from "@t3tools/contracts";
+  SourceControlProviderError,
+  type ChangeRequest,
+  type SourceControlProviderDiscoveryItem,
+  type SourceControlRepositoryCloneUrls,
+} from "@t3tools/contracts/sourceControl";
 import * as Cache from "effect/Cache";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
-import {
-  GraphQL,
-  GraphQLClient,
-  GraphQLClientError,
-  GraphQLGroup,
-  GraphQLResolver,
-} from "effect/graphql";
+import * as GraphQL from "effect/graphql/GraphQL";
+import * as GraphQLClient from "effect/graphql/GraphQLClient";
+import * as GraphQLClientError from "effect/graphql/GraphQLClientError";
+import * as GraphQLGroup from "effect/graphql/GraphQLGroup";
+import * as GraphQLResolver from "effect/graphql/GraphQLResolver";
 import * as Option from "effect/Option";
 import * as RequestResolver from "effect/RequestResolver";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import {
-  SourceControlProviderError,
-  TrimmedNonEmptyString,
-  trimAsciiWhitespace,
-  type ChangeRequest,
-  type SourceControlProviderDiscoveryItem,
-  type SourceControlRepositoryCloneUrls,
-} from "@t3tools/contracts";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 
-import {
-  ACCESS_HINT_STAKES,
-  GH_PROCESS_CONCURRENCY,
-  gitHubTokenSlot,
-} from "./GitHubCredentials.ts";
+import { ACCESS_HINT_STAKES, GH_PROCESS_CONCURRENCY } from "./GitHubCredentials.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
@@ -80,7 +71,7 @@ import {
 } from "@t3tools/source-control-core/shared/definition";
 
 import * as GitHubClient from "../shared/definition.ts";
-import { makeKeyringCliProcess } from "@t3tools/source-control-core/server/keyringCliProcess";
+import { makeGhProcess } from "./gitHubCliProcess.ts";
 import {
   PullRequestByNumber,
   PullRequestNode,
@@ -228,7 +219,7 @@ function environmentTokenVariable(environment: NodeJS.ProcessEnv): string | null
 export const makeDiscovery = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
   const sourceControlHost = yield* SourceControlHost.SourceControlHost;
-  const process = yield* makeKeyringCliProcess;
+  const process = yield* makeGhProcess;
   const environment = yield* HostProcess.Environment;
   const appSignIn = yield* GitHubAppSignIn.GitHubAppSignIn;
   const offerAppSignIn = <A extends SourceControlProviderDiscoveryItem>(item: A): A =>
@@ -241,7 +232,7 @@ export const makeDiscovery = Effect.gen(function* () {
     installHint: discovery.installHint,
     probe: Effect.fn("GitHubSourceControlProvider.discovery")(function* (cwd: string) {
       const current = yield* sourceControlHost.settings
-        .getWithSecrets(GitHubClient.definition.kind, gitHubTokenSlot("github.com"))
+        .getWithSecrets(GitHubClient.definition.kind)
         .pipe(Effect.orElseSucceed(() => undefined));
       const settings = readSourceControlHostSettings(
         GitHubClient.settings,
@@ -323,31 +314,29 @@ export const makeDiscovery = Effect.gen(function* () {
       } satisfies SourceControlProviderDiscoveryItem);
     }),
     // Claim disabled hosts so errors identify the setting.
-    refineUnknownRemote: Effect.fn("GitHubSourceControlProvider.refineUnknownRemote")(function* ({
-      context,
-    }) {
+    refineUnknownRemote: ({ context }) => {
       const url = URL.parse(context.provider.baseUrl);
-      if (!url?.host) return null;
+      if (!url?.host) return Effect.succeed(null);
       const host = gitHubApiHostForRemote(context.remoteUrl) ?? url.host;
       // A timeout or keyring failure propagates: the registry does not keep that answer.
-      const known = yield* api.credential(host).pipe(
-        // Most unknown hosts are not GitHub: only this span records a failure, and only a real one.
-        Effect.withTracerEnabled(false),
+      return api.credential(host).pipe(
         Effect.as(true),
         Effect.catchTags({
           GitHubCliMissingError: () => Effect.succeed(false),
           GitHubHostDisabledError: () => Effect.succeed(true),
           GitHubNotSignedInError: () => Effect.succeed(false),
         }),
+        Effect.map((known) =>
+          known
+            ? ({
+                kind: SourceControlProviderKind.make("github"),
+                name: host === "github.com" ? "GitHub" : "GitHub Self-Hosted",
+                baseUrl: host === url.host ? context.provider.baseUrl : `https://${host}`,
+              } as const)
+            : null,
+        ),
       );
-      return known
-        ? ({
-            kind: SourceControlProviderKind.make("github"),
-            name: host === "github.com" ? "GitHub" : "GitHub Self-Hosted",
-            baseUrl: host === url.host ? context.provider.baseUrl : `https://${host}`,
-          } as const)
-        : null;
-    }),
+    },
   } satisfies SourceControlManagedCliDiscoverySpec;
 });
 
@@ -482,6 +471,7 @@ function repositoryCloneUrls(
 
 const decodeViewerLogin = decodeJsonResult(Schema.Struct({ login: TrimmedNonEmptyString }));
 
+const decodeJsonBody = decodeJsonResult(Schema.Unknown);
 const decodeRestPullRequests = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeRestPullRequest = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -504,6 +494,15 @@ const decodeRestPullRequest = Schema.decodeUnknownOption(
           owner: Schema.Struct({ login: Schema.String, type: Schema.String }),
         }),
       ),
+    }),
+  }),
+);
+
+const decodeCreatedBase = Schema.decodeUnknownOption(
+  Schema.Struct({
+    base: Schema.Struct({
+      ref: Schema.String,
+      repo: Schema.Struct({ default_branch: Schema.String }),
     }),
   }),
 );
@@ -582,6 +581,11 @@ function toPullRequestRecord(node: PullRequestNode): NormalizedGitHubPullRequest
     headRefName,
     updatedAt: Option.some(DateTime.toUtc(updatedAt.value)),
   });
+}
+
+function restPullRequestRecord(entry: unknown): NormalizedGitHubPullRequestRecord | null {
+  const node = Option.getOrNull(decodePullRequestNode(restPullRequestNode(entry)));
+  return node === null ? null : toPullRequestRecord(node);
 }
 
 export function pullRequestCheckoutBranchName(input: {
@@ -755,11 +759,7 @@ export const make = Effect.gen(function* () {
         return yield* failure("GitHub returned an invalid change request list.", decoded.failure);
       }
       return decoded.success
-        .flatMap((entry) => {
-          const node = Option.getOrNull(decodePullRequestNode(restPullRequestNode(entry)));
-          const record = node === null ? null : toPullRequestRecord(node);
-          return record === null ? [] : [record];
-        })
+        .flatMap((entry) => restPullRequestRecord(entry) ?? [])
         .filter((row) => input.state === "all" || row.state === input.state)
         .slice(0, limit);
     }
@@ -1254,6 +1254,7 @@ export const make = Effect.gen(function* () {
       );
     }),
     createsDraftChangeRequests: true,
+    refusesDuplicateChangeRequests: true,
     createChangeRequest: Effect.fn("GitHubSourceControlProvider.createChangeRequest")(
       function* (input) {
         const locator = yield* resolveRepository(input);
@@ -1264,15 +1265,7 @@ export const make = Effect.gen(function* () {
               failure("The pull request description could not be read.", cause),
             ),
           );
-        // An `owner:branch` head names no repository when the fork shares the base's owner.
-        const [headOwner, headName] = input.headRepository?.split("/") ?? [];
-        const headRepository =
-          headOwner?.toLowerCase() === locator.owner.toLowerCase() &&
-          headName !== undefined &&
-          headName.toLowerCase() !== locator.name.toLowerCase()
-            ? input.headRepository
-            : undefined;
-        yield* asAccountOf(
+        const response = yield* asAccountOf(
           locator,
           rest(
             {
@@ -1285,7 +1278,6 @@ export const make = Effect.gen(function* () {
               body: {
                 base: input.baseRefName,
                 head: input.headSelector,
-                ...(headRepository === undefined ? {} : { head_repo: headRepository }),
                 title: input.title,
                 body,
                 maintainer_can_modify: true,
@@ -1295,6 +1287,19 @@ export const make = Effect.gen(function* () {
             repositoryUnreadable(locator),
           ),
         );
+        // The pull request is open now, so a reply that cannot be read must not fail this.
+        const decoded = decodeJsonBody(response.body);
+        const record = Result.isSuccess(decoded) ? restPullRequestRecord(decoded.success) : null;
+        if (record === null) return undefined;
+        const base = Result.isSuccess(decoded)
+          ? Option.getOrUndefined(decodeCreatedBase(decoded.success))?.base
+          : undefined;
+        return {
+          ...toChangeRequest(record),
+          ...(base === undefined
+            ? {}
+            : { intoDefaultBranch: base.ref === base.repo.default_branch }),
+        };
       },
       (effect, input) =>
         effect.pipe(
@@ -1359,6 +1364,13 @@ export const make = Effect.gen(function* () {
           input.repository,
           (environment.GH_HOST ?? "github.com").toLowerCase(),
         );
+        if (locator === null && input.repository.includes("/")) {
+          const detail = "Repositories are named owner/name.";
+          return yield* failure(
+            detail,
+            new GitHubRepositoryLookupError({ userFacingDetail: detail }),
+          );
+        }
         // An organization's repository is created by the account Settings choose for its owner.
         const asOwner = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
           locator === null

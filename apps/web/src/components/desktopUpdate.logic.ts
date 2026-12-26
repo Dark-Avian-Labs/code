@@ -3,7 +3,7 @@ import type {
   DesktopBridge,
   DesktopUpdateActionResult,
   DesktopUpdateState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/ipc";
 import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import { mSource, msg } from "gt-react";
 
@@ -278,17 +278,6 @@ export function canCheckForUpdate(state: DesktopUpdateState | null): boolean {
   );
 }
 
-/**
- * The relaunch after a failed install forgets the download, so until a check offers it again the idle
- * button is the only place left to retry it. An up-to-date check means there is nothing to retry.
- */
-export function getDesktopUpdateNotAppliedRetryVersion(
-  state: DesktopUpdateState | null,
-): string | null {
-  if (state?.notAppliedVersion === undefined || state.status === "up-to-date") return null;
-  return canCheckForUpdate(state) ? state.notAppliedVersion : null;
-}
-
 /** `managedDenial` is this machine's policy refusing updates (`managedUpdatesDenial`); it wins. */
 export function getDesktopUpdateDisabledReason(
   state: Pick<DesktopUpdateState, "enabled" | "status" | "message"> | null,
@@ -311,12 +300,8 @@ export function getDesktopUpdateIdleTooltip(
   if (disabledReason) {
     return { title: resolve(msg("Updates unavailable")), detail: disabledReason };
   }
-  const notAppliedVersion = getDesktopUpdateNotAppliedRetryVersion(state);
   return {
-    title:
-      notAppliedVersion === null
-        ? resolve(msg("Check for updates"))
-        : resolve(msg`Update ${{ version: notAppliedVersion }} did not apply. Click to retry.`),
+    title: resolve(msg("Check for updates")),
     // A failed check leaves no offer to show, so the idle button says why.
     detail: state?.status === "error" ? getDesktopUpdateButtonTooltip(state, resolve) : null,
   };

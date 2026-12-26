@@ -1,9 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  allowsPreviewTunnel,
-  type DesktopPortForward,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopPortForward } from "@t3tools/contracts/ipc";
+import { allowsPreviewTunnel } from "@t3tools/contracts/managedPolicy";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -12,7 +10,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { type M, msg } from "gt-react";
 
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
@@ -23,9 +21,7 @@ import {
   markedTextEnglish,
   type MarkedText,
 } from "@t3tools/client-runtime/errors";
-import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentAtomList } from "./environmentAtomList";
-import { previewEnvironment } from "./preview";
 import { environmentSession } from "./session";
 
 const EMPTY_FORWARDS: ReadonlyArray<DesktopPortForward> = [];
@@ -135,25 +131,6 @@ const NO_LOCALITY = Atom.make<ForwardLocality>("unknown").pipe(
 /** Pass `null` for an environment the desktop doesn't tunnel to; that one never probes. */
 export function useForwardLocality(environmentId: EnvironmentId | null): ForwardLocality {
   return useAtomValue(environmentId === null ? NO_LOCALITY : localityAtom(environmentId));
-}
-
-/**
- * Whether the environment runs on this machine, asked without the preview tunnel: its port scan
- * requests a URL that only this machine's loopback serves. A container or a forwarded port
- * scans its own loopback, so it never reaches it.
- */
-export async function reachesThisMachineDirectly(environmentId: EnvironmentId): Promise<boolean> {
-  const bridge = previewBridge();
-  if (!bridge) return false;
-  const url = await bridge.openLoopbackBeacon();
-  const release = appAtomRegistry.mount(
-    previewEnvironment.discoveredServers({ environmentId, input: { configuredUrls: [url] } }),
-  );
-  try {
-    return await bridge.loopbackBeaconReached(url);
-  } finally {
-    release();
-  }
 }
 
 export const forwardLocalitiesAtom = environmentAtomList(

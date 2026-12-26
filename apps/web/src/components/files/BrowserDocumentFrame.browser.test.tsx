@@ -1,10 +1,11 @@
 import {
   FILE_PREVIEW_SCROLL_SCRIPT,
   HTML_RENDER_ESCAPE_SCRIPT,
+  HTML_RENDER_SELECTION_SCRIPT,
   injectHtmlRenderBootstrap,
   readFilePreviewScroll,
 } from "@t3tools/shared/htmlRender";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { createPortal } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -33,6 +34,7 @@ vi.mock(import("~/state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
   const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
   const keybindings = compileResolvedKeybindingsConfig([
+    { key: "ctrl+shift+u", command: "chat.citeSelection" },
     { key: "mod+shift+]", command: "thread.next" },
     { key: "mod+f", command: "preview.find", when: "previewFocus" },
     { key: "mod+f", command: "chat.find", when: "!previewFocus" },
@@ -47,6 +49,92 @@ const sizeChanged = (height: number) => ({
 });
 
 describe("HtmlRenderDocument", () => {
+  it("offers the same selection toolbar for preview text as for replies", async () => {
+    const html =
+      injectHtmlRenderBootstrap(`<!doctype html><html><body style="margin:0;height:1500px"><span style="position:absolute;top:276px">Revenue</span><script>
+      addEventListener("message", ({ data }) => {
+        const shortcuts = data.params?.shortcuts;
+        if (shortcuts) parent.postMessage({ canCite: shortcuts.some(({ key }) => key === "u") }, "*");
+      });
+    </script></body></html>`);
+    let canCite: boolean | undefined;
+    const listener = new AbortController();
+    using _listener = { [Symbol.dispose]: () => listener.abort() };
+    window.addEventListener("message", ({ data }) => (canCite = data?.canCite ?? canCite), {
+      signal: listener.signal,
+    });
+    const src = URL.createObjectURL(
+      new Blob([html, HTML_RENDER_SELECTION_SCRIPT], { type: "text/html" }),
+    );
+    using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
+    const onCite = vi.fn(() => true);
+    const onAskInSideChat = vi.fn(() => true);
+    await using screen = await render(
+      <div data-testid="scrollport" style={{ height: 300, overflowY: "auto" }}>
+        <div className="relative" style={{ height: 1500 }}>
+          <HtmlRenderDocument
+            src={src}
+            title="Chart"
+            className="block size-full"
+            onCite={onCite}
+            onAskInSideChat={onAskInSideChat}
+          />
+        </div>
+      </div>,
+    );
+    const revenue = page.frameLocator(screen.getByTitle("Chart")).getByText("Revenue");
+    await revenue.dblClick();
+    const cite = screen.getByRole("button", { name: "Cite selection in composer" });
+    // The page forwards the Cite shortcut only once it has heard of it, which can be after the menu shows.
+    const selectRevenue = async () => {
+      await vi.waitFor(() => expect(canCite).toBe(false));
+      await revenue.dblClick();
+      await expect.element(cite).toBeVisible();
+      await vi.waitFor(() => expect(canCite).toBe(true));
+    };
+    await expect.element(cite).toBeVisible();
+    const menu = screen.getByRole("toolbar", { name: "Selection actions" });
+    expect(menu.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      screen.getByTestId("scrollport").element().getBoundingClientRect().bottom,
+    );
+    await menu.getByRole("button", { name: "Ask in side chat" }).click();
+    expect(onAskInSideChat).toHaveBeenCalledWith("Revenue");
+    expect(onCite).not.toHaveBeenCalled();
+    await expect.element(menu).not.toBeInTheDocument();
+    await revenue.click();
+    await revenue.dblClick();
+    await expect.element(cite).toBeVisible();
+    await userEvent.keyboard("{Tab}");
+    await expect.element(cite).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(onCite).toHaveBeenCalledWith("Revenue");
+    await expect.element(cite).not.toBeInTheDocument();
+
+    await selectRevenue();
+    const chord = { modifiers: 10, key: "U", code: "KeyU", windowsVirtualKeyCode: 85 };
+    await cdp().send("Input.dispatchKeyEvent", { ...chord, type: "rawKeyDown" });
+    await expect.element(menu).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await cdp().send("Input.dispatchKeyEvent", { ...chord, type: "keyUp" });
+    expect(onCite).toHaveBeenCalledTimes(1);
+
+    await revenue.click();
+    await selectRevenue();
+    await cdp().send("Input.dispatchKeyEvent", { ...chord, type: "rawKeyDown" });
+    await expect.element(menu).toHaveFocus();
+    await cdp().send("Input.dispatchKeyEvent", { ...chord, type: "keyUp" });
+    await vi.waitFor(() => expect(onCite).toHaveBeenCalledTimes(2));
+    await expect.element(cite).not.toBeInTheDocument();
+
+    await selectRevenue();
+    await userEvent.keyboard("{Control>}{Shift>}{u>}");
+    await expect.element(menu).toHaveFocus();
+    await userEvent.keyboard("{/Shift}{/Control}");
+    expect(onCite).toHaveBeenCalledTimes(2);
+    await userEvent.keyboard("{/u}");
+    await vi.waitFor(() => expect(onCite).toHaveBeenCalledTimes(3));
+  });
+
   it("focuses the fullscreen document and closes on an unhandled Escape", async () => {
     const reported = vi.fn();
     const listener = new AbortController();
@@ -86,20 +174,29 @@ describe("HtmlRenderDocument", () => {
     await vi.waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
 
-  it("reports a fractional page height rounded up and ignores messages from other windows", async () => {
+  it("reports the rounded-up height at each frame width and ignores other windows", async () => {
     using pageUrl = (() => {
       const page = injectHtmlRenderBootstrap(
-        '<!doctype html><html style="height:600.4px"><body></body></html>',
+        '<!doctype html><html style="width:250px;height:600.4px"><body></body></html>',
       );
       const url = URL.createObjectURL(new Blob([page], { type: "text/html" }));
       return { url, [Symbol.dispose]: () => URL.revokeObjectURL(url) };
     })();
     const onContentHeight = vi.fn();
-    await using _screen = await render(
+    await using screen = await render(
       <HtmlRenderDocument src={pageUrl.url} title="Report" onContentHeight={onContentHeight} />,
     );
 
-    await vi.waitFor(() => expect(onContentHeight).toHaveBeenCalledWith(601));
+    const frame = screen.getByTitle("Report").element() as HTMLIFrameElement;
+    await vi.waitFor(() =>
+      expect(onContentHeight).toHaveBeenCalledWith(601, { width: frame.clientWidth, height: 601 }),
+    );
+
+    const nextWidth = frame.clientWidth + 100;
+    frame.style.width = `${nextWidth}px`;
+    await vi.waitFor(() =>
+      expect(onContentHeight).toHaveBeenCalledWith(601, { width: nextWidth, height: 601 }),
+    );
 
     // Listeners run in registration order, so once this one sees the message the frame's has too.
     const delivered = new Promise<void>((resolve) =>
@@ -107,7 +204,7 @@ describe("HtmlRenderDocument", () => {
     );
     window.postMessage(sizeChanged(999), "*");
     await delivered;
-    expect(onContentHeight).toHaveBeenCalledTimes(1);
+    expect(onContentHeight).toHaveBeenCalledTimes(2);
   });
 
   it("opens a clicked issue link beside the thread, as chat Markdown does", async () => {
@@ -134,54 +231,33 @@ describe("HtmlRenderDocument", () => {
     );
   });
 
-  it("cancels thread links so the report is not navigated away, and leaves mailto to the browser", async () => {
-    const html = injectHtmlRenderBootstrap(`<!doctype html><html><head><style>
-      a { position: fixed; left: 0; right: 0; height: 50vh; display: block; }
-      #thread { top: 0; } #mail { top: 50vh; }
-    </style></head><body>
-      <a id="thread" href="t3-thread://v2/environment-1/thread-1">Open owner</a>
-      <a id="mail" href="mailto:someone@example.com">Mail owner</a>
-    <script>
-      document.addEventListener("click", function(event) {
-        var link = event.target.closest("a");
-        parent.postMessage({ type: "link-click", id: link && link.id, defaultPrevented: event.defaultPrevented }, "*");
-      });
-      parent.postMessage({ type: "ready" }, "*");
-    </script></body></html>`);
+  it("cancels a clicked thread link so the frame does not navigate away from the report", async () => {
+    const html = injectHtmlRenderBootstrap(`<!doctype html><html><body>
+      <a href="t3-thread://v2/environment/thread">Open owner</a>
+      <script>
+        document.addEventListener("click", (event) => {
+          parent.postMessage({ linkClick: true, cancelled: event.defaultPrevented }, "*");
+        });
+      </script>
+    </body></html>`);
     const src = URL.createObjectURL(new Blob([html], { type: "text/html" }));
     using _url = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
-    const clicks: Array<{ id: string; defaultPrevented: boolean }> = [];
-    const messages = new AbortController();
-    using _messages = { [Symbol.dispose]: () => messages.abort() };
-    const ready = new Promise<void>((resolve) =>
-      window.addEventListener(
-        "message",
-        (event) => {
-          if (event.data?.type === "ready") resolve();
-          if (event.data?.type === "link-click") clicks.push(event.data);
-        },
-        { signal: messages.signal },
-      ),
+    const reported = vi.fn();
+    const listener = new AbortController();
+    using _listener = { [Symbol.dispose]: () => listener.abort() };
+    window.addEventListener(
+      "message",
+      (event) => {
+        if (event.data?.linkClick) reported(event.data.cancelled);
+      },
+      { signal: listener.signal },
     );
-    await using screen = await render(
-      <>
-        <style>{`iframe[title="Links"] { display: block; width: 400px; height: 200px; border: 0; }`}</style>
-        <HtmlRenderDocument src={src} title="Links" onContentHeight={() => {}} />
-      </>,
-    );
-    await ready;
+    await using screen = await render(<HtmlRenderDocument src={src} title="Report" />);
 
-    const frame = screen.getByTitle("Links");
-    for (const y of [50, 150]) {
-      await userEvent.click(frame, { position: { x: 200, y } });
-    }
+    await page.frameLocator(screen.getByTitle("Report")).getByRole("link").click();
 
-    await vi.waitFor(() =>
-      expect(clicks).toEqual([
-        { type: "link-click", id: "thread", defaultPrevented: true },
-        { type: "link-click", id: "mail", defaultPrevented: false },
-      ]),
-    );
+    await vi.waitFor(() => expect(reported).toHaveBeenCalled());
+    expect(reported).toHaveBeenCalledWith(true);
   });
 
   it("forwards Ctrl+Shift+] typed as } on a Japanese keyboard", async () => {

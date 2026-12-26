@@ -1,6 +1,7 @@
-// oxlint-disable effecttsgo/node-builtin-import -- lease wrappers do not require FileSystem/Path services; canonicalize synchronously via realpathSync.native
-import * as NodeFS from "node:fs";
+// oxlint-disable effecttsgo/node-builtin-import -- lease wrappers do not require FileSystem/Path services
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as Deferred from "effect/Deferred";
@@ -13,46 +14,62 @@ const EXCLUSIVE = Number.MAX_SAFE_INTEGER;
 
 // Resolve symlinks on the nearest existing ancestor so symlinked parents and
 // removed-then-recreated checkouts share one semaphore key across callers.
-const canonicalizeLeaseKey = (cwd: string, isWindows: boolean): string => {
-  const resolved = NodePath.resolve(cwd);
+const canonicalizeLeaseKey = async (cwd: string) => {
   let candidate = cwd;
   const missingSuffix: Array<string> = [];
-  const seen = new Set<string>();
-  let canonical = resolved;
+  let links = 0;
   while (true) {
     try {
-      canonical = NodePath.resolve(NodeFS.realpathSync.native(candidate), ...missingSuffix);
-      break;
+      const ancestor = await NodeFSP.realpath(candidate);
+      // After missing/.. the next component may be a symlink. Resolve it before any later "..".
+      const up = missingSuffix.indexOf("..");
+      const rest = up < 0 ? [] : missingSuffix.splice(up + 1);
+      const resolved = NodePath.resolve(ancestor, ...missingSuffix);
+      if (rest.length === 0) return resolved;
+      candidate = [resolved, ...rest].join(NodePath.sep);
+      missingSuffix.length = 0;
+      continue;
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
         break;
       }
-      try {
-        const linkPath = candidate.replace(/[/\\]+$/, "") || candidate;
-        if (NodeFS.lstatSync(linkPath).isSymbolicLink()) {
-          if (seen.has(linkPath)) break;
-          seen.add(linkPath);
-          candidate = NodePath.resolve(NodePath.dirname(linkPath), NodeFS.readlinkSync(linkPath));
-          continue;
-        }
-      } catch {
-        // Not a readable symlink; walk up to the nearest existing ancestor.
-      }
-      const parent = NodePath.dirname(candidate);
-      if (parent === candidate) break;
-      missingSuffix.unshift(NodePath.basename(candidate));
+    }
+    const linkPath = candidate.replace(NodePath.sep === "/" ? /\/+$/ : /[/\\]+$/, "");
+    const parent = NodePath.dirname(linkPath);
+    if (!linkPath || parent === linkPath) break;
+    const target = await NodeFSP.readlink(linkPath).catch(() => undefined);
+    if (target !== undefined) {
+      if (++links > 40) break;
+      // Let the filesystem follow symlinks before interpreting any ".." components.
+      candidate = NodePath.isAbsolute(target) ? target : `${parent}${NodePath.sep}${target}`;
+    } else {
+      missingSuffix.unshift(NodePath.basename(linkPath));
       candidate = parent;
     }
   }
-  return isWindows ? canonical.toLowerCase() : canonical;
+  return NodePath.resolve(cwd);
 };
+
+// Share only in-flight lookups so a later turn cannot race a checkout to the
+// same semaphore, and a subsequent operation can still observe a changed link.
+const pendingKeys = new Map<string, Promise<string>>();
+const leaseKey = (cwd: string) =>
+  Effect.promise(() => {
+    const pending = pendingKeys.get(cwd);
+    if (pending) return pending;
+    const key = canonicalizeLeaseKey(cwd).finally(() => pendingKeys.delete(cwd));
+    pendingKeys.set(cwd, key);
+    return key;
+  });
 
 const withCanonicalKey = <A, E, R>(
   cwd: string,
   run: (key: string) => Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
   HostProcess.isWindows.pipe(
-    Effect.flatMap((isWindows) => run(canonicalizeLeaseKey(cwd, isWindows))),
+    Effect.flatMap((isWindows) =>
+      leaseKey(cwd).pipe(Effect.flatMap((key) => run(isWindows ? key.toLowerCase() : key))),
+    ),
   );
 
 const makeKeyedLease = () => {
@@ -95,6 +112,26 @@ const withSharedWorkspaceLease = <A, E, R>(
   cwd: string,
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> => workspaceLease(cwd, 1, effect);
+
+// Aliases can name the same non-reentrant lease, and projects can list checkouts in opposite orders.
+export const withTurnStartLeases = <A, E, R>(
+  roots: ReadonlyArray<string>,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => {
+  if (roots.length === 1) return withTurnStartLease(roots[0]!, effect);
+  return Effect.forEach(roots, (root) => withCanonicalKey(root, Effect.succeed), {
+    concurrency: 8,
+  }).pipe(
+    Effect.flatMap((keys) =>
+      [...new Set(keys)]
+        .sort()
+        .reduceRight(
+          (next, key) => withSharedWorkspaceLease(key, turnStartLease(key, EXCLUSIVE, next)),
+          effect,
+        ),
+    ),
+  );
+};
 
 // Turn startup can recreate the checkout. Keep it apart from terminal startup
 // and local Git changes, but let it overlap publishing an already prepared branch.

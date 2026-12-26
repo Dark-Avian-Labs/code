@@ -1,4 +1,6 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import { VcsProcessSpawnError } from "@t3tools/contracts/vcs";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -11,7 +13,6 @@ import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { DEFAULT_SERVER_SETTINGS, VcsProcessSpawnError } from "@t3tools/contracts";
 import type {
   SourceControlCliDiscoverySpec,
   SourceControlManagedCliDiscoverySpec,
@@ -245,23 +246,6 @@ it.effect("reads the host of an SSH remote that leaves its user to ssh config", 
   }),
 );
 
-it.effect("prefers a recognized remote over an origin no integration claims", () =>
-  Effect.gen(function* () {
-    const registry = yield* makeRegistry({
-      remotes: [
-        { name: "github", url: "git@github.com:team/project.git" },
-        { name: "origin", url: "ssh://user@code.example.test/repos/project.git" },
-        { name: "remote1", url: "ssh://user@other.example.test/repos/project.git" },
-      ],
-    });
-
-    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
-
-    assert.strictEqual(handle.provider.kind, kind("github"));
-    assert.strictEqual(handle.context?.remoteName, "github");
-  }),
-);
-
 it.effect("falls back to a non-origin remote when origin is not configured", () =>
   Effect.gen(function* () {
     const registry = yield* makeRegistry({
@@ -317,7 +301,6 @@ const notFound = (command: string, cwd: string) =>
 const resolveUnknown = (
   registry: SourceControlProviderRegistry.SourceControlProviderRegistry["Service"],
   repository: string,
-  transport: "ssh" | "https" = "ssh",
 ) =>
   registry.resolveHandle({
     cwd: `/${repository}`,
@@ -328,10 +311,7 @@ const resolveUnknown = (
         baseUrl: "https://git.example.internal",
       },
       remoteName: "origin",
-      remoteUrl:
-        transport === "ssh"
-          ? `git@Git.Example.Internal:team/${repository}.git`
-          : `https://Git.Example.Internal/team/${repository}.git`,
+      remoteUrl: `git@Git.Example.Internal:team/${repository}.git`,
     },
   });
 
@@ -377,21 +357,12 @@ it.effect("asks once for every checkout of a server no integration claims", () =
       "gitlab-cli auth status --hostname git.example.internal",
     ]);
 
-    // An SSH host names no forge, so a sign-in may claim it at any time.
-    yield* TestClock.adjust("59 seconds");
-    yield* resolveUnknown(registry, "a");
-    assert.deepStrictEqual(asked, once);
-    yield* TestClock.adjust("1 second");
-    yield* resolveUnknown(registry, "a");
-    assert.deepStrictEqual(asked, [...once, ...once]);
-
-    asked.length = 0;
-    yield* resolveUnknown(registry, "a", "https");
     yield* TestClock.adjust("59 minutes");
-    yield* resolveUnknown(registry, "b", "https");
+    yield* resolveUnknown(registry, "a");
     assert.deepStrictEqual(asked, once);
+
     yield* TestClock.adjust("1 minute");
-    yield* resolveUnknown(registry, "a", "https");
+    yield* resolveUnknown(registry, "a");
     assert.deepStrictEqual(asked, [...once, ...once]);
   }).pipe(Effect.provideService(SpawnExecutableResolution, onPath)),
 );
@@ -463,19 +434,16 @@ it.effect("asks again once discovery finds a new sign-in, not on every discovery
         );
       },
     });
-    // Asked about before any discovery ran, as a project open before Settings is.
-    assert.strictEqual((yield* resolveUnknown(registry, "a")).provider.kind, "unknown");
-    signedIn = true;
     yield* registry.discover;
-    assert.strictEqual((yield* resolveUnknown(registry, "b")).provider.kind, "gitlab");
+    assert.strictEqual((yield* resolveUnknown(registry, "a")).provider.kind, "unknown");
+    yield* registry.discover;
+    assert.strictEqual((yield* resolveUnknown(registry, "b")).provider.kind, "unknown");
+    assert.strictEqual(refinements, 1);
+
+    signedIn = true;
     yield* registry.discover;
     assert.strictEqual((yield* resolveUnknown(registry, "c")).provider.kind, "gitlab");
     assert.strictEqual(refinements, 2);
-
-    signedIn = false;
-    yield* registry.discover;
-    assert.strictEqual((yield* resolveUnknown(registry, "d")).provider.kind, "unknown");
-    assert.strictEqual(refinements, 3);
   }).pipe(Effect.provideService(SpawnExecutableResolution, onPath)),
 );
 

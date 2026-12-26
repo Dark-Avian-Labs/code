@@ -1,15 +1,34 @@
+import { latestResultCompletedAt } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 import type {
+  DeleteThreadInput,
   PinThreadInput,
   ReorderActiveThreadInput,
   ReorderPinnedThreadInput,
   SetThreadAutoSettleInput,
+  SetThreadGroupInput,
   SnoozeThreadInput,
   UnsettleThreadInput,
   UpdateThreadMetadataInput,
 } from "../operations/commands.ts";
 import type { ThreadShellUpdate } from "./threadCommandQueue.ts";
+
+type Row = Parameters<ThreadShellUpdate>[0];
+const appliedRows = new WeakMap<object, { readonly source: Row; readonly row: Row }>();
+
+/**
+ * `apply(source)`, or the row it gave last time for the same `update` and `source`, so a change
+ * to one thread leaves the rows of the others waiting as they are. Held per update, not per row:
+ * the queue's readers can briefly see different updates for one row.
+ */
+export function applyOnce(update: object, source: Row, apply: (source: Row) => Row): Row {
+  const held = appliedRows.get(update);
+  if (held?.source === source) return held.row;
+  const row = apply(source);
+  appliedRows.set(update, { source, row });
+  return row;
+}
 
 /** What each thread command does to the thread's shell row, shown before the server answers. */
 
@@ -25,7 +44,8 @@ export const settle: ThreadShellUpdate = (thread, now, accepted) =>
         settledOverride: "settled",
         settledAt: thread.settledOverride === "settled" ? (thread.settledAt ?? now) : now,
         unsettledAt: thread.activeOrderKey == null ? thread.unsettledAt : null,
-        ...(thread.group == null ? { activeOrderKey: null, activeOrderAt: null } : {}),
+        activeOrderKey: null,
+        activeOrderAt: null,
         pinnedAt: null,
         pinOrderKey: null,
         snoozedAt: null,
@@ -38,7 +58,6 @@ export const unsettle =
     ...thread,
     settledOverride: input.reason === "user" ? "active" : null,
     settledAt: null,
-    ...(thread.settledOverride === "settled" ? { activeOrderKey: null, activeOrderAt: null } : {}),
     unsettledAt:
       thread.settledOverride === "active"
         ? (thread.unsettledAt ?? null)
@@ -84,13 +103,7 @@ export const pin =
     pinnedAt: thread.pinnedAt ?? now,
     pinOrderKey: thread.pinnedAt == null ? (input.orderKey ?? null) : thread.pinOrderKey,
     ...(thread.settledOverride === "settled"
-      ? {
-          settledOverride: "active" as const,
-          settledAt: null,
-          unsettledAt: now,
-          activeOrderKey: null,
-          activeOrderAt: null,
-        }
+      ? { settledOverride: "active" as const, settledAt: null, unsettledAt: now }
       : {}),
     snoozedUntil: null,
     snoozedAt: null,
@@ -114,3 +127,39 @@ export const reorderActive =
 export const setModelSelection =
   (input: Required<Pick<UpdateThreadMetadataInput, "modelSelection">>): ThreadShellUpdate =>
   (thread) => ({ ...thread, modelSelection: input.modelSelection });
+
+export const rename =
+  (input: Pick<UpdateThreadMetadataInput, "title">): ThreadShellUpdate =>
+  (thread) =>
+    input.title === undefined ? thread : { ...thread, title: input.title };
+
+// As the server does it: seen just before the latest result, and a snooze that is over ends,
+// or the row would say "Woke" again.
+export const markUnread: ThreadShellUpdate = (thread, now) => {
+  const resultAt = latestResultCompletedAt(thread);
+  return thread.lastVisitedAt === undefined || resultAt === null
+    ? thread
+    : {
+        ...thread,
+        lastVisitedAt: DateTime.subtract(resultAt, { milliseconds: 1 }),
+        ...(thread.snoozedUntil != null && DateTime.isLessThanOrEqualTo(thread.snoozedUntil, now)
+          ? { snoozedUntil: null, snoozedAt: null }
+          : {}),
+      };
+};
+
+export const setGroup =
+  (input: Pick<SetThreadGroupInput, "group">): ThreadShellUpdate =>
+  (thread) => ({ ...thread, group: input.group });
+
+// Lists leave archived rows out. Until accepted, a thread with tasks at work stays: the server
+// refuses it.
+export const archive: ThreadShellUpdate = (thread, now, accepted) =>
+  !accepted && (thread.runningSubagentCount ?? 0) > 0 ? thread : { ...thread, archivedAt: now };
+
+// Hides the row as an archive does: `deletedAt` would also close the open thread, before the
+// server can refuse. The server keeps a thread in use without an error when asked `onlyIfUnused`.
+export const remove =
+  (input: Pick<DeleteThreadInput, "onlyIfUnused">): ThreadShellUpdate =>
+  (thread, now) =>
+    input.onlyIfUnused === true ? thread : { ...thread, archivedAt: now };

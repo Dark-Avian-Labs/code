@@ -4,22 +4,21 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
-import { Command } from "effect/cli";
+import * as Command from "effect/cli/Command";
 import { vi } from "vite-plus/test";
 
 import type { McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
@@ -28,7 +27,6 @@ import {
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
 import {
-  latestRunError,
   launchModelSelection,
   readLatestMessages,
   resolveProject,
@@ -342,27 +340,40 @@ it.effect("send answers the question a thread waits on instead of queuing behind
       }),
     });
     const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
+    let requestIds = ["request-1"];
     let questions: ReadonlyArray<Record<string, unknown>> = [];
     const withSession = provideToolSession((tool, args) => {
       calls.push({ tool, args });
+      if (tool === "t3_thread_send") {
+        return Effect.succeed({
+          structuredContent: {
+            threadId,
+            messageId: "message-1",
+            runId,
+            status: "queued",
+            delivery: "queued",
+          },
+        });
+      }
       if (tool !== "t3_pending_request") return Effect.die(`unexpected ${tool} call`);
       const action = (args as { readonly action: string }).action;
       return Effect.succeed({
         structuredContent:
           action === "list"
-            ? { requestIds: ["request-1"] }
+            ? { requestIds }
             : action === "read"
               ? { requestId: "request-1", questions }
               : { sequence: 7 },
       });
     });
-    const send = (message: string) =>
+    const send = (message: string, ...flags: ReadonlyArray<string>) =>
       Command.runWith(threadCommand, { version: "0.0.0" })([
         "send",
         threadId,
         message,
         "--base-dir",
         baseDir,
+        ...flags,
       ]).pipe(withSession);
     const fixed = {
       id: "color",
@@ -375,6 +386,7 @@ it.effect("send answers the question a thread waits on instead of queuing behind
     for (const { question, message, answer } of [
       { question: { id: "color", options: [] }, message: " blue ", answer: " blue " },
       { question: fixed, message: "Blue", answer: "blue" },
+      { question: { ...fixed, allowCustomAnswer: true }, message: "Blue", answer: "blue" },
       // Provider values that differ only in whitespace stay distinct.
       { question: fixed, message: " blue ", answer: " blue " },
       { question: { ...fixed, multiSelect: true }, message: "blue", answer: ["blue"] },
@@ -427,6 +439,19 @@ it.effect("send answers the question a thread waits on instead of queuing behind
         requestId: "request-1",
       });
     }
+
+    // An answer would continue the session --fresh asks to leave.
+    questions = [{ id: "color", options: [] }];
+    const refused = yield* Effect.flip(send("blue", "--fresh"));
+    assert.match(refused.message, /waiting on a question.*--fresh/);
+    assert.deepStrictEqual(calls.at(-1)?.args, { action: "list", threadId });
+
+    requestIds = [];
+    yield* send("Start over", "--fresh");
+    assert.deepStrictEqual(calls.at(-1), {
+      tool: "t3_thread_send",
+      args: { threadId, message: "Start over", mode: "queue", freshContext: true },
+    });
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -531,62 +556,6 @@ it.effect("list resolves external tracked folders without overriding registered 
   ),
 );
 
-it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-  "list says it needs write access when the T3 home is read-only instead of failing on the database",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-readonly-" });
-      const stateDir = path.join(baseDir, "userdata");
-      const list = Command.runWith(threadCommand, { version: "0.0.0" })([
-        "list",
-        "--json",
-        "--base-dir",
-        baseDir,
-      ]);
-      yield* list.pipe(Effect.ignore);
-      yield* persistServerRuntimeState({
-        path: path.join(stateDir, "server-runtime.json"),
-        state: yield* makePersistedServerRuntimeState({
-          config: { host: "127.0.0.1", devUrl: undefined },
-          port: 3_773,
-        }),
-      });
-
-      // chmod 0500 still looks writable to root, which is how the Forgejo runner executes tests.
-      const error = yield* Effect.flip(
-        list.pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            access: (target, options) =>
-              options?.writable === true && String(target) === stateDir
-                ? PlatformError.systemError({
-                    _tag: "Unknown",
-                    module: "FileSystem",
-                    method: "access",
-                    pathOrDescriptor: String(target),
-                    description: "EROFS: read-only file system",
-                  })
-                : fs.access(target, options),
-          }),
-        ),
-      );
-
-      assert.strictEqual(error._tag, "ThreadStateNotWritableError");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          NetService.layer,
-          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
-        ),
-      ),
-    ),
-);
-
 it.effect(
   "start resolves project ids and registered aliases through absolute, relative, and home-relative paths",
   () =>
@@ -597,6 +566,7 @@ it.effect(
         .makeTempDirectoryScoped({ prefix: "t3-thread-project-path-" })
         .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
       const home = path.join(root, "home");
+      const homeId = ProjectId.make("00000000-0000-4000-8000-000000000001");
       const cwd = path.join(root, "current");
       const workspaceRoot = path.join(home, "My Project");
       const aliasRoot = path.join(home, "My Project Alias");
@@ -617,9 +587,9 @@ it.effect(
       );
       const projects = [
         { id: ProjectId.make("current-project"), title: "Current", workspaceRoot: cwd },
-        { id: ProjectId.make("home-project"), title: "Home", workspaceRoot: home },
-        { id: ProjectId.make("intended-project"), title: "Intended", workspaceRoot },
+        { id: homeId, title: "Home", workspaceRoot: home },
         { id: ProjectId.make("alias-project"), title: "Alias", workspaceRoot: aliasRoot },
+        { id: ProjectId.make("intended-project"), title: "Intended", workspaceRoot },
         { id: ProjectId.make("nested-project"), title: "Nested", workspaceRoot: nestedRoot },
         {
           id: ProjectId.make("absent-project"),
@@ -660,6 +630,7 @@ it.effect(
 
       for (const [identifier, expectedProjectId] of [
         ["intended-project", "intended-project"],
+        [`${homeId}\r`, homeId],
         ["~/literal-id", "~/literal-id"],
         [workspaceRoot, "intended-project"],
         [path.relative(cwd, workspaceRoot), "intended-project"],
@@ -671,10 +642,11 @@ it.effect(
         [path.join(aliasRoot, "absent"), "absent-project"],
         [path.join(workspaceRoot, "absent", "plan.ts"), "physical-absent-project"],
         [path.join(cwd, "outside", "absent", "new.ts"), "outside-absent-project"],
+        [path.join(cwd, "models"), "intended-project"],
         [path.join(cwd, "models", "new.ts"), "intended-project"],
         [".", "current-project"],
         ["~/My Project", "intended-project"],
-        ["~", "home-project"],
+        ["~", homeId],
         ["~/My Project/nested", "nested-project"],
         ["~/My Project/missing", "intended-project"],
       ] as const) {
@@ -780,7 +752,6 @@ const laterRunReads = (
   items: ReadonlyArray<{ readonly runId: RunId; readonly type: string }>,
 ) => [
   {
-    thread: { threadId, itemCount: items.length },
     recentRuns: [
       { runId, ordinal: 1 },
       { runId: laterRun, ordinal: 2 },
@@ -835,7 +806,6 @@ it.effect(
       const ownOnly = { recentRuns: [{ runId, ordinal: 1, status: "completed" }] };
       const withWake = (status: string) => [
         {
-          thread: { threadId, itemCount: 0 },
           recentRuns: [
             { runId, ordinal: 1, status: "completed" },
             { runId: wakeRun, ordinal: 2, status },
@@ -917,6 +887,75 @@ it.effect("start sends each --option as a typed model option", () =>
   }),
 );
 
+it.effect("start --local asks for the project folder and rejects worktree flags", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-start-local-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const projectId = ProjectId.make("sample");
+    const strategies: Array<unknown> = [];
+    const start = (...flags: ReadonlyArray<string>) =>
+      Command.runWith(threadCommand, { version: "0.0.0" })([
+        "start",
+        projectId,
+        "Fix it",
+        ...flags,
+        "--base-dir",
+        baseDir,
+      ]).pipe(
+        provideToolSession((tool, args) => {
+          if (tool === "t3_project_list") {
+            return Effect.succeed({
+              structuredContent: {
+                projects: [{ id: projectId, title: "Sample", workspaceRoot: baseDir }],
+                nextCursor: null,
+              },
+            });
+          }
+          if (tool !== "t3_thread_launch") return Effect.die(`unexpected ${tool} call`);
+          strategies.push(args.workspaceStrategy);
+          return Effect.succeed({ structuredContent: { threadId, projectId, runId } });
+        }),
+      );
+
+    yield* start();
+    yield* start("--local");
+    yield* start("--worktree", "main", "--branch", "fix");
+    const launched = [
+      undefined,
+      { type: "root" },
+      { type: "worktree", baseRef: "main", branch: "fix" },
+    ];
+    assert.deepStrictEqual(strategies, launched);
+
+    for (const flags of [
+      ["--worktree", "main"],
+      ["--branch", "fix"],
+    ]) {
+      const error = yield* Effect.flip(start("--local", ...flags));
+      assert.strictEqual(error.message, "--local can't be combined with --worktree or --branch.");
+    }
+    assert.deepStrictEqual(strategies, launched);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
 it.effect("configure sets the model, then prints what the thread now uses", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -973,6 +1012,48 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
       { threadId },
     ]);
     assert.strictEqual((yield* TestConsole.logLines).at(-1), "codex/gpt-5.5  reasoningEffort=high");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
+it.effect("settle and unsettle organize the named thread and report its new state", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-settle-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const calls: Array<unknown> = [];
+    const run = Command.runWith(threadCommand, { version: "0.0.0" });
+    const toolSession = provideToolSession((tool, args) => {
+      if (tool !== "t3_thread_organize") return Effect.die(`unexpected ${tool} call`);
+      calls.push(args);
+      return Effect.succeed({ structuredContent: { sequence: calls.length } });
+    });
+    yield* run(["settle", threadId, "--base-dir", baseDir]).pipe(toolSession);
+    yield* run(["unsettle", threadId, "--json", "--base-dir", baseDir]).pipe(toolSession);
+    assert.deepStrictEqual(calls, [
+      { threadId, action: "settle" },
+      { threadId, action: "unsettle" },
+    ]);
+    assert.deepStrictEqual((yield* TestConsole.logLines).slice(-2), [
+      "Settled.",
+      JSON.stringify({ threadId, settled: false }),
+    ]);
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -1075,67 +1156,6 @@ it.effect("show reads the end of a long thread, not its whole history", () =>
   }),
 );
 
-/** Serves activity pages the way the server does, one item a minute. */
-const activityTools = (types: ReadonlyArray<{ readonly runId: RunId; readonly type: string }>) => {
-  const at = (position: number) =>
-    DateTime.formatIso(DateTime.makeUnsafe(Date.UTC(2026, 0, 1) + position * 60_000));
-  const items = types.map((item, position) => ({
-    ...item,
-    position,
-    itemId: `item-${position}`,
-    text: item.type,
-    textTruncated: false,
-    updatedAt: at(position),
-  }));
-  const failedRun = { runId, ordinal: 2, status: "failed", requestedAt: at(items.length - 5) };
-  let reads = 0;
-  const call = ((_tool: string, input: unknown) => {
-    reads++;
-    const { afterPosition = items.length - 2, limit } = input as {
-      readonly afterPosition?: number;
-      readonly limit: number;
-    };
-    const page = items.slice(afterPosition + 1, afterPosition + 1 + limit);
-    return Effect.succeed({
-      thread: { threadId, itemCount: items.length },
-      recentRuns: [failedRun],
-      items: page,
-      nextPosition: page.at(-1)?.position ?? null,
-      hasMore: (page.at(-1)?.position ?? items.length) < items.length - 1,
-    });
-  }) as ThreadTools["call"];
-  return { tools: { call } satisfies ThreadTools, reads: () => reads };
-};
-
-it.effect("a failed run's error is read from the end of a long thread", () =>
-  Effect.gen(function* () {
-    const earlier = RunId.make("run-0");
-    const history = Array.from({ length: 20_000 }, () => ({ runId: earlier, type: "tool_call" }));
-    const thread = {
-      threadId,
-      status: "failed",
-      latestRunId: runId,
-    } as const;
-
-    const failed = activityTools([
-      ...history,
-      { runId, type: "tool_call" },
-      { runId, type: "error" },
-      ...Array.from({ length: 3 }, () => ({ runId, type: "tool_call" })),
-    ]);
-    assert.strictEqual(yield* latestRunError(failed.tools, thread), "error");
-    assert.isAtMost(failed.reads(), 2);
-
-    // A run without an error item stops at the run's start, not the thread's.
-    const silent = activityTools([
-      ...history,
-      ...Array.from({ length: 5 }, () => ({ runId, type: "tool_call" })),
-    ]);
-    assert.isNull(yield* latestRunError(silent.tools, thread));
-    assert.isAtMost(silent.reads(), 2);
-  }),
-);
-
 it.effect("show widens back to the first item when the thread has fewer messages", () =>
   Effect.gen(function* () {
     const { tools, latest } = timelineTools([
@@ -1235,6 +1255,16 @@ it.live("resolves a path inside a git worktree of the project's repository to th
     assert.strictEqual(aliased._tag, "ThreadUsageError");
     assert.include(aliased.message, "sample (project-sample)");
     assert.include(aliased.message, "sample-alias (project-alias)");
+
+    const otherRoot = path.join(root, "other-alias");
+    yield* Effect.promise(() => NodeFSP.symlink(repo, otherRoot, "junction"));
+    const other = project("project-other", otherRoot);
+    for (const file of ["pkg/index.ts", "pkg/new.ts"]) {
+      const error = yield* Effect.flip(resolveFrom([alias, other], repo, file));
+      assert.strictEqual(error._tag, "ThreadUsageError");
+      assert.include(error.message, "sample-alias (project-alias)");
+      assert.include(error.message, "other-alias (project-other)");
+    }
 
     // A moved checkout stays listed as prunable, even once its old path exists again.
     yield* fileSystem.rename(feature, path.join(root, "moved-feature"));

@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { SecretProviderId } from "@t3tools/contracts";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -48,7 +48,6 @@ describe("mergeProviderInstanceEnvironment", () => {
           CLAUDE_CONFIG_DIR: path.join("/home/ada", tail),
           GROK_HOME: path.join("/home/ada", tail),
           CUSTOM_VALUE: value,
-          ELECTRON_RUN_AS_NODE: undefined,
         });
         expect(baseEnv).toEqual({
           CODEX_HOME: "~/.inherited-codex",
@@ -85,7 +84,6 @@ describe("mergeProviderInstanceEnvironment", () => {
           OPENROUTER_API_KEY: "sk-or-test",
           ANTHROPIC_API_KEY: "",
           PATH: "/bin",
-          ELECTRON_RUN_AS_NODE: undefined,
         });
       }),
   );
@@ -110,9 +108,9 @@ describe("mergeProviderInstanceEnvironment", () => {
     ({ environment, libraryPath, keptLibraryPath }) =>
       Effect.gen(function* () {
         const merged = yield* mergeProviderInstanceEnvironment(environment, {
-          APPIMAGE: "/home/ada/T3-Code.AppImage",
+          APPIMAGE: "/home/ada/DAL-Code.AppImage",
           APPDIR: appDir,
-          ARGV0: "/home/ada/T3-Code.AppImage",
+          ARGV0: "/home/ada/DAL-Code.AppImage",
           OWD: "/home/ada",
           PATH: `${appDir}:${appDir}/usr/sbin::/usr/bin`,
           LD_LIBRARY_PATH: libraryPath,
@@ -124,44 +122,17 @@ describe("mergeProviderInstanceEnvironment", () => {
           PATH: ":/usr/bin",
           LD_LIBRARY_PATH: keptLibraryPath,
           XDG_DATA_DIRS: "/usr/share",
-          ELECTRON_RUN_AS_NODE: undefined,
           ...(environment ? { CUSTOM_VALUE: "set" } : {}),
         });
       }),
   );
 
-  it.live(
-    "drops the desktop's ELECTRON_RUN_AS_NODE from a spawn that extends the server's environment",
-    () =>
-      Effect.gen(function* () {
-        yield* Effect.acquireRelease(
-          Effect.sync(() => replaceServerEnv({ ELECTRON_RUN_AS_NODE: "1" })),
-          (previous) => Effect.sync(() => replaceServerEnv(previous)),
-        );
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const seen = yield* spawner.string(
-          ChildProcess.make(
-            process.execPath,
-            ["-e", "process.stdout.write(process.env.ELECTRON_RUN_AS_NODE ?? 'unset')"],
-            {
-              env: yield* mergeProviderInstanceEnvironment(undefined, {
-                ELECTRON_RUN_AS_NODE: "1",
-                T3_KEPT: "kept",
-              }),
-              extendEnv: true,
-            },
-          ),
-        );
-        expect(seen).toBe("unset");
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
   it.live("keeps the AppImage runtime out of a spawn that extends the server's environment", () =>
     Effect.gen(function* () {
       const runtime = {
-        APPIMAGE: "/home/ada/T3-Code.AppImage",
+        APPIMAGE: "/home/ada/DAL-Code.AppImage",
         APPDIR: appDir,
-        ARGV0: "/home/ada/T3-Code.AppImage",
+        ARGV0: "/home/ada/DAL-Code.AppImage",
         OWD: "/home/ada",
         LD_LIBRARY_PATH: `${appDir}/usr/lib`,
       };
@@ -202,18 +173,13 @@ describe("mergeProviderInstanceEnvironment", () => {
           Effect.provideService(HostProcess.Platform, "win32"),
           Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
         ),
-      ).toEqual({ CODEX_HOME: "/home/ada/corp", ELECTRON_RUN_AS_NODE: undefined });
+      ).toEqual({ CODEX_HOME: "/home/ada/corp" });
       // Upper case sorts first, so it also wins where a spawn merges the parent environment back.
-      expect(yield* merge("win32")).toEqual({
-        HTTPS_PROXY: "http://gateway",
-        PATH: "/bin",
-        ELECTRON_RUN_AS_NODE: undefined,
-      });
+      expect(yield* merge("win32")).toEqual({ HTTPS_PROXY: "http://gateway", PATH: "/bin" });
       expect(yield* merge("linux")).toEqual({
         HTTPS_PROXY: "http://mine",
         Https_Proxy: "http://gateway",
         PATH: "/bin",
-        ELECTRON_RUN_AS_NODE: undefined,
       });
     }),
   );

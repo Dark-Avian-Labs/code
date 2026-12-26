@@ -1,5 +1,4 @@
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
-import { subagentCardPreview } from "@t3tools/client-runtime/state/subagent-display";
 import type { RuntimeSubagent } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   isSubagentShellActive,
@@ -9,15 +8,14 @@ import {
   type SubagentShellTimingSource,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
+import type { NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
-  type NodeId,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 export type PanelSubagentStopTarget = OverviewSubagentStopTarget;
@@ -194,24 +192,6 @@ export function deriveProactiveSubagentsKey(input: {
     key: keys.size === 0 ? null : [...keys].sort().join(","),
     activeKey: activeIds.size === 0 ? null : [...activeIds].sort().join(","),
   };
-}
-
-function withoutModelNotice(text: string | null | undefined): string | null | undefined {
-  if (!text) return text;
-  const cleaned = text
-    .replace(/^Requested model [^;\n]+;\s*the provider reported running [^.\n]+\.\s*/i, "")
-    .trim();
-  return cleaned.length > 0 ? cleaned : text;
-}
-
-export function subagentRowPreview(
-  subagent: Parameters<typeof subagentCardPreview>[0],
-): string | null {
-  return subagentCardPreview({
-    status: subagent.status,
-    result: withoutModelNotice(subagent.result),
-    progress: withoutModelNotice(subagent.progress),
-  });
 }
 
 function subagentChildKey(

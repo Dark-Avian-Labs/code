@@ -77,7 +77,7 @@
       Push $R2
       StrCpy $R2 0
       ${If} ${isUpdated}
-        ${StdUtils.TestParameter} $R1 "t3-direct-spawn"
+        !insertmacro TestCommandLineParameter $R1 "t3-direct-spawn"
         ${If} $R1 == "true"
           System::Call 'advapi32::OpenProcessToken(p -1, i 0x0008, *p .R0) i .R1'
           ${If} $R1 <> 0

@@ -3,7 +3,7 @@ import {
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopBridge,
   type DesktopEnvironmentBootstrap,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/ipc";
 
 const DESKTOP_LOCAL_CONNECTION_ID_PREFIX = "local:";
 
@@ -24,10 +24,6 @@ export function desktopLocalBackendId(target: ConnectionTarget): string | null {
   return isDesktopLocalConnectionTarget(target)
     ? target.connectionId.slice(DESKTOP_LOCAL_CONNECTION_ID_PREFIX.length)
     : null;
-}
-
-export function isDesktopWslTarget(target: ConnectionTarget | undefined): boolean {
-  return target !== undefined && (desktopLocalBackendId(target)?.startsWith("wsl:") ?? false);
 }
 
 export type DesktopBootstrapsRead =

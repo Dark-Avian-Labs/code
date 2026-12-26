@@ -2,13 +2,15 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { useRunningAppVersion } from "../../state/desktopUpdate";
 import { InlineButton } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-export function AboutVersionTitle({ version }: { readonly version: string }) {
+export function AboutVersionTitle() {
   const gt = useGT();
   const messages = useMessages();
+  const version = useRunningAppVersion();
   const { copyToClipboard } = useCopyToClipboard<void>({
     target: {
       target: "version",

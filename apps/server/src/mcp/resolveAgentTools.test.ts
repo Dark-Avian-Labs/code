@@ -1,10 +1,7 @@
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProjectId,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -104,15 +101,5 @@ describe("resolveAgentTools", () => {
     expect(["figma", "docs", "tracker"].filter((name) => isAgentMcpServerOff(off, name))).toEqual([
       "figma",
     ]);
-  });
-
-  it("sends an off skill in both Unicode forms, since agents match names literally", () => {
-    const composed = "caf\u00e9";
-    const decomposed = "cafe\u0301";
-    const off = { ...settings, disabledSkills: ["grill-me", composed] };
-    expect(resolveAgentTools(off, null).disabledSkills).toEqual(
-      ["grill-me", composed, decomposed].toSorted(),
-    );
-    expect(resolveAgentTools(settings, null).disabledSkills).toEqual(["grill-me"]);
   });
 });

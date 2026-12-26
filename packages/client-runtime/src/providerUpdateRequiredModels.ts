@@ -1,4 +1,6 @@
-import { PROVIDER_DISPLAY_NAMES, type ServerProvider } from "@t3tools/contracts";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { foldSearchText } from "@t3tools/shared/path";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { mSource, msg, select, part } from "gt-i18n";
 import { formatConjunctionList } from "./listFormat.ts";
@@ -21,12 +23,12 @@ type UpdateRequiredProvider = Pick<
 >;
 
 function matchingUpdateRequiredModels(provider: UpdateRequiredProvider, searchQuery: string) {
-  const query = searchQuery.trim().toLocaleLowerCase();
+  const query = foldSearchText(searchQuery.trim());
   return (provider.updateRequiredModels ?? []).filter(
     (model) =>
       query.length === 0 ||
-      model.name.toLocaleLowerCase().includes(query) ||
-      model.slug.toLocaleLowerCase().includes(query),
+      foldSearchText(model.name).includes(query) ||
+      foldSearchText(model.slug).includes(query),
   );
 }
 
@@ -112,33 +114,4 @@ export function formatProviderUpdateRequiredNotice(
       },
     )}`,
   );
-}
-
-/**
- * Shows each notice once however many instances raise it. If any of them is badged, it names all
- * of them so the reader can tell which instances need the update.
- */
-export function groupUpdateRequiredNotices<
-  T extends { readonly notice: string; readonly instanceName: string; readonly badged: boolean },
->(notices: ReadonlyArray<T>, resolve: M = mSource, locale = "en") {
-  const groups = new Map<string, T[]>();
-  for (const entry of notices) {
-    const group = groups.get(entry.notice);
-    if (group) group.push(entry);
-    else groups.set(entry.notice, [entry]);
-  }
-  return Array.from(groups, ([notice, entries]) => ({
-    text: entries.some((entry) => entry.badged)
-      ? resolve(
-          msg`${{
-            instances: formatConjunctionList(
-              entries.map((entry) => entry.instanceName),
-              locale,
-              resolve,
-            ),
-          }}: ${{ notice }}`,
-        )
-      : notice,
-    entries,
-  }));
 }

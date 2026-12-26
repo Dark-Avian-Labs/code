@@ -1,8 +1,5 @@
-import type {
-  ClientConnectionMethod,
-  EnvironmentAuthInvalidError,
-  EnvironmentId,
-} from "@t3tools/contracts";
+import type { ClientConnectionMethod, EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentAuthInvalidError } from "@t3tools/contracts/environmentHttp";
 import type { RelayProtectedError } from "@t3tools/contracts/relay";
 import type { ManagedRelayClientError } from "../relay/managedRelay.ts";
 import { msg } from "gt-i18n";
@@ -34,27 +31,6 @@ export function credentialMissingError(connectionId: string): ConnectionBlockedE
     reason: "authentication",
     ...translatableDetail(msg`Connection credential ${{ connectionId }} is unavailable.`),
     hop: "device",
-  });
-}
-
-/**
- * The browser or OS lost this device's key, so the host would refuse the saved credential. It is
- * reported as that refusal, which marks the route refused and asks the user to pair again.
- */
-export function dpopKeyChangedError(options?: {
-  readonly traceId?: string | undefined;
-}): ConnectionBlockedError {
-  return new ConnectionBlockedError({
-    reason: "authentication",
-    ...translatableDetail(
-      msg(
-        "This device's security key changed since it was paired, so its saved sign-in no longer works. Pair it again with a new pairing link from the environment.",
-      ),
-    ),
-    ...(options?.traceId === undefined ? {} : { traceId: options.traceId }),
-    hop: "server",
-    via: "direct",
-    failureCause: "dpop_proof_rejected",
   });
 }
 
@@ -386,6 +362,8 @@ export function mapRemoteEnvironmentError(
         traceId: error.traceId,
         hop: "server",
         via,
+        failureCause: "server_error",
+        httpStatus: 500,
       });
     case "RemoteEnvironmentAuthInvalidJsonError":
     case "RemoteEnvironmentAuthUndeclaredStatusError":
@@ -408,14 +386,6 @@ export function mapRemoteDpopEnvironmentError(
   connectionMethod: "relay" | "direct" = "relay",
 ): ConnectionAttemptError {
   if (error._tag === "EnvironmentAuthInvalidError") {
-    // A direct route's saved token is bound to the key this device had when it paired.
-    if (
-      error.reason === "invalid_credential" &&
-      connectionMethod === "direct" &&
-      error.dpopFailureReason === "key_mismatch"
-    ) {
-      return dpopKeyChangedError({ traceId: error.traceId });
-    }
     return mapEnvironmentAuthInvalidError(error, connectionMethod, true);
   }
   return mapRemoteEnvironmentError(error, connectionMethod);

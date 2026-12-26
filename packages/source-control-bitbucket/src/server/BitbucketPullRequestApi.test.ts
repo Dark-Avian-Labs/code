@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 
 import * as BitbucketApi from "./BitbucketApi.ts";
 import * as BitbucketPullRequestApi from "./BitbucketPullRequestApi.ts";
+import { make as makeProvider } from "./BitbucketPullRequestProvider.ts";
 
 const mockedRequest = vi.fn<BitbucketApi.BitbucketApi["Service"]["request"]>();
 
@@ -136,23 +137,47 @@ layer("BitbucketPullRequestApi.layer", (it) => {
     }),
   );
 
-  it.effect("narrows by author and draft state in the same query", () =>
-    Effect.gen(function* () {
-      mockedRequest.mockReturnValueOnce(Effect.succeed(response(page(0, 1))));
-      const api = yield* BitbucketPullRequestApi.BitbucketPullRequestApi;
+  it.effect.each([
+    {
+      involvement: "authored",
+      author: undefined,
+      filter: 'author.account_id = "acc-1" AND draft = false',
+    },
+    {
+      involvement: "reviewing",
+      author: "ana",
+      filter: 'reviewers.uuid = "{u-1}" AND draft = false',
+    },
+    { involvement: "all", author: "@me", filter: 'author.account_id = "acc-1" AND draft = false' },
+    {
+      involvement: "all",
+      author: "Bilal",
+      filter: 'author.account_id = "acc-1" AND draft = false',
+    },
+    { involvement: "all", author: "ana", filter: "draft = false" },
+  ] as const)(
+    "filters $involvement PRs by $author and draft state",
+    ({ involvement, author, filter }) =>
+      Effect.gen(function* () {
+        const account = involvement === "reviewing" ? { uuid: "{u-1}" } : { account_id: "acc-1" };
+        mockedRequest.mockImplementation(({ url }) =>
+          Effect.succeed(response(url === "/user" ? JSON.stringify(account) : page(0, 1))),
+        );
+        const provider = yield* makeProvider;
 
-      yield* api.listPullRequests({
-        repository: "acme/web",
-        state: "open",
-        limit: 50,
-        author: 'ana"',
-        draft: false,
-      });
+        yield* provider.listChangeRequests({
+          cwd: "/repo",
+          repository: "acme/web",
+          host: "bitbucket.org",
+          state: "open",
+          limit: 50,
+          involvement,
+          viewer: "bilal",
+          filters: { draft: "hide", ...(author === undefined ? {} : { author }) },
+        });
 
-      expect(filterOfCall(0)).toBe(
-        '(author.nickname = "ana\\"" OR author.display_name = "ana\\"") AND draft = false',
-      );
-    }),
+        expect(filterOfCall(mockedRequest.mock.calls.length - 1)).toBe(filter);
+      }),
   );
 
   it.effect("refuses a commit that is not a sha rather than reading it into a URL", () =>
@@ -251,25 +276,6 @@ layer("BitbucketPullRequestApi.layer", (it) => {
 
       expect(commits.map((commit) => commit.oid)).toEqual(["aaa", "bbb", "ccc", "ddd"]);
       expect(callAt(1).url).toBe(next);
-    }),
-  );
-
-  it.effect.each([
-    ["ready", false],
-    ["draft", true],
-  ] as const)("%s sets the pull request's draft flag in place", ([action, draft]) =>
-    Effect.gen(function* () {
-      mockedRequest.mockReturnValue(Effect.succeed(response(pullRequestJson({ draft }))));
-      const api = yield* BitbucketPullRequestApi.BitbucketPullRequestApi;
-
-      yield* api.runAction({ repository: "acme/web", number: 7, action });
-
-      expect(mockedRequest).toHaveBeenCalledTimes(1);
-      expect(callAt(0)).toMatchObject({
-        method: "PUT",
-        url: "/repositories/acme/web/pullrequests/7",
-        body: JSON.stringify({ draft }),
-      });
     }),
   );
 

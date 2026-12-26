@@ -1,9 +1,8 @@
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  ProviderDriverKind,
-  type ProviderInstanceId,
   type ServerProvider,
   ServerProvider as ServerProviderSchema,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -11,9 +10,6 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
-import { antigravityModelSupportsAudioInput } from "./acp/AntigravityConfig.ts";
-
-const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
 
 const decodeProviderStatusCache = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ServerProviderSchema),
@@ -36,6 +32,7 @@ const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "claudeAgent",
   "cursor",
   "opencode",
+  "githubCopilot",
   "antigravity",
   "fx",
   "kiro",
@@ -82,17 +79,7 @@ export const hydrateCachedProvider = (input: {
   }
 
   const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
-  const cachedModels =
-    input.cachedProvider.driver === ANTIGRAVITY_DRIVER
-      ? input.cachedProvider.models.map((model) => {
-          if (model.supportsAudioInput !== true || antigravityModelSupportsAudioInput(model.slug)) {
-            return model;
-          }
-          const { supportsAudioInput: _unsupported, ...rest } = model;
-          return rest;
-        })
-      : input.cachedProvider.models;
-  const models = mergeProviderModels(input.fallbackProvider.models, cachedModels);
+  const models = mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models);
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
     models: input.fallbackProvider.auth.subscriptionSharing
@@ -107,6 +94,9 @@ export const hydrateCachedProvider = (input: {
     checkedAt: input.cachedProvider.checkedAt,
     slashCommands: input.cachedProvider.slashCommands,
     skills: input.cachedProvider.skills,
+    // Not from a probe of this run. An older build can have saved it without an endpoint marker,
+    // so analytics does not trust its model names. The first probe replaces it.
+    modelsIncomplete: true,
   };
 
   return input.cachedProvider.message

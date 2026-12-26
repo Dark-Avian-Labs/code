@@ -1,10 +1,7 @@
-import {
-  ContextHandoffId,
-  ProviderInstanceId,
-  RunId,
-  type OrchestrationV2ThreadProjection,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { RunId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 import {
   resolveModelSwitchChange,
@@ -27,8 +24,6 @@ const run = (
 });
 
 const projection = {
-  thread: { id: "source-thread" },
-  contextTransfers: [],
   runs: [
     {
       ...run("source", 1, from, "source"),
@@ -96,92 +91,6 @@ describe("pending context handoff", () => {
     expect(resolvePendingHandoff(started, { instanceId: from, model: "source" }, [])?.from).toEqual(
       [{ instanceId: to, model: "first" }],
     );
-  });
-
-  it("distinguishes a held fresh run from one that will run before the next send", () => {
-    const source = projection.runs[0]!;
-    const fresh = {
-      ...source,
-      ...run("fresh", 2, to, "fresh"),
-      freshContext: true,
-      status: "queued" as const,
-      startedAt: null,
-    };
-    const selection = { instanceId: to, model: "next" };
-    const preview = (...runs: typeof projection.runs) =>
-      resolvePendingHandoff({ ...projection, runs }, selection, []);
-    expect(preview(source, fresh)?.from).toEqual([source.modelSelection]);
-    expect(preview({ ...source, status: "running" }, fresh)).toBeNull();
-    expect(
-      preview(
-        source,
-        { ...fresh, status: "starting" },
-        {
-          ...fresh,
-          ...run("followup", 3, from, "source"),
-          freshContext: false,
-        },
-      ),
-    ).toBeNull();
-    const interrupted = { ...fresh, status: "interrupted" as const };
-    expect(preview(source, interrupted)).toBeNull();
-    expect(
-      resolvePendingHandoff(
-        {
-          ...projection,
-          runs: [source, interrupted],
-          messages: [{ runId: fresh.id, scheduledTaskId: "task" } as never],
-        },
-        selection,
-        [],
-      )?.from,
-    ).toEqual([source.modelSelection]);
-  });
-
-  it("compares with the latest started run when an older run's update arrives last", () => {
-    // A windowed snapshot can omit an older run; a later update for it (a delegated task
-    // finishing) is appended after the run that already took the handoff.
-    const handedOff = {
-      ...projection,
-      runs: [
-        {
-          ...projection.runs[0]!,
-          ...run("target", 2, to, "destination"),
-          status: "running" as const,
-          contextHandoffId: ContextHandoffId.make("handoff"),
-        },
-        projection.runs[0]!,
-      ],
-    };
-
-    expect(
-      resolvePendingHandoff(handedOff, { instanceId: to, model: "destination" }, []),
-    ).toBeNull();
-  });
-
-  it("previews a merged-back fork before the next turn consumes it", () => {
-    const merged = {
-      ...projection,
-      contextTransfers: [
-        {
-          type: "merge_back",
-          status: "pending",
-          sourceThreadId: "fork",
-          targetThreadId: "source-thread",
-          sourceProviderInstanceId: from,
-        },
-      ],
-    } as unknown as OrchestrationV2ThreadProjection;
-    const selection = { instanceId: from, model: "source" };
-    expect(resolvePendingHandoff(merged, selection, [])?.to).toEqual(selection);
-    const consumed = {
-      ...merged,
-      contextTransfers: merged.contextTransfers.map((transfer) => ({
-        ...transfer,
-        status: "consumed",
-      })),
-    } as unknown as OrchestrationV2ThreadProjection;
-    expect(resolvePendingHandoff(consumed, selection, [])).toBeNull();
   });
 });
 

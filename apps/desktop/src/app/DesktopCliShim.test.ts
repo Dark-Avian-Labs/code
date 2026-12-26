@@ -4,8 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { type CliShimTarget, renderCliShim } from "./DesktopCliShim.ts";
 
@@ -33,14 +33,8 @@ const writeShim = (root: string, target: CliShimTarget) => {
   return shim;
 };
 
-const run = (
-  shim: string,
-  args: ReadonlyArray<string>,
-  env: NodeJS.ProcessEnv = {},
-  cwd?: string,
-) =>
+const run = (shim: string, args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
   NodeChildProcess.spawnSync(shim, args, {
-    cwd,
     encoding: "utf8",
     env: { PATH: process.env.PATH, ...env },
   });
@@ -80,7 +74,7 @@ const isAlive = (pid: number) => {
   } catch {
     return false;
   }
-  // kill(0) still succeeds for a zombie until the parent reaps it.
+  // kill(0) still succeeds for an unreaped Linux zombie until PID 1 reaps it.
   if (HostProcess.Platform.defaultValue() !== "linux") return true;
   try {
     const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -106,48 +100,6 @@ describe("renderCliShim", () => {
     expect(result.stdout).toContain(`appimage=${appImage}`);
     const closedStdin = NodeChildProcess.spawnSync("sh", ["-c", '"$0" --version <&-', shim]);
     expect(closedStdin.status).toBe(3);
-  });
-
-  it("runs fallback extraction when the scratch directory cannot be locked", () => {
-    const { root, shim } = fakeAppImage(false);
-    const tools = NodePath.join(root, "tools");
-    writeExecutable(NodePath.join(tools, "flock"), "#!/bin/sh\nexit 1\n");
-
-    const result = run(shim, ["--version"], { PATH: `${tools}:${process.env.PATH ?? ""}` });
-
-    expect(result.status).toBe(3);
-    expect(result.stdout).toContain("squashfs-root/resources/app.asar/apps/server/dist/bin.mjs");
-  });
-
-  it("keeps extraction out of the install's scratch when the caller does not own the shim", () => {
-    const { root, shim } = fakeAppImage(false);
-    const tools = NodePath.join(root, "tools");
-    const uid = process.getuid?.() === 0 ? 1000 : 0;
-    writeExecutable(NodePath.join(tools, "id"), `#!/bin/sh\necho ${uid}\n`);
-
-    const result = run(shim, ["--version"], { PATH: `${tools}:${process.env.PATH ?? ""}` });
-
-    expect(result.status).toBe(3);
-    expect(result.stdout).toContain(NodeFS.realpathSync("/var/tmp") + "/t3-cli-appimage.");
-    expect(NodeFS.existsSync(NodePath.join(root, "home", "scratch"))).toBe(false);
-  });
-
-  it("preserves an inherited bootstrap descriptor during fallback extraction", () => {
-    const { root, shim } = fakeAppImage(false, "#!/bin/sh\ncat <&8\n");
-    const bootstrap = NodePath.join(root, "bootstrap");
-    NodeFS.writeFileSync(bootstrap, "fixture\n");
-    const fd = NodeFS.openSync(bootstrap, "r");
-    try {
-      const result = NodeChildProcess.spawnSync(shim, ["--bootstrap-fd", "8"], {
-        encoding: "utf8",
-        env: { PATH: process.env.PATH },
-        stdio: ["ignore", "pipe", "pipe", "ignore", "ignore", "ignore", "ignore", "ignore", fd],
-      });
-      expect(result.status).toBe(0);
-      expect(result.stdout).toBe("fixture\n");
-    } finally {
-      NodeFS.closeSync(fd);
-    }
   });
 
   // AppImageLauncher's binfmt-bypass runs the runtime as a child, and a caller that ignores HUP

@@ -1,5 +1,6 @@
-import { AuthPreviewOperateScope, type EnvironmentId } from "@t3tools/contracts";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { AuthPreviewOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { AnyRouter } from "@tanstack/react-router";
 import { msg, mSource, type M } from "gt-react";
 
@@ -22,6 +23,7 @@ import {
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import {
   pickableProjectGroups,
   selectProjectGroupingSettings,
@@ -34,6 +36,7 @@ import {
 } from "../sidebarProjectGrouping";
 import { readProjects, readThreadShell } from "../state/entities";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
+import { readPagePanelRef } from "../state/pagePanel";
 import { environmentPresentations } from "../state/presentation";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { readEnvironmentScope } from "../state/session";
@@ -58,10 +61,6 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         ([environmentId, presentation]) => ({ ...presentation, environmentId }),
       ),
     primaryEnvironmentId: () => appAtomRegistry.get(primaryEnvironmentIdAtom),
-    loadBalancingWeights: () => {
-      const settings = getClientSettings();
-      return settings.loadBalancingEnabled ? settings.loadBalancingWeights : null;
-    },
     registry: appAtomRegistry,
     handleNewThread,
   });
@@ -71,15 +70,15 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
     const target = readRouteTarget();
     return target?.kind === "server" ? target.threadRef : null;
   };
-  const readPreviewThreadRef = () => {
+  const readRouteEnvironmentId = () => {
     const target = readRouteTarget();
     if (!target) return null;
-    if (target.kind === "server") return target.threadRef;
-    const draft = useComposerDraftStore.getState().getDraftSession(target.draftId);
-    return draft ? scopeThreadRef(draft.environmentId, draft.threadId) : null;
+    return target.kind === "server"
+      ? target.threadRef.environmentId
+      : (useComposerDraftStore.getState().getDraftSession(target.draftId)?.environmentId ?? null);
   };
-  const readRouteEnvironmentId = () => readPreviewThreadRef()?.environmentId ?? null;
-  const readPreviewOpen = (threadRef = readPreviewThreadRef()) => {
+  const readPreviewOpen = () => {
+    const threadRef = readRouteThreadRef();
     // Store-only on purpose: the URL-aware arbitration lives in ChatView's
     // preview toggle, which the action bus reaches.
     return threadRef
@@ -106,7 +105,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         appAtomRegistry.get(defaultProjectFallbackReadyAtom(lastUsedProjectKey)),
         selectProjectGroupingSettings(getClientSettings()),
       ),
-      handleNewThread,
+      handleNewThread: (ref: ScopedProjectRef) => handleNewThread(readNewThreadProjectRef(ref)),
     };
   };
   // Grouped like the sidebar, so the shortcut and the New thread button agree.
@@ -185,7 +184,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         });
         if (scopedProjectRef) {
           claim(event);
-          void handleNewThread(scopedProjectRef);
+          void handleNewThread(readNewThreadProjectRef(scopedProjectRef));
           return;
         }
         if (
@@ -203,11 +202,8 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
       },
       "preview.toggle": (event) => {
         claim(event);
-        const threadRef = readPreviewThreadRef();
-        if (
-          !threadRef ||
-          (!canOperatePreview(threadRef.environmentId) && !readPreviewOpen(threadRef))
-        ) {
+        const threadRef = readRouteThreadRef();
+        if (!threadRef || (!canOperatePreview(threadRef.environmentId) && !readPreviewOpen())) {
           return;
         }
         if (!isPreviewAvailableFor(threadRef.environmentId)) {
@@ -249,17 +245,17 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
                 threadRef,
               ).terminalOpen
             : false,
-          rightPanelOpen: isRightPanelOpen(threadRef),
+          rightPanelOpen: isRightPanelOpen(
+            threadRef ?? readPagePanelRef(router.state.location.pathname),
+          ),
           previewOpen: readPreviewOpen(),
           draftThreadRoute: readRouteTarget()?.kind === "draft",
         };
       },
       onKeyDown: (event) => {
         if (event.key !== "Escape") return false;
-        if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
         const selection = useThreadSelectionStore.getState();
         if (selection.selectedThreadKeys.size === 0) return false;
-        if (event.isComposing || event.keyCode === 229) return false;
         event.preventDefault();
         selection.clearSelection();
       },

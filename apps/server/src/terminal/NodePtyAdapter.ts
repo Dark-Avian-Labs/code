@@ -138,28 +138,18 @@ const waitForWindowsPid = (
     return Effect.sync(cleanup);
   });
 
-// Public WindowsTerminal.kill waits for first output; the private agent kills immediately.
-const windowsPtyAgentKill = (process: import("node-pty").IPty): (() => void) | undefined => {
-  if (
-    "_agent" in process &&
-    typeof process._agent === "object" &&
-    process._agent !== null &&
-    "kill" in process._agent &&
-    typeof process._agent.kill === "function"
-  ) {
-    const agent = process._agent;
-    const kill = process._agent.kill;
-    return () => kill.call(agent);
-  }
-  return undefined;
-};
-
+// The private agent cancels pending connections before a child exists; public kill waits for first output.
 const killStartingWindowsPty = (process: import("node-pty").IPty) =>
   Effect.try({
     try: () => {
-      const killAgent = windowsPtyAgentKill(process);
-      if (killAgent) {
-        killAgent();
+      if (
+        "_agent" in process &&
+        typeof process._agent === "object" &&
+        process._agent !== null &&
+        "kill" in process._agent &&
+        typeof process._agent.kill === "function"
+      ) {
+        process._agent.kill();
       } else {
         process.kill();
       }
@@ -282,20 +272,8 @@ class NodePtyProcess implements PtyAdapter.PtyProcess {
   }
 
   kill(signal?: string): void {
-    if (this.platform !== "win32") {
-      this.process.kill(signal);
-      return;
-    }
     // node-pty terminates the Windows process tree without a POSIX signal.
-    const killAgent = windowsPtyAgentKill(this.process);
-    if (!killAgent) {
-      this.process.kill();
-      return;
-    }
-    if ("_close" in this.process && typeof this.process._close === "function") {
-      this.process._close();
-    }
-    killAgent();
+    this.process.kill(this.platform === "win32" ? undefined : signal);
   }
 
   onData(callback: (data: string) => void): () => void {

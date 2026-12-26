@@ -1,4 +1,5 @@
-import { SecretProviderId, SourceControlProviderKind } from "@t3tools/contracts";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -10,7 +11,10 @@ import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
@@ -257,21 +261,6 @@ it.effect.each([false, true])("honors PR URL repositories, context=%s", (withCon
       remoteName: "octocat",
       remoteBranch: "feature/source-control",
     });
-  }).pipe(Effect.provide(layer));
-});
-
-it.effect("reads the PR number from the URL route when the workspace ends in pr", () => {
-  const { execute, layer } = makeLayer({ response: () => Response.json(bitbucketPullRequest) });
-  return Effect.gen(function* () {
-    const bitbucket = yield* BitbucketApi.BitbucketApi;
-    yield* bitbucket.getPullRequest({
-      cwd: "/repo",
-      reference: "https://bitbucket.org/my-pr/123/pull-requests/42",
-    });
-    assert.strictEqual(
-      execute.mock.calls[0]?.[0].url,
-      "https://api.test.local/2.0/repositories/my-pr/123/pullrequests/42",
-    );
   }).pipe(Effect.provide(layer));
 });
 

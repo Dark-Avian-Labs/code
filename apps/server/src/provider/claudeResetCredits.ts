@@ -2,7 +2,7 @@ import type {
   ProviderConsumeResetCreditOutcome,
   ServerProviderResetCreditOption,
   ServerProviderResetCredits,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -10,7 +10,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 const API_BASE = "https://api.anthropic.com";
 const PROGRAM = "cedar_ember";
@@ -133,52 +135,47 @@ export function claudeResetCreditsToContract(
 ): ServerProviderResetCredits | undefined {
   const parsed = decodeCedarEmber(block);
   if (Option.isNone(parsed) || !parsed.value.eligible) return undefined;
+  const live = (parsed.value.grants ?? [])
+    .flatMap((raw) => Option.toArray(decodeGrant(raw)))
+    .filter(
+      (grant) =>
+        !grant.paused &&
+        grant.usable_now &&
+        (grant.ends_at == null || isFutureTimestamp(grant.ends_at, nowMs)),
+    );
+  const next = live.find((grant) => grant.id === parsed.value.next_grant_id);
   const expiresAt = (grant: typeof Grant.Type | undefined) => {
     const at = grant?.ends_at ? DateTime.make(grant.ends_at) : Option.none();
     return Option.isSome(at) ? DateTime.formatIso(at.value) : undefined;
   };
-  const grantOptions = (grants: ReadonlyArray<typeof Grant.Type>) => {
-    const byKind = new Map<ResetKind, Array<typeof Grant.Type>>();
-    for (const grant of grants) {
-      const kind = grantKind(grant);
-      byKind.set(kind, [...(byKind.get(kind) ?? []), grant]);
-    }
-    return (Object.keys(RESET_KINDS) as Array<ResetKind>).flatMap(
-      (kind): Array<ServerProviderResetCreditOption> => {
-        const grouped = byKind.get(kind);
-        const target = grouped?.find((grant) => grant.usable_now === true) ?? grouped?.[0];
-        if (!grouped || !target) return [];
-        const optionExpiresAt = expiresAt(target);
-        return [
-          {
-            creditId: target.id,
-            ...RESET_KINDS[kind],
-            availableCount: grouped.reduce((sum, grant) => sum + grant.resets_left, 0),
-            ...(optionExpiresAt ? { expiresAt: optionExpiresAt } : {}),
-            ...(target.usable_now === true ? {} : { usableNow: false }),
-          },
-        ];
-      },
-    );
-  };
-  const banked = (parsed.value.grants ?? [])
-    .flatMap((raw) => Option.toArray(decodeGrant(raw)))
-    .filter(
-      (grant) =>
-        grant.resets_left > 0 &&
-        !grant.paused &&
-        (grant.ends_at == null || isFutureTimestamp(grant.ends_at, nowMs)),
-    );
-  const usable = banked.filter((grant) => grant.usable_now === true);
-  const next = usable.find((grant) => grant.id === parsed.value.next_grant_id);
+  const byKind = new Map<ResetKind, Array<typeof Grant.Type>>();
+  for (const grant of live) {
+    if (grant.resets_left === 0) continue;
+    const kind = grantKind(grant);
+    byKind.set(kind, [...(byKind.get(kind) ?? []), grant]);
+  }
+  const options = (Object.keys(RESET_KINDS) as Array<ResetKind>).flatMap(
+    (kind): Array<ServerProviderResetCreditOption> => {
+      const grants = byKind.get(kind);
+      const target = grants?.[0];
+      if (!grants || !target) return [];
+      const optionExpiresAt = expiresAt(target);
+      return [
+        {
+          creditId: target.id,
+          ...RESET_KINDS[kind],
+          availableCount: grants.reduce((sum, grant) => sum + grant.resets_left, 0),
+          ...(optionExpiresAt ? { expiresAt: optionExpiresAt } : {}),
+        },
+      ];
+    },
+  );
   const nextExpiresAt = expiresAt(next);
   return {
-    availableCount: next ? usable.reduce((sum, grant) => sum + grant.resets_left, 0) : 0,
+    availableCount: next ? live.reduce((sum, grant) => sum + grant.resets_left, 0) : 0,
     ...(nextExpiresAt ? { nextExpiresAt } : {}),
-    ...(next ? { nextCreditId: next.id, options: grantOptions(usable) } : {}),
-    ...(banked.length > 0 && (!next || banked.length > usable.length)
-      ? { bankedOptions: grantOptions(banked) }
-      : {}),
+    ...(next ? { nextCreditId: next.id } : {}),
+    ...(next ? { options } : {}),
   };
 }
 

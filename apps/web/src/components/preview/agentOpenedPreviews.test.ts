@@ -1,12 +1,10 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import {
-  type DeviceServiceState,
-  type EnvironmentId,
-  type PreviewSessionSnapshot,
-  type ServerConfig,
-  ThreadId,
-} from "@t3tools/contracts";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DeviceServiceState } from "@t3tools/contracts/device";
+import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "../../previewMiniPlayerStore";
@@ -429,41 +427,6 @@ describe("startAgentOpenedPreviews", () => {
       "browser:tab_a",
     );
     expect(readThreadPreviewState(ref).activeTabId).toBe("tab_a");
-  });
-
-  it("brings an agent's popup and its nested popup forward in the panel that shows the opener", () => {
-    using _following = following();
-    reconcilePreviewServerSessions(ref, { sessions: [serverTab()], serverEpoch, revision: 1 });
-    useRightPanelStore.getState().openBrowser(ref, "tab_a");
-    let revision = 1;
-    const popupOf = (openerTabId: string, tabId: string) => {
-      const hidden = serverTab({ tabId, openerTabId, reveal: false });
-      applyPreviewServerEvent(ref, {
-        type: "opened",
-        threadId: "thread-1",
-        tabId,
-        createdAt: hidden.updatedAt,
-        snapshot: hidden,
-        serverEpoch,
-        revision: ++revision,
-      });
-      navigated(++revision, {
-        ...hidden,
-        reveal: true,
-        revealRequest: { id: `reveal-${tabId}`, force: true },
-      });
-    };
-
-    popupOf("tab_a", "tab_popup");
-    expect(useRightPanelStore.getState().byThreadKey[threadKey]?.activeSurfaceId).toBe(
-      "browser:tab_popup",
-    );
-    popupOf("tab_popup", "tab_nested");
-    expect(useRightPanelStore.getState().byThreadKey[threadKey]?.activeSurfaceId).toBe(
-      "browser:tab_nested",
-    );
-    expect(readThreadPreviewState(ref).activeTabId).toBe("tab_nested");
-    expect(floatingTabId()).toBeNull();
   });
 
   it("makes the tab the panel falls back to the active preview when the server closes its tab", () => {

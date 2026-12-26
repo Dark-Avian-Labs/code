@@ -1,9 +1,7 @@
-import {
-  MAX_HANDOFF_SUBAGENT_BRANCHES,
-  T3_PROJECT_FILE_NAME,
-  VcsProcessTimeoutError,
-  type WorktreeSubmodules,
-} from "@t3tools/contracts";
+import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
+import { MAX_HANDOFF_SUBAGENT_BRANCHES } from "@t3tools/contracts/orchestratorMcp";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+import { VcsProcessTimeoutError } from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
@@ -110,35 +108,23 @@ export class HandoffMissingBaseError extends Schema.TaggedError<HandoffMissingBa
   }
 }
 
-/**
- * The branch is checked out in another worktree at another commit; `diverged` when it also has
- * commits the work lacks. The source machine shows this message, so it never says "here".
- */
+/** A carried subagent branch is checked out in another worktree here, at another commit. */
 export class HandoffBranchCheckedOutError extends Schema.TaggedError<HandoffBranchCheckedOutError>()(
   "HandoffBranchCheckedOutError",
-  { branch: Schema.String, diverged: Schema.Boolean },
+  { branch: Schema.String },
 ) {
   override get message(): string {
-    return this.diverged
-      ? `${this.branch} on the other machine is checked out in another worktree and has commits the handed-off work lacks. Reconcile the branches and switch that checkout off it, then hand off again.`
-      : `${this.branch} is checked out in another worktree on the other machine and differs. Switch that checkout off it, then hand off again.`;
+    return `${this.branch} is checked out in another worktree here and differs. Switch that checkout off it, then hand off again.`;
   }
 }
 
-const branchBlocker = (branch: string, checkedOut: boolean, canAdvance: boolean) =>
-  checkedOut
-    ? new HandoffBranchCheckedOutError({ branch, diverged: !canAdvance })
-    : canAdvance
-      ? undefined
-      : new HandoffBranchDivergedError({ branch });
-
-/** The branch there has commits the handed-off work lacks. */
+/** The branch here has commits the handed-off work lacks. */
 export class HandoffBranchDivergedError extends Schema.TaggedError<HandoffBranchDivergedError>()(
   "HandoffBranchDivergedError",
   { branch: Schema.String },
 ) {
   override get message(): string {
-    return `${this.branch} on the other machine has commits the handed-off work lacks. Reconcile the branches, then hand off again.`;
+    return `${this.branch} here has commits the handed-off work lacks. Reconcile the branches, then hand off again.`;
   }
 }
 
@@ -175,28 +161,6 @@ export type HandoffGitError =
 export class HandoffGit extends Context.Service<
   HandoffGit,
   {
-    /** `branch` in `repoRoot`: its commit, or null without one, and whether a checkout has it. */
-    readonly branchState: (input: {
-      readonly repoRoot: string;
-      readonly branch: string;
-    }) => Effect.Effect<
-      { readonly commit: string | null; readonly checkedOut: boolean },
-      HandoffGitError
-    >;
-    /** The branch `cwd` is on and its tip, or null for a detached checkout or no commit. */
-    readonly head: (
-      cwd: string,
-    ) => Effect.Effect<{ readonly branch: string; readonly tip: string } | null>;
-    /**
-     * Refuses as `apply` would where the branch is `there`: checked out at another commit,
-     * or with commits `tip` lacks. A commit `cwd` does not have counts as one `tip` lacks.
-     */
-    readonly checkBranch: (input: {
-      readonly cwd: string;
-      readonly branch: string;
-      readonly tip: string;
-      readonly there: { readonly commit: string | null; readonly checkedOut: boolean };
-    }) => Effect.Effect<void, HandoffBranchCheckedOutError | HandoffBranchDivergedError>;
     /** Whether `cwd` is a git checkout with a commit, which `pack` needs. */
     readonly canPack: (cwd: string) => Effect.Effect<boolean>;
     /**
@@ -250,6 +214,7 @@ interface SubmoduleDeclaration {
   readonly name: string;
   readonly path: string;
   readonly url: string | null;
+  readonly updateNone?: boolean;
   readonly invalidReason?: string;
 }
 
@@ -427,6 +392,7 @@ const make = Effect.gen(function* () {
     args: ReadonlyArray<string>,
     options: {
       readonly env?: NodeJS.ProcessEnv;
+      readonly stdin?: string;
       readonly allowNonZeroExit?: boolean;
       readonly onStdoutChunk?: (chunk: Uint8Array) => void;
       readonly timeoutMs?: number;
@@ -441,6 +407,7 @@ const make = Effect.gen(function* () {
         args,
         timeoutMs: options.timeoutMs ?? 120_000,
         ...(options.env === undefined ? {} : { env: options.env }),
+        ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
         ...(options.onStdoutChunk === undefined ? {} : { onStdoutChunk: options.onStdoutChunk }),
         ...(options.outputMode === undefined ? {} : { outputMode: options.outputMode }),
         ...(options.allowNonZeroExit === undefined
@@ -474,7 +441,10 @@ const make = Effect.gen(function* () {
     cwd: string,
     args: ReadonlyArray<string>,
     onRecord: (record: string) => void,
-    options: { readonly env?: NodeJS.ProcessEnv } = {},
+    {
+      separator = "\0",
+      ...options
+    }: { readonly env?: NodeJS.ProcessEnv; readonly separator?: string } = {},
   ) =>
     Effect.suspend(() => {
       const decoder = new TextDecoder("utf-8");
@@ -483,7 +453,7 @@ const make = Effect.gen(function* () {
         ...options,
         onStdoutChunk: (chunk) => {
           const text = partial + decoder.decode(chunk, { stream: true });
-          const parts = text.split("\0");
+          const parts = text.split(separator);
           partial = parts.pop() ?? "";
           for (const part of parts) {
             if (part !== "") onRecord(part);
@@ -575,7 +545,7 @@ const make = Effect.gen(function* () {
         "--blob",
         `${rev}:.gitmodules`,
         "--get-regexp",
-        "^submodule\\..*\\.(path|url)$",
+        "^submodule\\..*\\.(path|url|update)$",
       ],
       { allowNonZeroExit: true, outputMode: "error" },
     );
@@ -588,19 +558,20 @@ const make = Effect.gen(function* () {
         detail: "Could not read .gitmodules.",
       });
     }
-    const byName = new Map<string, { path?: string; url?: string }>();
+    const byName = new Map<string, { path?: string; url?: string; update?: string }>();
     for (const record of listed.stdout.split("\0")) {
       if (record === "") continue;
       const newline = record.indexOf("\n");
       if (newline === -1) continue;
-      const match = /^submodule\.(.+)\.(path|url)$/.exec(record.slice(0, newline));
+      const match = /^submodule\.(.+)\.(path|url|update)$/.exec(record.slice(0, newline));
       if (match === null) continue;
       const [, name, field] = match;
       if (name === undefined || field === undefined) continue;
       const current = byName.get(name) ?? {};
       const value = record.slice(newline + 1);
       if (field === "path") current.path = value;
-      else current.url = value;
+      else if (field === "url") current.url = value;
+      else current.update = value;
       byName.set(name, current);
     }
     const byPath = new Map<string, SubmoduleDeclaration>();
@@ -640,7 +611,12 @@ const make = Effect.gen(function* () {
         });
         continue;
       }
-      byPath.set(normalized, { name, path: normalized, url: entryData.url });
+      byPath.set(normalized, {
+        name,
+        path: normalized,
+        url: entryData.url,
+        updateNone: entryData.update === "none",
+      });
     }
     return byPath;
   });
@@ -782,30 +758,38 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * The blobs in `tree` that are Git LFS pointers. Pointer files are under 1024 bytes (the
+   * The blobs in `trees` that are Git LFS pointers. Pointer files are under 1024 bytes (the
    * spec's limit, and git-lfs's own cutoff), so only blobs that small are read: grepping the
    * whole tree costs seconds of CPU and gigabytes of memory on a repository with large binaries.
    */
   const lfsPointerBlobs = Effect.fn("HandoffGit.lfsPointerBlobs")(function* (
     repoRoot: string,
-    tree: string,
+    trees: ReadonlyArray<string>,
+    blobCache?: Map<string, boolean>,
   ) {
-    const candidates = new Set<string>();
-    yield* streamNullRecords(
-      repoRoot,
-      ["ls-tree", "-r", "-l", "-z", "--full-tree", tree],
-      (entry) => {
-        const tab = entry.indexOf("\t");
-        if (tab === -1) return;
-        const [, type, oid, size] = entry.slice(0, tab).split(/ +/);
-        if (type === "blob" && oid !== undefined && Number(size) < LFS_POINTER_MAX_BYTES) {
-          candidates.add(oid);
-        }
-      },
-    );
-    const blobs = [...candidates];
     const pointers = new Set<string>();
+    const uncached = new Set<string>();
+    for (const tree of new Set(trees)) {
+      yield* streamNullRecords(
+        repoRoot,
+        ["ls-tree", "-r", "-l", "-z", "--full-tree", tree],
+        (entry) => {
+          const tab = entry.indexOf("\t");
+          if (tab === -1) return;
+          const [, type, oid, size] = entry.slice(0, tab).split(/ +/);
+          if (type !== "blob" || oid === undefined || Number(size) >= LFS_POINTER_MAX_BYTES) return;
+          const cached = blobCache?.get(oid);
+          if (cached === true) {
+            pointers.add(oid);
+          } else if (cached === undefined) {
+            uncached.add(oid);
+          }
+        },
+      );
+    }
+    const blobs = [...uncached];
     for (let start = 0; start < blobs.length; start += LFS_GREP_BATCH) {
+      const batch = blobs.slice(start, start + LFS_GREP_BATCH);
       const lfs = yield* git(
         repoRoot,
         [
@@ -820,7 +804,7 @@ const make = Effect.gen(function* () {
           "^oid sha256:[0-9a-f]{64}\r?$",
           "-e",
           "^size [0-9]+\r?$",
-          ...blobs.slice(start, start + LFS_GREP_BATCH),
+          ...batch,
           "--",
         ],
         { allowNonZeroExit: true },
@@ -831,8 +815,17 @@ const make = Effect.gen(function* () {
           detail: "The checkout could not be checked for Git LFS files.",
         });
       }
+      const found = new Set<string>();
       for (const blob of lfs.stdout.split("\0")) {
-        if (blob !== "") pointers.add(blob);
+        if (blob !== "") {
+          found.add(blob);
+          pointers.add(blob);
+        }
+      }
+      if (blobCache !== undefined) {
+        for (const oid of batch) {
+          blobCache.set(oid, found.has(oid));
+        }
       }
     }
     return pointers;
@@ -840,7 +833,7 @@ const make = Effect.gen(function* () {
 
   /** A submodule is cloned there under its own LFS settings, which a move does not vet. */
   const requireNoLfsPointers = (repoRoot: string, tree: string) =>
-    lfsPointerBlobs(repoRoot, tree).pipe(
+    lfsPointerBlobs(repoRoot, [tree]).pipe(
       Effect.flatMap((pointers) =>
         pointers.size === 0
           ? Effect.void
@@ -875,11 +868,9 @@ const make = Effect.gen(function* () {
     remote: string | null,
     trees: ReadonlyArray<string>,
     checkout?: { readonly index: string; readonly working: string },
+    lfsCache?: Map<string, boolean>,
   ) {
-    const pointers = new Set<string>();
-    for (const tree of new Set(trees)) {
-      for (const oid of yield* lfsPointerBlobs(topLevel, tree)) pointers.add(oid);
-    }
+    const pointers = yield* lfsPointerBlobs(topLevel, trees, lfsCache);
     if (pointers.size === 0) return false;
 
     // Pull hydrates the index. An unstaged rename would recreate the old path and leave
@@ -1200,6 +1191,44 @@ const make = Effect.gen(function* () {
       } else {
         yield* git(topLevel, [...NO_HOOKS_ARGS, "read-tree", tip], { env });
       }
+      // With core.filemode=false, add takes executable bits from the index, not the disk.
+      if (
+        indexTree !== tipTree &&
+        (yield* out(topLevel, ["config", "--bool", "--default", "true", "core.filemode"])) ===
+          "false"
+      ) {
+        const entries: string[] = [];
+        // Git's quoting keeps path bytes that are not valid UTF-8, which decoding -z output loses.
+        yield* streamNullRecords(
+          topLevel,
+          [
+            "-c",
+            "core.quotePath=true",
+            "diff-tree",
+            "-r",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            tipTree,
+            indexTree,
+          ],
+          (record) => {
+            const tab = record.indexOf("\t");
+            const [before, mode, , oid] = record.slice(0, tab).split(" ");
+            const changed = (before === ":100755") !== (mode === "100755");
+            if (changed && (mode === "100644" || mode === "100755")) {
+              entries.push(`${mode} ${oid}${record.slice(tab)}\n`);
+            }
+          },
+          { separator: "\n" },
+        );
+        if (entries.length > 0) {
+          yield* git(topLevel, [...NO_HOOKS_ARGS, "update-index", "--replace", "--index-info"], {
+            env,
+            stdin: entries.join(""),
+          });
+        }
+      }
       // `:/` is the whole working tree, wherever in it the thread's checkout sits.
       yield* git(topLevel, [...NO_HOOKS_ARGS, "add", "--all", "--", ":/"], { env });
       // `add --all` skips ignored paths that HEAD lacks, even when the user force-added them.
@@ -1302,6 +1331,7 @@ const make = Effect.gen(function* () {
       readonly repository: string;
       readonly snapshot: string;
       readonly remote: string | null;
+      readonly lfsCache: Map<string, boolean>;
     },
     extra: Pick<HandoffExtra, "branch" | "cwd">,
     indexName: string,
@@ -1315,7 +1345,14 @@ const make = Effect.gen(function* () {
       });
       if (found.exitCode !== 0) return { ...nothing, left: "The branch no longer exists here." };
       const commit = found.stdout.trim();
-      const lfs = yield* requireLfsOnRemote(main.topLevel, commit, main.remote, [commit]);
+      const lfs = yield* requireLfsOnRemote(
+        main.topLevel,
+        commit,
+        main.remote,
+        [commit],
+        undefined,
+        main.lfsCache,
+      );
       return { ...nothing, commit, lfs };
     }
     if (
@@ -1356,11 +1393,14 @@ const make = Effect.gen(function* () {
         if (unpushed === "") return { ...nothing, pushedCommit: commit };
       }
     }
-    const lfs = yield* requireLfsOnRemote(topLevel, tip, main.remote, [
-      taken.tipTree,
-      taken.indexTree,
-      taken.tree,
-    ]);
+    const lfs = yield* requireLfsOnRemote(
+      topLevel,
+      tip,
+      main.remote,
+      [taken.tipTree, taken.indexTree, taken.tree],
+      undefined,
+      main.lfsCache,
+    );
     return {
       ...extra,
       commit,
@@ -1369,47 +1409,6 @@ const make = Effect.gen(function* () {
       separateIndex: taken.staged !== null,
     };
   });
-
-  const branchState: HandoffGit["Service"]["branchState"] = Effect.fn("HandoffGit.branchState")(
-    function* ({ repoRoot, branch }) {
-      const ref = `refs/heads/${branch}`;
-      const existing = yield* git(repoRoot, ["rev-parse", "--verify", "--quiet", ref], {
-        allowNonZeroExit: true,
-      });
-      let checkedOut = false;
-      yield* streamNullRecords(repoRoot, ["worktree", "list", "--porcelain", "-z"], (field) => {
-        if (field === `branch ${ref}`) checkedOut = true;
-      });
-      return { commit: existing.exitCode === 0 ? existing.stdout.trim() : null, checkedOut };
-    },
-  );
-
-  const head: HandoffGit["Service"]["head"] = Effect.fn("HandoffGit.head")(
-    function* (cwd) {
-      const name = yield* git(cwd, ["symbolic-ref", "--quiet", "HEAD"], {
-        allowNonZeroExit: true,
-      });
-      const branch = name.exitCode === 0 ? branchNameFromHeadRef(name.stdout) : null;
-      if (branch === null) return null;
-      return { branch, tip: yield* out(cwd, ["rev-parse", "HEAD"]) };
-    },
-    Effect.orElseSucceed(() => null),
-  );
-
-  const checkBranch: HandoffGit["Service"]["checkBranch"] = Effect.fn("HandoffGit.checkBranch")(
-    function* ({ cwd, branch, tip, there }) {
-      if (there.commit === tip) return;
-      // The other machine names this commit; only an object id goes on git's command line.
-      const canAdvance =
-        there.commit === null ||
-        (/^[0-9a-f]{40,64}$/.test(there.commit) &&
-          (yield* ok(cwd, ["merge-base", "--is-ancestor", there.commit, tip]).pipe(
-            Effect.orElseSucceed(() => false),
-          )));
-      const blocker = branchBlocker(branch, there.checkedOut, canAdvance);
-      if (blocker !== undefined) return yield* blocker;
-    },
-  );
 
   const canPack: HandoffGit["Service"]["canPack"] = (cwd) =>
     ok(cwd, ["rev-parse", "--verify", "HEAD"]).pipe(Effect.orElseSucceed(() => false));
@@ -1444,10 +1443,18 @@ const make = Effect.gen(function* () {
       yield* readConfiguredRemote(topLevel, branch),
     ]);
     const remote = baseRemote?.name ?? null;
-    const lfs = yield* requireLfsOnRemote(topLevel, tip, remote, [tipTree, indexTree, tree], {
-      index: indexTree,
-      working: tree,
-    });
+    const lfsCache: Map<string, boolean> = new Map();
+    const lfs = yield* requireLfsOnRemote(
+      topLevel,
+      tip,
+      remote,
+      [tipTree, indexTree, tree],
+      {
+        index: indexTree,
+        working: tree,
+      },
+      lfsCache,
+    );
     const repository = yield* commonDirOf(topLevel);
     // One that cannot travel stays behind with its reason; the thread still moves.
     const asked: HandoffExtra[] = [];
@@ -1466,7 +1473,7 @@ const make = Effect.gen(function* () {
         continue;
       }
       const packed = yield* packExtra(
-        { topLevel, repository, snapshot, remote },
+        { topLevel, repository, snapshot, remote, lfsCache },
         extra,
         `${input.handoffId}-${asked.length}`,
       ).pipe(
@@ -1950,13 +1957,14 @@ const make = Effect.gen(function* () {
             const decl = nestedDeclared.get(nestedPath);
             if (decl === undefined) continue;
             const nestedDisplay = `${displayPath}/${nestedPath}`;
+            const valid = yield* requireValidDeclaration(decl, nestedDisplay);
+            if (decl.updateNone === true) continue;
             if (fenced && !sub.trustedParent) {
               return yield* new HandoffGitStepError({
                 step: "submodule",
                 detail: `Submodule ${nestedDisplay} comes from a changed submodule commit, which requires a full-access link.`,
               });
             }
-            const valid = yield* requireValidDeclaration(decl, nestedDisplay);
             const nestedUrl = yield* resolveDeclaredUrl(sub.url, valid.url, nestedDisplay);
             nestedPlanned.push({
               name: valid.name,
@@ -2138,6 +2146,7 @@ const make = Effect.gen(function* () {
           : new Map<string, string>();
         const baseRemoteUrl = yield* readBaseRemoteUrl(repoRoot, input.branch);
         const skippedUncommittedChanges: Array<string> = [];
+        const updateNoneUncommittedChanges: Array<string> = [];
 
         for (const [subPath, snapshotSha] of snapshotGitlinks) {
           const decl = declaredByPath.get(subPath);
@@ -2158,14 +2167,36 @@ const make = Effect.gen(function* () {
             continue;
           }
 
+          const headDecl = trustedHeadModules.get(subPath);
+          const nameMatchesTrustedHead = headDecl !== undefined && headDecl.name === valid.name;
+          let localConfiguredUpdate: string | null = null;
+          if (nameMatchesTrustedHead) {
+            const localUpdateResult = yield* git(
+              repoRoot,
+              ["config", "--local", "--includes", "--get", "--", `submodule.${valid.name}.update`],
+              { allowNonZeroExit: true },
+            );
+            if (localUpdateResult.exitCode === 0 && localUpdateResult.stdout.trim() !== "") {
+              localConfiguredUpdate = localUpdateResult.stdout.trim();
+            }
+          }
+          const skipByUpdateNone =
+            localConfiguredUpdate !== null
+              ? localConfiguredUpdate === "none"
+              : decl.updateNone === true;
+          if (skipByUpdateNone) {
+            if (tipGitlinks.get(subPath) !== snapshotSha) {
+              updateNoneUncommittedChanges.push(subPath);
+            }
+            continue;
+          }
+
           const resolvedSnapshotUrl = yield* resolveDeclaredUrl(
             baseRemoteUrl,
             valid.url,
             subPath,
             repoRoot,
           );
-          const headDecl = trustedHeadModules.get(subPath);
-          const nameMatchesTrustedHead = headDecl !== undefined && headDecl.name === valid.name;
           const resolvedHeadUrl =
             headDecl !== undefined && headDecl.invalidReason === undefined && headDecl.url !== null
               ? resolveRelativeSubmoduleUrl(baseRemoteUrl, headDecl.url, path, repoRoot)
@@ -2217,6 +2248,12 @@ const make = Effect.gen(function* () {
             detail: `This move changes submodule ${skippedUncommittedChanges.join(", ")}, but worktree submodules are set to Skip here. Enable submodules in project settings, then move again.`,
           });
         }
+        if (updateNoneUncommittedChanges.length > 0) {
+          return yield* new HandoffGitStepError({
+            step: "submodule",
+            detail: `This move changes submodule ${updateNoneUncommittedChanges.join(", ")}, which is configured with update = none. Commit the submodule change or override its update setting, then move again.`,
+          });
+        }
         const plannedOverlap = findSubmoduleOverlap(plannedSubmodules, "");
         if (plannedOverlap !== null) {
           return yield* new HandoffGitStepError({ step: "submodule", detail: plannedOverlap });
@@ -2252,16 +2289,21 @@ const make = Effect.gen(function* () {
               allowNonZeroExit: true,
             });
             const previous = existing.exitCode === 0 ? existing.stdout.trim() : null;
+            if (!(yield* branchAvailable)) {
+              if (name === targetBranch) {
+                targetBranch = null;
+                continue;
+              }
+              if (previous === commit) continue;
+              return yield* new HandoffBranchCheckedOutError({ branch: name });
+            }
+            if (previous === commit) continue;
             const canAdvance =
               previous === null ||
               (yield* ok(repoRoot, ["merge-base", "--is-ancestor", previous, commit]));
-            if (!(yield* branchAvailable) && name === targetBranch) {
-              targetBranch = null;
-              continue;
+            if (!canAdvance) {
+              return yield* new HandoffBranchDivergedError({ branch: name });
             }
-            if (previous === commit) continue;
-            const blocker = branchBlocker(name, !(yield* branchAvailable), canAdvance);
-            if (blocker !== undefined) return yield* blocker;
             // Register undo only for a successful compare-and-swap. A later change wins.
             const restore = previous === null ? ["-d", ref, commit] : [ref, previous, commit];
             yield* Effect.uninterruptible(
@@ -2405,7 +2447,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return HandoffGit.of({ branchState, head, checkBranch, canPack, pack, apply });
+  return HandoffGit.of({ canPack, pack, apply });
 });
 
 export const layer = Layer.effect(HandoffGit, make);

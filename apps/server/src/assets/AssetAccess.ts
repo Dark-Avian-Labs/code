@@ -1,5 +1,5 @@
-import type { AssetResource } from "@t3tools/contracts";
 import {
+  type AssetResource,
   AssetAttachmentNotFoundError,
   AssetSourceControlMediaUrlValidationError,
   AssetPreviewTypeValidationError,
@@ -13,13 +13,11 @@ import {
   AssetWorkspacePathValidationError,
   AssetWorkspaceResolutionError,
   AssetWorkspaceRootNormalizationError,
-  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   SOURCE_CONTROL_MEDIA_ASSET,
-  ThreadId,
   NativeAppIconReference,
-  TurnItemId,
-  EnvironmentThemeId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/assets";
+import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentThemeId } from "@t3tools/contracts/server";
 import {
   hostPreviewMimeTypeFromExtension,
   isWorkspaceAudioPreviewPath,
@@ -37,7 +35,6 @@ import { isNetworkPath } from "@t3tools/shared/path";
 import { MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH, toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
@@ -49,16 +46,7 @@ import * as Stream from "effect/Stream";
 import { base64UrlDecodeUtf8, base64UrlEncode } from "../auth/utils.ts";
 import * as AssetSigner from "./AssetSigner.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
-import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
-import {
-  findReplyImageSnapshot,
-  parseAttachmentFileExtension,
-  replyImageSnapshotId,
-  replyImageSnapshotPaths,
-  resolveAttachmentPathById,
-  toolOutputImageAttachmentId,
-} from "../attachmentStore.ts";
-import { inferImageExtension } from "../imageMime.ts";
+import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { findThemeBackground } from "../environmentTheme.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -220,7 +208,7 @@ const AssetClaimsSchema = Schema.Union([
     expiresAt: Schema.Number,
   }),
 ]);
-export type AssetClaims = typeof AssetClaimsSchema.Type;
+type AssetClaims = typeof AssetClaimsSchema.Type;
 
 const AssetClaimsJson = Schema.fromJsonString(AssetClaimsSchema);
 const decodeAssetClaims = Schema.decodeUnknownOption(AssetClaimsJson);
@@ -291,20 +279,6 @@ const readToolOutputImage = Effect.fn("AssetAccess.readToolOutputImage")(functio
   const item = yield* orchestrator.getTurnItem(input);
   const image =
     item?.type === "dynamic_tool" ? toolOutputImages(item.output)[input.index] : undefined;
-  if (item !== null && image?.attachmentId !== undefined) {
-    const config = yield* ServerConfig.ServerConfig;
-    const filePath = resolveAttachmentPathById({
-      attachmentsDir: config.attachmentsDir,
-      attachmentId: image.attachmentId,
-    });
-    if (filePath === null) return null;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const bytes = yield* fileSystem.readFile(filePath);
-    const extension = inferImageExtension({ mimeType: image.mimeType });
-    return toolOutputImageAttachmentId(item.threadId, bytes, extension) === image.attachmentId
-      ? { mimeType: image.mimeType, bytes }
-      : null;
-  }
   return image?.data === undefined || image.data.length > MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH
     ? null
     : { mimeType: image.mimeType, bytes: Buffer.from(image.data, "base64") };
@@ -320,7 +294,7 @@ const projectFaviconAsset = Effect.fn("AssetAccess.projectFaviconAsset")(functio
     return { kind: "file", path: filePath } satisfies ResolvedAsset;
   }
   const fileSystem = yield* FileSystem.FileSystem;
-  const bytes = yield* fileSystem.readFile(filePath).pipe(
+  const bytes = yield* WorkspacePaths.projectFileProbe(fileSystem.readFile(filePath)).pipe(
     Effect.tapError((cause) =>
       Effect.logError("Failed to read project icon image.", { filePath, cause }),
     ),
@@ -396,7 +370,7 @@ const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWor
     if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return null;
 
     if (input.previewBaseRelativePath !== undefined) {
-      // The opened entry and its folder may be hidden; dependencies may not.
+      // The opened entry's own folder may be hidden; nothing below it may.
       const canonicalBase = yield* ProjectFaviconResolver.optionOnNotFound(
         canonicalPath(path.join(canonicalRoot.value, input.previewBaseRelativePath)),
       );
@@ -406,12 +380,7 @@ const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWor
       const outsideBase = belowBase.startsWith("..") || path.isAbsolute(belowBase);
       // Only the opened page may resolve outside its folder; the files it loads may not.
       if (outsideBase && input.previewEntry !== true) return null;
-      if (
-        input.previewEntry === true
-          ? !isWorkspacePreviewEntryPath(canonicalFile.value)
-          : !isPreviewDependencyPath(outsideBase ? relative : belowBase, path)
-      )
-        return null;
+      if (!isPreviewDependencyPath(outsideBase ? relative : belowBase, path)) return null;
     }
 
     const info = yield* ProjectFaviconResolver.optionOnNotFound(
@@ -529,37 +498,6 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
   },
 );
 
-/**
- * A project registered through a symlink is linked by either spelling of its root, so a path
- * that is not below the root as written is compared again with both sides resolved. Only the
- * file's folder is resolved: a linked page keeps its own name and its own folder's siblings.
- */
-const workspaceRelativePath = Effect.fn("AssetAccess.workspaceRelativePath")(function* (input: {
-  readonly workspaceRoot: string;
-  readonly requestedPath: string;
-}) {
-  const path = yield* Path.Path;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const requestedPath = path.resolve(input.requestedPath);
-  const asWritten = path.relative(input.workspaceRoot, requestedPath);
-  // Resolving a network path outside the project would sign Windows in to its host.
-  if (
-    isWithinRoot(path, requestedPath, input.workspaceRoot) ||
-    isNetworkPath(input.requestedPath)
-  ) {
-    return asWritten;
-  }
-  const [canonicalRoot, canonicalFolder] = yield* Effect.all([
-    ProjectFaviconResolver.optionOnNotFound(fileSystem.realPath(input.workspaceRoot)),
-    ProjectFaviconResolver.optionOnNotFound(fileSystem.realPath(path.dirname(requestedPath))),
-  ]);
-  if (Option.isNone(canonicalRoot) || Option.isNone(canonicalFolder)) return asWritten;
-  return path.join(
-    path.relative(canonicalRoot.value, canonicalFolder.value),
-    path.basename(requestedPath),
-  );
-});
-
 const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileAsset")(
   function* (input: {
     readonly workspaceRoot: string;
@@ -570,11 +508,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
     const path = yield* Path.Path;
     const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
     const relativePath = path.isAbsolute(input.requestedPath)
-      ? yield* workspaceRelativePath(input).pipe(
-          Effect.mapError(
-            (cause) => new AssetWorkspaceAssetInspectionError({ resource: input.resource, cause }),
-          ),
-        )
+      ? path.relative(input.workspaceRoot, input.requestedPath)
       : input.requestedPath;
     const resolved = yield* workspacePaths
       .resolveRelativePathWithinRoot({ workspaceRoot: input.workspaceRoot, relativePath })
@@ -592,17 +526,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
       (input.resource.disposition === "attachment" ||
         isWorkspaceAudioPreviewPath(resolved.relativePath) ||
         isWorkspaceVideoPreviewPath(resolved.relativePath));
-    // Browsers cannot draw .icns, so a picked project icon is served like the project's favicon.
-    const isDraftProjectIcon =
-      input.resource._tag === "draft-workspace-file" &&
-      !isDraftMedia &&
-      isProjectFaviconPath(resolved.relativePath) &&
-      !isWorkspacePreviewEntryPath(resolved.relativePath);
-    if (
-      !isDraftMedia &&
-      !isDraftProjectIcon &&
-      !isWorkspacePreviewEntryPath(resolved.relativePath)
-    ) {
+    if (!isDraftMedia && !isWorkspacePreviewEntryPath(resolved.relativePath)) {
       return yield* new AssetPreviewTypeValidationError({
         resource: input.resource,
       });
@@ -645,11 +569,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
       });
     }
     // The response type follows the file a link points at, so that file must be previewable too.
-    if (
-      !(isDraftProjectIcon
-        ? isProjectFaviconPath(canonicalFile)
-        : isWorkspacePreviewEntryPath(canonicalFile))
-    ) {
+    if (!isWorkspacePreviewEntryPath(canonicalFile)) {
       return yield* new AssetPreviewTypeValidationError({
         resource: input.resource,
       });
@@ -663,20 +583,6 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
           }),
       ),
     );
-    if (isDraftProjectIcon) {
-      return {
-        claims: {
-          version: 1 as const,
-          kind: "project-favicon" as const,
-          workspaceRoot: canonicalWorkspaceRoot,
-          relativePath: resolved.relativePath,
-          expiresAt: input.expiresAt,
-        },
-        fileName: path.basename(resolved.relativePath),
-        imageDimensions: null,
-        fileRevision: undefined,
-      };
-    }
     const imageDimensions = HEADER_IMAGE_EXTENSIONS.has(
       path.extname(resolved.relativePath).toLowerCase(),
     )
@@ -716,116 +622,6 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
   },
 );
 
-type MediaFileResource = Extract<AssetResource, { readonly _tag: "media-file" }>;
-
-/**
- * Copies the images a finished reply embeds by absolute path into the attachment store, so the
- * reply keeps them when the files are deleted. Only a file `media-file` would serve is copied.
- */
-export const snapshotReplyImages = Effect.fn("AssetAccess.snapshotReplyImages")(function* (input: {
-  readonly threadId: ThreadId;
-  readonly text: string;
-}) {
-  const imagePaths = replyImageSnapshotPaths(input.text);
-  if (imagePaths.length === 0) return;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const config = yield* ServerConfig.ServerConfig;
-  const random = yield* SecureRandom.SecureRandom;
-  for (const imagePath of imagePaths) {
-    const attachmentId = replyImageSnapshotId(input.threadId, imagePath);
-    const extension = path.extname(imagePath).toLowerCase();
-    const snapshotPath =
-      attachmentId === null
-        ? null
-        : resolveAttachmentRelativePath({
-            attachmentsDir: config.attachmentsDir,
-            relativePath: `${attachmentId}${extension}`,
-          });
-    if (snapshotPath === null) continue;
-    yield* Effect.gen(function* () {
-      const requestedPath = yield* toHostDrivePath(imagePath);
-      if (!path.isAbsolute(requestedPath)) return;
-      const { claims } = yield* finalizeAbsoluteMediaFileAsset({
-        requestedPath,
-        workspaceRoot: undefined,
-        resource: { _tag: "media-file", threadId: input.threadId, path: imagePath },
-        expiresAt: 0,
-      });
-      // The copy is stored, and later served, under the extension the reply names.
-      if (path.extname(claims.filePath).toLowerCase() !== extension) return;
-      const info = yield* fileSystem.stat(claims.filePath);
-      if (info.size > BigInt(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)) return;
-      const bytes = yield* fileSystem.readFile(claims.filePath);
-      // Renamed into place, so a request never reads a half-written copy.
-      const partPath = `${snapshotPath}.${yield* random.uuidV4()}.part`;
-      yield* fileSystem.makeDirectory(path.dirname(snapshotPath), { recursive: true });
-      yield* fileSystem.writeFile(partPath, bytes).pipe(
-        Effect.andThen(fileSystem.rename(partPath, snapshotPath)),
-        Effect.onError(() => fileSystem.remove(partPath, { force: true }).pipe(Effect.ignore)),
-      );
-    }).pipe(
-      // A reply may name a file that is not there or is not an image; nothing to keep then.
-      Effect.catchTags({
-        AssetWorkspaceAssetNotFoundError: () => Effect.void,
-        AssetPreviewTypeValidationError: () => Effect.void,
-      }),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to keep a copy of a reply's image.", {
-          threadId: input.threadId,
-          cause,
-        }),
-      ),
-    );
-  }
-});
-
-/**
- * An asset for the copy kept of an image this thread, or a thread it was forked from, showed in
- * a reply. Null when there is none.
- */
-const replyImageSnapshotAsset = Effect.fn("AssetAccess.replyImageSnapshotAsset")(function* (input: {
-  readonly resource: MediaFileResource;
-  readonly fileName: string;
-  readonly expiresAt: number;
-}) {
-  const config = yield* ServerConfig.ServerConfig;
-  const orchestrator = yield* Orchestrator.OrchestratorV2;
-  const seen = new Set<ThreadId>();
-  let threadId: ThreadId | null = input.resource.threadId;
-  while (threadId !== null && !seen.has(threadId)) {
-    seen.add(threadId);
-    const snapshot = findReplyImageSnapshot({
-      attachmentsDir: config.attachmentsDir,
-      threadIds: [threadId],
-      path: input.resource.path,
-    });
-    if (snapshot !== null) {
-      return {
-        claims: {
-          version: 1 as const,
-          kind: "attachment" as const,
-          attachmentId: snapshot.attachmentId,
-          ...(input.resource.disposition === "attachment" ? { download: true } : {}),
-          fileName: input.fileName,
-          expiresAt: input.expiresAt,
-        },
-        fileName: input.fileName,
-        imageDimensions: yield* readImageDimensionsFromHeader(snapshot.path),
-        fileRevision: undefined,
-      };
-    }
-    // A fork shows its source's earlier replies, whose copies stay with the source thread.
-    threadId = yield* orchestrator.getThreadRecords(threadId, []).pipe(
-      Effect.map(({ thread }) =>
-        thread.forkedFrom?.type === "run" ? thread.forkedFrom.threadId : null,
-      ),
-      Effect.orElseSucceed(() => null),
-    );
-  }
-  return null;
-});
-
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (input: {
   readonly resource: AssetResource;
   readonly workspaceRoot?: string;
@@ -863,28 +659,12 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           );
         requestedPath = path.resolve(workspaceRoot, requestedPath);
       }
-      const resource = input.resource;
       const finalized = yield* finalizeAbsoluteMediaFileAsset({
         requestedPath,
         workspaceRoot: input.workspaceRoot,
-        resource,
+        resource: input.resource,
         expiresAt,
-      }).pipe(
-        // The file is gone; a reply that embedded it still shows the copy taken then.
-        Effect.catchTags({
-          AssetWorkspaceAssetNotFoundError: (error) =>
-            replyImageSnapshotAsset({
-              resource,
-              fileName: path.basename(requestedPath),
-              expiresAt,
-            }).pipe(
-              Effect.filterOrFail(
-                (snapshot): snapshot is NonNullable<typeof snapshot> => snapshot !== null,
-                () => error,
-              ),
-            ),
-        }),
-      );
+      });
       claims = finalized.claims;
       fileName = finalized.fileName;
       imageDimensions = finalized.imageDimensions;
@@ -1097,7 +877,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
             };
       if (sourceFaviconPath && canonicalFaviconPath) {
         const digest = yield* Digest.Digest;
-        const faviconBytes = yield* fileSystem.readFile(canonicalFaviconPath).pipe(
+        const faviconBytes = yield* WorkspacePaths.projectFileProbe(
+          fileSystem.readFile(canonicalFaviconPath),
+        ).pipe(
           Effect.mapError(
             (cause) =>
               new AssetProjectFaviconInspectionError({
@@ -1229,7 +1011,6 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
 export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   token: string,
   relativePath: string,
-  stillInUse?: (claims: AssetClaims) => Effect.Effect<boolean>,
 ) {
   const [encodedPayload, signature] = token.split(".");
   if (!encodedPayload || !signature) return null;
@@ -1242,13 +1023,7 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   if (!verified) return null;
 
   const claims = decodeClaims(encodedPayload);
-  if (!claims) return null;
-  if (
-    claims.expiresAt <= (yield* Clock.currentTimeMillis) &&
-    (stillInUse === undefined || !(yield* stillInUse(claims)))
-  ) {
-    return null;
-  }
+  if (!claims || claims.expiresAt <= (yield* Clock.currentTimeMillis)) return null;
 
   if (claims.kind === "attachment") {
     const config = yield* ServerConfig.ServerConfig;
@@ -1399,17 +1174,19 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       ? ({ kind: "file", path: exactWorkspaceFile } satisfies ResolvedAsset)
       : null;
   }
-  if (decodedPath !== claims.entryFileName && !isPreviewDependencyPath(decodedPath, path))
-    return null;
-  const joinedRelativePath =
-    claims.baseRelativePath === "." ? decodedPath : path.join(claims.baseRelativePath, decodedPath);
+  if (!isPreviewDependencyPath(decodedPath, path)) return null;
+  // Revisions are tracked under the `/` paths WorkspacePaths returns; path.join uses `\` on Windows.
+  const toTrackedPath = (relativePath: string) => relativePath.replaceAll(path.sep, "/");
+  const joinedRelativePath = toTrackedPath(
+    claims.baseRelativePath === "." ? decodedPath : path.join(claims.baseRelativePath, decodedPath),
+  );
   if (claims.entryFileName !== undefined) {
     // Before the file is resolved and read, so the recorded state is never newer than the response.
     const revisions = yield* WorkspacePreviewRevisions.WorkspacePreviewRevisions;
     yield* revisions.observe(
       {
         workspaceRoot: claims.workspaceRoot,
-        entryRelativePath: path.join(claims.baseRelativePath, claims.entryFileName),
+        entryRelativePath: toTrackedPath(path.join(claims.baseRelativePath, claims.entryFileName)),
       },
       joinedRelativePath,
     );

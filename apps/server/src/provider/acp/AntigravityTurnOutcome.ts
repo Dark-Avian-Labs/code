@@ -3,7 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
-import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -11,8 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
-import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
-import { protoFields } from "./AntigravityConfig.ts";
+import { antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_USER_INPUT in the native trajectory.
@@ -27,34 +26,16 @@ const DONE_STEP_STATUS = 3;
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
 const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
-// Field numbers from the runtime's trajectory protos (exa.cortex_pb).
-const STEP_ERROR_MESSAGE = 24;
-const ERROR_MESSAGE_ERROR = 3;
-const utf8 = new TextDecoder();
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
 // Status is a gRPC code, or an HTTP status line such as "502 Bad Gateway". A message
 // stops at the next error, so each start scans its own span and the match stays linear.
 const API_ERROR =
   /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
-// Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
-const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+// Antigravity 1.5 writes "STATUS (code NNN): message". A gateway can use the HTTP code as STATUS.
+// The protobuf length byte before a numeric STATUS can itself be an ASCII letter.
+const STATUS_ERROR = /((?<![A-Z_])[A-Z_]+|\d{3}) \(code (\d{3})\): (\P{Cc}+)/u;
 // Newer Antigravity builds attach the HTTP JSON body (pretty-printed or compact) to the error step.
 const ERROR_JSON_START = /\{\s*"error"\s*:/g;
-const EMPTY_MCP_ENUM =
-  /GenerateContentRequest\.tools\[\d+\]\.function_declarations\[\d+\]\.parameters\.properties\[([^\]\r\n]+)\]\.enum\[(\d+)\]: cannot be empty\b/;
-const decodeCachedMcpTool = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      name: Schema.String,
-      parameters: Schema.Struct({
-        properties: Schema.Record(
-          Schema.String,
-          Schema.Struct({ enum: Schema.optionalKey(Schema.Array(Schema.Unknown)) }),
-        ),
-      }),
-    }),
-  ),
-);
 const decodeVerificationError = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -82,12 +63,32 @@ const QUOTA_EXHAUSTED = /\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b/;
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
-// The runtime stores a failed context-summarization step and replays it on every later
-// prompt to that session, whatever first made it fail.
-const FAILED_CHECKPOINT = /\bcontext summarization: checkpoint step \d+ failed\b/;
 // The harness refuses a history whose inline media outgrew its request budget, before any model
 // call. The media sits in the native history, so every later prompt fails the same way.
 const INLINE_MEDIA_BUDGET_EXCEEDED = /\bmediaresolve: request inline media budget exceeded\b/;
+// Gemini rejects a saved empty, corrupted, or malformed media item with 400 INVALID_ARGUMENT and
+// `reason: INVALID_MEDIA`. It sits in the native history, so every later prompt fails the same way.
+const INVALID_MEDIA_MESSAGE =
+  /^Unable to process input: the file or media data is empty, corrupted, or malformed\./;
+const INVALID_MEDIA_GO_DETAILS =
+  /Status: INVALID_ARGUMENT, Details: \[map\[[^\n]*\breason:INVALID_MEDIA\b/;
+const decodeInvalidMediaError = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      error: Schema.Struct({
+        code: Schema.Literal(400),
+        status: Schema.Literal("INVALID_ARGUMENT"),
+        details: Schema.Array(Schema.Unknown),
+      }),
+    }),
+  ),
+);
+const isInvalidMediaErrorInfo = Schema.is(
+  Schema.Struct({
+    "@type": Schema.Literal("type.googleapis.com/google.rpc.ErrorInfo"),
+    reason: Schema.Literal("INVALID_MEDIA"),
+  }),
+);
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp"?\s*:\s*"?([^\s\]",}]+)/;
 const RESET_DELAY =
   /\bquotaResetDelay"?\s*:\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]",}])/;
@@ -122,6 +123,7 @@ interface LastStep {
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
   readonly plannerFinal: boolean;
+  readonly blankReply: boolean;
 }
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
@@ -190,6 +192,7 @@ const lastStepAfter =
           .prepare("SELECT 1 FROM steps WHERE idx > ? AND idx < ? AND step_type = ? LIMIT 1")
           .get(index, row.idx, USER_INPUT_STEP_TYPE) !== undefined;
     }
+    let blankReply = false;
     if (plannerFinal && hasFormat) {
       if (row.format !== 0 || typeof row.idx !== "number") {
         plannerFinal = false;
@@ -199,9 +202,12 @@ const lastStepAfter =
             "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
           )
           .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
-        plannerFinal =
-          full?.payload instanceof Uint8Array &&
-          antigravityPlannerStepHasToolCalls(full.payload) === false;
+        const reply =
+          full?.payload instanceof Uint8Array
+            ? antigravityPlannerStepReply(full.payload)
+            : undefined;
+        plannerFinal = reply?.hasToolCalls === false;
+        blankReply = plannerFinal && reply?.blank === true;
       }
     }
     const reachedModel =
@@ -214,6 +220,7 @@ const lastStepAfter =
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
       plannerFinal,
+      blankReply,
     };
   };
 
@@ -265,10 +272,15 @@ function balancedJsonObject(text: string, start: number): string | undefined {
   return undefined;
 }
 
-function verificationErrorInfo(text: string) {
+function* errorJsonBodies(text: string) {
   for (const match of text.matchAll(ERROR_JSON_START)) {
     const json = balancedJsonObject(text, match.index);
-    if (json === undefined) continue;
+    if (json !== undefined) yield json;
+  }
+}
+
+function verificationErrorInfo(text: string) {
+  for (const json of errorJsonBodies(text)) {
     const response = Option.getOrUndefined(decodeVerificationError(json));
     if (response === undefined) continue;
     for (const detail of response.error.details) {
@@ -279,18 +291,15 @@ function verificationErrorInfo(text: string) {
   return undefined;
 }
 
-const fieldsAt = (bytes: Uint8Array, field: number) =>
-  protoFields(bytes, { partial: true }).flatMap(([number, value]) =>
-    number === field ? [value] : [],
-  );
-
-// A printable length or tag beside a status string can look like part of the code or message.
-function statusText(payload: Uint8Array, raw: string) {
-  const strings = fieldsAt(payload, STEP_ERROR_MESSAGE)
-    .flatMap((message) => fieldsAt(message, ERROR_MESSAGE_ERROR))
-    .flatMap((error) => protoFields(error, { partial: true }))
-    .map(([, value]) => utf8.decode(value));
-  return strings.length > 0 ? strings.join("\n") : raw;
+function isInvalidMedia(text: string, httpStatus: string, message: string, status: string) {
+  if (httpStatus !== "400" || status !== "INVALID_ARGUMENT") return false;
+  if (INVALID_MEDIA_MESSAGE.test(message.trim()) || INVALID_MEDIA_GO_DETAILS.test(text))
+    return true;
+  for (const json of errorJsonBodies(text)) {
+    const response = Option.getOrUndefined(decodeInvalidMediaError(json));
+    if (response?.error.details.some(isInvalidMediaErrorInfo)) return true;
+  }
+  return false;
 }
 
 function turnFailure(
@@ -304,30 +313,16 @@ function turnFailure(
       readonly resumeWith?: string;
     }
   | undefined {
+  const errorText =
+    step?.type === ERROR_STEP_TYPE
+      ? new TextDecoder().decode(step.payload ?? new Uint8Array())
+      : undefined;
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
-  if (step?.type !== ERROR_STEP_TYPE && stopReason !== "refusal") return undefined;
-  const payload = (step?.type === ERROR_STEP_TYPE ? step.payload : null) ?? new Uint8Array();
-  const text = utf8.decode(payload);
-  const errorDetails = statusText(payload, text);
-  const apiError = API_ERROR.exec(text) ?? statusError(errorDetails);
-  const failedCheckpoint = FAILED_CHECKPOINT.test(text);
+  if (errorText === undefined && stopReason !== "refusal") return undefined;
+  const text = errorText ?? "";
+  const apiError = API_ERROR.exec(text) ?? statusError(text);
   const reusable = (failure: OrchestrationV2ProviderFailure) =>
-    failedCheckpoint
-      ? {
-          // A quota failure keeps its reset time so usage-limit recovery can resume the thread.
-          failure:
-            failure.class === "usage_limit"
-              ? failure
-              : makeProviderFailure({
-                  class: "provider_error",
-                  message:
-                    "Antigravity could not summarize this conversation, so its saved session can no longer continue. The next message starts a fresh Antigravity session with this thread's context.",
-                  code: "CHECKPOINT_FAILED",
-                  retryable: true,
-                }),
-          threadDisposition: "broken" as const,
-        }
-      : ({ failure, threadDisposition: "reusable" } as const);
+    ({ failure, threadDisposition: "reusable" }) as const;
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text)) {
     return reusable(
       makeProviderFailure({
@@ -335,7 +330,7 @@ function turnFailure(
         message: "You have reached your Antigravity quota for this period.",
         code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
         retryable: true,
-        resetAt: resetAtFrom(errorDetails, now) ?? null,
+        resetAt: resetAtFrom(text, now) ?? null,
       }),
     );
   }
@@ -386,7 +381,7 @@ function turnFailure(
         code: streamIdleTimeout ? "STREAM_IDLE_TIMEOUT" : "NETWORK_ERROR",
         retryable: true,
       });
-      return step?.reachedModel === true && !failedCheckpoint
+      return step?.reachedModel === true
         ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
         : reusable(failure);
     }
@@ -398,6 +393,18 @@ function turnFailure(
     );
   }
   const [, httpStatus, message, status] = apiError;
+  if (isInvalidMedia(text, httpStatus!, message!, status!)) {
+    return {
+      failure: makeProviderFailure({
+        class: "provider_error",
+        message:
+          "Antigravity's saved conversation contains empty or corrupted media and can no longer be sent to the model. The next message starts a fresh Antigravity session with this thread's context.",
+        code: "INVALID_MEDIA",
+        retryable: true,
+      }),
+      threadDisposition: "broken",
+    };
+  }
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
@@ -406,44 +413,27 @@ function turnFailure(
     message: message!.trim(),
     code: status ?? null,
     retryable: rateLimited || transientNotFound || Number(httpStatus) >= 500,
-    resetAt: resetAtFrom(errorDetails, now) ?? null,
+    resetAt: resetAtFrom(text, now) ?? null,
   });
-  return transientNotFound && !failedCheckpoint
+  return transientNotFound
     ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
     : reusable(failure);
 }
 
-const mcpSegments = ["antigravity-acp", "mcp"];
-
-async function describeEmptyMcpEnum(root: string, message: string): Promise<string | undefined> {
-  const match = EMPTY_MCP_ENUM.exec(message);
-  const property = match?.[1];
-  if (property === undefined) return undefined;
-  const enumIndex = Number(match?.[2]);
-  const cache = await antigravityManagedPath(root, mcpSegments, "directory");
-  if (cache === undefined) return undefined;
-  const servers = await NodeFSP.readdir(cache.path, { withFileTypes: true }).catch(() => []);
-  const matches: string[] = [];
-  for (const server of servers) {
-    if (!server.isDirectory()) continue;
-    const segments = [...mcpSegments, server.name];
-    const directory = await antigravityManagedPath(root, segments, "directory");
-    if (directory === undefined) continue;
-    const files = await NodeFSP.readdir(directory.path, { withFileTypes: true }).catch(() => []);
-    for (const file of files) {
-      if (!file.isFile() || !file.name.endsWith(".json")) continue;
-      const toolPath = await antigravityManagedPath(root, [...segments, file.name], "file");
-      if (toolPath === undefined) continue;
-      const json = await NodeFSP.readFile(toolPath.path, "utf8").catch(() => undefined);
-      const tool = Option.getOrUndefined(decodeCachedMcpTool(json));
-      if (tool?.parameters.properties[property]?.enum?.[enumIndex] !== "") continue;
-      matches.push(`${JSON.stringify(server.name)} / ${JSON.stringify(tool.name)}`);
-    }
-  }
-  if (matches.length === 0) return undefined;
-  // Declaration indexes refer to the outgoing request, not the order of the cache files.
-  return `Gemini rejected an empty enum value for ${JSON.stringify(property)} in MCP tool ${matches.sort().join(", ")}. Remove the empty value from that tool's schema.`;
-}
+// agy retries an empty answer itself, but takes one of only whitespace as final.
+const BLANK_REPLY = {
+  failure: makeProviderFailure({
+    class: "provider_error",
+    message: "Antigravity ended this turn without an answer. Retry this turn.",
+    code: "EMPTY_RESPONSE",
+    retryable: true,
+  }),
+  threadDisposition: "reusable",
+  blankReply: true,
+  // A bare "continue" can start new work instead of giving the missing answer.
+  resumeWith:
+    "Your last reply was blank. Reply with your answer now, or carry on if the work is not finished.",
+} as const;
 
 const conversationSegments = ["antigravity-acp", "conversations"];
 
@@ -484,67 +474,10 @@ export const readAntigravityWakeFailure = Effect.fn("AntigravityTurnOutcome.wake
   return outcome?.failure.class === "usage_limit" ? outcome : undefined;
 });
 
-interface PromptReply {
-  blankText: boolean;
-  visible: boolean;
-  readonly openTools: Set<string>;
-}
-
-/**
- * agy can end a turn normally after streaming only whitespace. Tracks, per session, whether
- * the current prompt's final answer (the text after its last tool update) was only
- * whitespace while no tool was still open.
- */
-export function makeAntigravityReplyTracker() {
-  const current = new Map<string, PromptReply>();
-  return {
-    observe: (notification: EffectAcpSchema.SessionNotification) => {
-      const reply = current.get(notification.sessionId);
-      if (reply === undefined) return;
-      const update = notification.update;
-      if (update.sessionUpdate === "agent_message_chunk") {
-        if (update.content.type === "text" && update.content.text.trim() === "") {
-          reply.blankText = true;
-        } else {
-          reply.visible = true;
-        }
-      } else if (
-        update.sessionUpdate === "tool_call" ||
-        update.sessionUpdate === "tool_call_update"
-      ) {
-        // Text before a tool is not the final answer.
-        reply.blankText = false;
-        reply.visible = false;
-        if (update.status === "completed" || update.status === "failed") {
-          reply.openTools.delete(update.toolCallId);
-        } else if (update.sessionUpdate === "tool_call" || update.status != null) {
-          reply.openTools.add(update.toolCallId);
-        }
-      }
-    },
-    start: (sessionId: string) => {
-      const reply: PromptReply = { blankText: false, visible: false, openTools: new Set() };
-      current.set(sessionId, reply);
-      return () => reply.blankText && !reply.visible && reply.openTools.size === 0;
-    },
-  };
-}
-
-const emptyReply = {
-  failure: makeProviderFailure({
-    class: "provider_error",
-    message: "Antigravity ended the turn with an empty response.",
-    code: "EMPTY_RESPONSE",
-    retryable: true,
-  }),
-  threadDisposition: "reusable",
-  resumeWith: "continue",
-} as const;
-
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<ReturnType<typeof turnFailure> | "completed">;
+) => Effect.Effect<ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed">;
 
 interface PromptBaseline {
   readonly root: string;
@@ -566,29 +499,9 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   profileDirectory: string,
   sessionId: string,
   turnStart?: PromptOutcomeCheck,
-  replyIsBlank?: () => boolean,
 ) {
-  const withEmptyReply = (
-    result: EffectAcpSchema.PromptResponse,
-    outcome: ReturnType<typeof turnFailure> | "completed",
-    retired: boolean,
-  ) =>
-    outcome === undefined &&
-    !retired &&
-    result.stopReason === "end_turn" &&
-    replyIsBlank?.() === true
-      ? emptyReply
-      : outcome;
-  const typedOnly: PromptOutcomeCheck = (result, options) =>
-    DateTime.now.pipe(
-      Effect.map((now) =>
-        withEmptyReply(
-          result,
-          turnFailure(result.stopReason, undefined, now),
-          options?.retired === true,
-        ),
-      ),
-    );
+  const typedOnly: PromptOutcomeCheck = (result) =>
+    DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
   const segments = [...conversationSegments, `${sessionId}.db`];
   const before = yield* Effect.tryPromise({
@@ -666,30 +579,10 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const retired = options?.retired === true;
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
+    if (failure !== undefined) return failure;
     // The reply finished but session/prompt never answered.
-    const finished = retired && failure === undefined && step?.plannerFinal === true;
-    if (finished) return withEmptyReply(result, "completed" as const, retired);
-    if (failure?.failure.code !== "INVALID_ARGUMENT") {
-      return withEmptyReply(result, failure, retired);
-    }
-    const message = yield* Effect.tryPromise({
-      try: () => describeEmptyMcpEnum(before.root, failure.failure.message),
-      catch: sessionLogError,
-    }).pipe(Effect.orElseSucceed(() => undefined));
-    return withEmptyReply(
-      result,
-      message === undefined
-        ? failure
-        : {
-            ...failure,
-            failure: makeProviderFailure({
-              ...failure.failure,
-              resetAt: failure.failure.resetAt ?? null,
-              message,
-            }),
-          },
-      retired,
-    );
+    if (retired) return step?.plannerFinal === true ? ("completed" as const) : undefined;
+    return step?.blankReply === true && result.stopReason === "end_turn" ? BLANK_REPLY : undefined;
   });
   promptBaselines.set(check, {
     root: before.root,

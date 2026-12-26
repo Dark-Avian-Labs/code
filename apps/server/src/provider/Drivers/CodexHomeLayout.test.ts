@@ -6,7 +6,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
-import { CodexSettings } from "@t3tools/contracts";
+import { CodexSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CodexShadowHomeEntryConflictError,
@@ -16,16 +16,8 @@ import {
   withCodexSqliteHome,
 } from "./CodexHomeLayout.ts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
-const decodeCodexSettingsValue = Schema.decodeSync(CodexSettings);
 
-const decodeCodexSettings = (input: {
-  readonly enabled?: boolean;
-  readonly homePath?: string;
-  readonly shadowHomePath?: string;
-  readonly customModels?: readonly string[];
-  readonly binaryPath?: string;
-  readonly launchArgs?: string;
-}): CodexSettings => decodeCodexSettingsValue(input);
+const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 const makeTempDir = Effect.fn("CodexHomeLayout.test.makeTempDir")(function* (prefix: string) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -89,31 +81,6 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           effectiveHomePath: shadowHome,
           continuationKey: `codex:home:${sharedHome}`,
         });
-      }),
-    );
-
-    it.effect("keeps different model providers separate within the same Codex home", () =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const sharedHome = yield* makeTempDir("t3code-codex-shared-");
-        const shadowHome = path.join(sharedHome, "overlay");
-        const launchArgs = '-c model_provider="proxy"';
-
-        const native = yield* resolveCodexHomeLayout(decodeCodexSettings({ homePath: sharedHome }));
-        const proxy = yield* resolveCodexHomeLayout(
-          decodeCodexSettings({ homePath: sharedHome, launchArgs }),
-        );
-        const otherProxy = yield* resolveCodexHomeLayout(
-          decodeCodexSettings({ homePath: sharedHome, launchArgs: '-c model_provider="other"' }),
-        );
-        const proxyOverlay = yield* resolveCodexHomeLayout(
-          decodeCodexSettings({ homePath: sharedHome, shadowHomePath: shadowHome, launchArgs }),
-        );
-
-        expect(proxy.sharedHomePath).toBe(native.sharedHomePath);
-        expect(proxy.continuationKey).not.toBe(native.continuationKey);
-        expect(otherProxy.continuationKey).not.toBe(proxy.continuationKey);
-        expect(proxyOverlay.continuationKey).toBe(proxy.continuationKey);
       }),
     );
   });
@@ -205,68 +172,6 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           yield* materializeCodexShadowHome(layout);
 
           expect(yield* fileSystem.readLink(shadowLock)).toBe(sharedLock);
-        }),
-    );
-
-    it.effect.skipIf(!symlinksSupported)(
-      "keeps a real sessions directory Codex already created in the shadow home",
-      () =>
-        Effect.gen(function* () {
-          const fileSystem = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
-          const shadowRoot = yield* makeTempDir("t3code-codex-shadow-root-");
-          const shadowHome = path.join(shadowRoot, "shadow");
-          yield* fileSystem.makeDirectory(path.join(sharedHome, "sessions"), { recursive: true });
-          yield* fileSystem.makeDirectory(path.join(shadowHome, "sessions"), { recursive: true });
-          yield* writeTextFile(path.join(shadowHome, "sessions", "rollout.jsonl"), "{}\n");
-          const layout = yield* resolveCodexHomeLayout(
-            decodeCodexSettings({ homePath: sharedHome, shadowHomePath: shadowHome }),
-          );
-          yield* materializeCodexShadowHome(layout);
-          expect(
-            yield* fileSystem.readFileString(path.join(shadowHome, "sessions", "rollout.jsonl")),
-          ).toBe("{}\n");
-        }),
-    );
-
-    it.effect.skipIf(!symlinksSupported)(
-      "removes app-server daemon links an earlier setup made in the shadow home",
-      () =>
-        Effect.gen(function* () {
-          const fileSystem = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
-          const shadowRoot = yield* makeTempDir("t3code-codex-shadow-root-");
-          const shadowHome = path.join(shadowRoot, "shadow");
-
-          yield* writeTextFile(path.join(sharedHome, "app-server-control", "stub"), "");
-          yield* writeTextFile(path.join(sharedHome, "app-server-daemon", "app-server.pid"), "1");
-          yield* writeTextFile(path.join(shadowHome, "auth.json"), '{"shadow":true}\n');
-          yield* fileSystem.symlink(
-            path.join(sharedHome, "app-server-control"),
-            path.join(shadowHome, "app-server-control"),
-          );
-          yield* fileSystem.symlink(
-            path.join(sharedHome, "app-server-daemon"),
-            path.join(shadowHome, "app-server-daemon"),
-          );
-
-          const layout = yield* resolveCodexHomeLayout(
-            decodeCodexSettings({
-              homePath: sharedHome,
-              shadowHomePath: shadowHome,
-            }),
-          );
-
-          yield* materializeCodexShadowHome(layout);
-
-          const shadowEntries = yield* fileSystem.readDirectory(shadowHome);
-          expect(shadowEntries).not.toContain("app-server-control");
-          expect(shadowEntries).not.toContain("app-server-daemon");
-          expect(
-            yield* fileSystem.exists(path.join(sharedHome, "app-server-daemon", "app-server.pid")),
-          ).toBe(true);
         }),
     );
 

@@ -8,11 +8,8 @@ import type {
   ProviderMaintenanceCapabilities,
   ProviderMaintenanceCommandAction,
 } from "@t3tools/provider-core/server/maintenance";
-import {
-  ProviderDriverKind,
-  type ServerProvider,
-  type ServerProviderVersionAdvisory,
-} from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts/server";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import { compareSemverVersions, satisfiesSemverRange } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -347,17 +344,13 @@ function isPnpmGlobalCommandPath(commandPath: string): boolean {
   );
 }
 
-function asciiLowerCase(value: string): string {
-  return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
-
 export function npmGlobalPrefixFromCommandPath(
   realCommandPath: string,
   packageName: string,
 ): string | null {
   const slashPath = realCommandPath.replaceAll("\\", "/");
-  const normalized = asciiLowerCase(slashPath);
-  const packageSegment = `/lib/node_modules/${asciiLowerCase(packageName)}/`;
+  const normalized = slashPath.toLowerCase();
+  const packageSegment = `/lib/node_modules/${packageName.toLowerCase()}/`;
   const packageIndex = normalized.lastIndexOf(packageSegment);
   if (packageIndex < 0 || normalized.slice(0, packageIndex).includes("/node_modules/")) {
     return null;
@@ -1227,6 +1220,7 @@ export const resolveHomebrewProviderMaintenance = Effect.fn("resolveHomebrewProv
       // does first. Every keg of this brew shares the one update lock, hence the one key.
       refreshLatestVersionSource: {
         key: ["homebrew-update", brewPath].join("\0"),
+        lockKey: HOMEBREW_UPDATE_LOCK_KEY,
         run: Effect.gen(function* () {
           // Brew reports the opt-out itself, since brew.env can set it too.
           const config = yield* runProbe(brewPath, ["config"], context.env);
@@ -1347,9 +1341,10 @@ const resolveNpmGlobalPrefix = Effect.fn("resolveNpmGlobalPrefix")(function* (
   }
   // A native binary sits below `<prefix>\node_modules\<pkg>\`. Only a global install also has
   // npm's root shim; a project dependency keeps its shims in node_modules\.bin.
-  const packageIndex = asciiLowerCase(context.realCommandPath.replaceAll("\\", "/")).indexOf(
-    `/node_modules/${asciiLowerCase(packageName)}/`,
-  );
+  const packageIndex = context.realCommandPath
+    .replaceAll("\\", "/")
+    .toLowerCase()
+    .indexOf(`/node_modules/${packageName.toLowerCase()}/`);
   if (packageIndex <= 0) {
     return null;
   }
@@ -1525,7 +1520,22 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
       env,
       platform: yield* HostProcess.Platform,
     };
-    const capabilities = yield* resolver.resolve(context);
+    const resolved = yield* resolver.resolve(context);
+    const update = resolved.update;
+    // The updater runs in the server's environment, which can lack the package manager that
+    // installed the provider.
+    const canRunUpdate =
+      update === null ||
+      (yield* resolveCommandPath(update.executable, {
+        env: { ...stripAppImageRuntimeEnv(yield* HostProcess.Environment), ...update.env },
+      })) !== null;
+    const capabilities = canRunUpdate
+      ? resolved
+      : makeManualOnlyProviderMaintenanceCapabilities({
+          provider: resolved.provider,
+          packageName: resolved.packageName,
+          installPath: realCommandPath,
+        });
     return {
       ...capabilities,
       commandPath:

@@ -28,7 +28,6 @@ interface DashboardRequest {
 const dashboard = (
   answer: (request: DashboardRequest) => Response | Promise<Response>,
   membership = { userId: 1, teamIds: [] as number[] },
-  periodUsage: unknown = {},
 ) =>
   HttpClient.make((request, url, signal, fiber) =>
     Effect.tryPromise({
@@ -54,9 +53,6 @@ const dashboard = (
             Response.json({ teams: membership.teamIds.map((id) => ({ id })) }),
           );
         }
-        if (url.pathname.endsWith("/GetCurrentPeriodUsage")) {
-          return HttpClientResponse.fromWeb(request, Response.json(periodUsage));
-        }
         const response = await answer({
           url: url.toString(),
           init: { ...init, signal, body },
@@ -78,11 +74,10 @@ const readAccountUsage = (
   endDate: number,
   answer: (request: DashboardRequest) => Response | Promise<Response>,
   membership?: { userId: number; teamIds: number[] },
-  periodUsage?: unknown,
 ) =>
   makeCursorAccountUsageReader.pipe(
     Effect.flatMap((read) => read(credentialSource, sinceMs, endDate)),
-    Effect.provideService(HttpClient.HttpClient, dashboard(answer, membership, periodUsage)),
+    Effect.provideService(HttpClient.HttpClient, dashboard(answer, membership)),
   );
 
 describe("Cursor account history", () => {
@@ -187,87 +182,6 @@ describe("Cursor account history", () => {
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.effect("removes overlap between account and team history by occurrence", () =>
-    Effect.gen(function* () {
-      const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo" })).toString("base64url")}.signature`;
-      const event = (conversationId: string) => ({
-        timestamp: "1780000000000",
-        model: "gpt-5",
-        conversationId,
-        tokenUsage: { inputTokens: 10, totalCents: 25 },
-      });
-      const shared = event("shared");
-      const accountOnly = event("account-only");
-      const teamOnly = event("team-only");
-      const noConversation = { ...event(""), chargedCents: 0 };
-      const accountHeadless = { ...noConversation, isHeadless: true };
-      const teamHeadless = { ...accountHeadless, chargedCents: 25 };
-      const eventsByTeam = new Map([
-        [undefined, [shared, shared, accountOnly, noConversation, accountHeadless]],
-        [7, [shared, teamOnly, noConversation, teamHeadless]],
-        [8, [teamOnly]],
-      ]);
-      const result = yield* readAccountUsage(
-        { kind: "apiKey", apiKey: accessToken },
-        0,
-        1781000000000,
-        ({ init }) => {
-          const { teamId } = JSON.parse(String(init.body));
-          const events = eventsByTeam.get(teamId);
-          assert.isDefined(events);
-          return Response.json({
-            totalUsageEventsCount: events.length,
-            usageEventsDisplay: events,
-          });
-        },
-        { userId: 42, teamIds: [7, 8] },
-      );
-      assert.isNull(result.error);
-      assert.deepStrictEqual(
-        result.records.map((row) => row.sessionId),
-        ["shared", "account-only", "", "shared", "team-only", "", "", "team-only"],
-      );
-      assert.strictEqual(new Set(result.records.map((row) => row.dedupeKey)).size, 8);
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  it.effect("keeps personal and team history when one team denies its history", () =>
-    Effect.gen(function* () {
-      const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo" })).toString("base64url")}.signature`;
-      const result = yield* readAccountUsage(
-        { kind: "apiKey", apiKey: accessToken },
-        0,
-        1781000000000,
-        async ({ init }) => {
-          const body = JSON.parse(String(init.body));
-          if (body.teamId === 8) {
-            return Response.json(
-              { code: "unauthenticated", message: "User is not a member of this team" },
-              { status: 401 },
-            );
-          }
-          return Response.json({
-            totalUsageEventsCount: 1,
-            usageEventsDisplay: [
-              {
-                timestamp: "1780000000000",
-                model: "grok-4.7-high",
-                conversationId: `conversation-${body.teamId ?? "personal"}`,
-                tokenUsage: { inputTokens: 10 },
-              },
-            ],
-          });
-        },
-        { userId: 42, teamIds: [7, 8] },
-      );
-      assert.isNull(result.error);
-      assert.deepStrictEqual(result.records.map((row) => row.sessionId).sort(), [
-        "conversation-7",
-        "conversation-personal",
-      ]);
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
   it.effect.each([{ exp: undefined, lifetime: "5 minutes" }] as const)(
     "reuses discovery for $lifetime, invalidates rejected auth, and isolates API keys",
     ({ exp, lifetime }) =>
@@ -290,11 +204,7 @@ describe("Cursor account history", () => {
           assert.isNull((yield* reader.read(credential, 0, 1781000000000)).error);
           requests.length = 0;
           assert.isNull((yield* reader.read(credential, 0, 1781000000000)).error);
-          assert.deepStrictEqual(requests.toSorted(), [
-            "GetCurrentPeriodUsage",
-            "GetFilteredUsageEvents",
-            "GetFilteredUsageEvents",
-          ]);
+          assert.deepStrictEqual(requests, ["GetFilteredUsageEvents", "GetFilteredUsageEvents"]);
           rejected = true;
           assert.isNotNull((yield* reader.read(credential, 0, 1781000000000)).error);
           rejected = false;
@@ -333,20 +243,7 @@ describe("Cursor account history", () => {
         assert.isNull(result.error);
         assert.deepStrictEqual(result.records, []);
         assert.isFalse(result.missing);
-        assert.isUndefined(result.usageSinceMs);
       }
-      const withUsage = yield* readAccountUsage(
-        credential,
-        0,
-        1781000000000,
-        async () => Response.json({}),
-        undefined,
-        { billingCycleStart: "1780000000000", planUsage: { totalPercentUsed: 2.9 } },
-      );
-      assert.strictEqual(
-        "usageSinceMs" in withUsage ? withUsage.usageSinceMs : undefined,
-        1780000000000,
-      );
       for (const body of [
         { error: "upstream error" },
         { detail: "unknown error envelope" },
@@ -371,11 +268,27 @@ describe("Cursor account history", () => {
       Effect.gen(function* () {
         const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo", exp: 4102444800 })).toString("base64url")}.signature`;
         const credential = { kind: "apiKey", apiKey: accessToken } as const;
-        const truncated = yield* readAccountUsage(credential, 0, 1781000000000, async () =>
-          Response.json({ totalUsageEventsCount: 101, usageEventsDisplay: [] }),
-        );
-        assert.isNotNull(truncated.error);
-        assert.deepStrictEqual(truncated.records, []);
+        const event = {
+          timestamp: "1780000000000",
+          model: "gpt-5",
+          tokenUsage: { inputTokens: 1 },
+        };
+        for (const listedOnReread of [false, true]) {
+          let requests = 0;
+          const read = yield* Effect.forkChild(
+            readAccountUsage(credential, 0, 1781000000000, () =>
+              Response.json({
+                totalUsageEventsCount: 2,
+                usageEventsDisplay: ++requests > 1 && listedOnReread ? [event, event] : [event],
+              }),
+            ),
+          );
+          yield* TestClock.adjust("2 seconds");
+          const result = yield* Fiber.join(read);
+          assert.strictEqual(requests, 2);
+          assert.strictEqual(result.error === null, listedOnReread);
+          assert.lengthOf(result.records, listedOnReread ? 2 : 0);
+        }
         const denied = yield* readAccountUsage(
           credential,
           0,
@@ -385,17 +298,6 @@ describe("Cursor account history", () => {
         assert.isNotNull(denied.error);
         assert.isFalse(denied.error?.includes(accessToken) ?? true);
         assert.deepStrictEqual(denied.records, []);
-        const teamDenied = yield* readAccountUsage(
-          credential,
-          0,
-          1781000000000,
-          async ({ init }) =>
-            JSON.parse(String(init.body)).teamId === undefined
-              ? Response.json({})
-              : new Response(null, { status: 401 }),
-          { userId: 42, teamIds: [7] },
-        );
-        assert.isNotNull(teamDenied.error);
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
@@ -461,8 +363,7 @@ describe("readCursorAccountUsage", () => {
         let inFlight = 0;
         let mostInFlight = 0;
         const client = dashboard(
-          async ({ page, init }) => {
-            const { teamId } = JSON.parse(String(init.body));
+          async ({ page }) => {
             inFlight++;
             mostInFlight = Math.max(mostInFlight, inFlight);
             for (let turn = page; turn < 9; turn++) await Promise.resolve();
@@ -472,7 +373,6 @@ describe("readCursorAccountUsage", () => {
               usageEventsDisplay: Array.from({ length: page === 9 ? 1 : 1000 }, (_, index) => ({
                 timestamp: String(1780000000000 + (page - 1) * 1000 + index),
                 model: "gpt-5",
-                conversationId: teamId === undefined ? "account" : "team",
                 tokenUsage: { inputTokens: 1 },
               })),
             });

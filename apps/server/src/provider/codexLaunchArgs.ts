@@ -24,13 +24,7 @@ export const codexAppServerArgs = (launchArgs?: string, strictConfigVersion?: st
     (strictConfigVersion != null &&
       parseSemver(strictConfigVersion) !== null &&
       compareSemverVersions(strictConfigVersion, "0.154.0") >= 0);
-  return [
-    "app-server",
-    ...(setUnloadDelay ? ["-c", "thread_unload_delay_secs=0"] : []),
-    "-c",
-    "plugins.codex-app-tools@openai-bundled.enabled=false",
-    ...args,
-  ];
+  return ["app-server", ...(setUnloadDelay ? ["-c", "thread_unload_delay_secs=0"] : []), ...args];
 };
 
 interface LaunchArgFilter {

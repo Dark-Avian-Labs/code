@@ -1,10 +1,9 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import { msg, type Msg } from "gt-react";
 
 import completionUrl from "./assets/notification-completion.mp3";
 import inputUrl from "./assets/notification-input.mp3";
-import { isElectron } from "./env";
 
 type NotificationMode = ClientSettings["notificationMode"];
 export const NOTIFICATION_MODE_LABELS = {
@@ -84,13 +83,8 @@ export function setNotificationBadge(count: number) {
 
 let audioContext: AudioContext | undefined;
 const buffers = new Map<string, Promise<AudioBuffer>>();
-const playing = new Set<string>();
-let suspending: Promise<void> | undefined;
-
-function suspendIfIdle(context: AudioContext) {
-  // Otherwise Chromium holds the Bluetooth output open for ~30s after the chime.
-  if (isElectron && playing.size === 0) suspending = context.suspend().catch(() => undefined);
-}
+/** When each sound's current playback ends, on the audio context's clock. */
+const playingUntil = new Map<string, number>();
 
 function loadNotificationBuffer(context: AudioContext, url: string): Promise<AudioBuffer> {
   let buffer = buffers.get(url);
@@ -113,10 +107,8 @@ export function unlockNotificationAudio() {
   if (typeof AudioContext === "undefined") return;
   const firstUnlock = audioContext === undefined;
   audioContext ??= new AudioContext();
-  // Electron can resume on demand. A click or keypress shouldn't reopen its audio device.
-  if (!isElectron) void audioContext.resume().catch(() => undefined);
+  void audioContext.resume().catch(() => undefined);
   if (!firstUnlock) return;
-  suspendIfIdle(audioContext);
   // Fetch and decode during interaction so the first alert is ready when the thread finishes.
   for (const url of [completionUrl, inputUrl]) {
     void loadNotificationBuffer(audioContext, url).catch(() => undefined);
@@ -127,32 +119,19 @@ export async function playNotificationSound(
   kind: "completion" | "input",
   shouldPlay: () => boolean,
 ) {
-  if (!audioContext) return;
+  if (!audioContext || audioContext.state !== "running") return;
   const context = audioContext;
   const url = kind === "completion" ? completionUrl : inputUrl;
   try {
     const decoded = await loadNotificationBuffer(context, url);
-    if (!shouldPlay()) return;
-    // A suspend still in flight would freeze a chime started now, and its slot would never free.
-    if (isElectron) await suspending;
-    if (isElectron && context.state === "suspended") {
-      await context.resume();
-      if (!shouldPlay()) {
-        suspendIfIdle(context);
-        return;
-      }
-    }
+    if (!shouldPlay() || context.state !== "running") return;
     // Coalesce same-sound bursts after decode to avoid clipping; input and completion alerts keep separate slots.
-    if (context.state !== "running" || playing.has(url)) return;
+    if (context.currentTime < (playingUntil.get(url) ?? 0)) return;
     const source = context.createBufferSource();
     source.buffer = decoded;
     source.connect(context.destination);
-    source.onended = () => {
-      playing.delete(url);
-      suspendIfIdle(context);
-    };
     source.start();
-    playing.add(url);
+    playingUntil.set(url, context.currentTime + decoded.duration);
   } catch {
     // A failed load is retried on the next alert.
   }

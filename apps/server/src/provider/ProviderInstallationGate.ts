@@ -1,4 +1,4 @@
-import type { ProviderInstanceId } from "@t3tools/contracts";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -169,8 +169,8 @@ export const make = (marker: InstallingMarker) => {
     const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const acquireAndDrain = Effect.gen(function* () {
-          for (const gate of instanceGates) yield* gate.turnstile.takeScoped(1);
+        for (const gate of instanceGates) yield* gate.turnstile.takeScoped(1);
+        const drain = Effect.gen(function* () {
           for (const gate of instanceGates) yield* gate.room.takeScoped(ROOM_PERMITS);
           // No launch can register another session while all rooms are held. Wake every idle
           // check before waiting, so a busy session doesn't delay teardown of its siblings.
@@ -180,10 +180,10 @@ export const make = (marker: InstallingMarker) => {
           for (const session of sessions) yield* Deferred.await(session.closed);
         });
         if (options !== undefined) {
-          const drained = yield* acquireAndDrain.pipe(Effect.timeoutOption(options.drainTimeout));
-          if (Option.isNone(drained)) return yield* options.onTimeout;
+          if (Option.isNone(yield* drain.pipe(Effect.timeoutOption(options.drainTimeout))))
+            return yield* options.onTimeout;
         } else {
-          yield* acquireAndDrain;
+          yield* drain;
         }
         // Marked only once this server's own work has drained, so other servers wait for the
         // install alone.

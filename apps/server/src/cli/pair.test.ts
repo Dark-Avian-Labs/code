@@ -6,7 +6,8 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthStandardClientScopes, ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, expect, it } from "@effect/vitest";
@@ -18,8 +19,9 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 
@@ -744,26 +746,5 @@ describe("auth pairing create --base-url", () => {
 
       assert.equal(issued.pairUrl, `${new URL(baseUrl).origin}/pair#token=${issued.credential}`);
     }),
-  );
-});
-
-describe("t3 auth --ttl", () => {
-  it.effect("rejects a TTL whose expiry date cannot be represented", () =>
-    Effect.gen(function* () {
-      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cli-auth-ttl-"));
-      const auth = (command: ReadonlyArray<string>, ttl: string) =>
-        runCli(["auth", ...command, "--base-dir", baseDir, `--ttl=${ttl}`, "--json"]);
-      for (const ttl of ["100000000000d", "Infinity"]) {
-        for (const command of [
-          ["pairing", "create"],
-          ["session", "issue"],
-        ]) {
-          const error = yield* auth(command, ttl).pipe(Effect.flip);
-          expect(JSON.stringify(error)).toMatch(
-            /PairingCredentialIssueError|SessionCredentialIssueError/,
-          );
-        }
-      }
-    }).pipe(provideCliTestLayers),
   );
 });

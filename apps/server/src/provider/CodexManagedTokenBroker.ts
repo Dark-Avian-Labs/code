@@ -4,7 +4,8 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
-import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -47,8 +48,6 @@ const acquireListener = Effect.gen(function* () {
   const environmentId = yield* identity.getEnvironmentId;
   const platform = yield* HostProcess.Platform;
   const uid = yield* HostProcess.UserId;
-  const environment = yield* HostProcess.Environment;
-  const homeDirectory = yield* HostProcess.HomeDirectory;
   const owned = yield* Effect.acquireRelease(
     io(async () => {
       if (platform === "win32")
@@ -86,24 +85,7 @@ const acquireListener = Effect.gen(function* () {
           throw error;
         }
       };
-      // Shared temp directories can have unmapped owners in rootless containers.
-      const candidates = new Set([
-        environment.XDG_RUNTIME_DIR,
-        NodeOS.tmpdir(),
-        "/tmp",
-        "/var/tmp",
-        homeDirectory,
-      ]);
-      let lastError: unknown;
-      for (const candidate of candidates) {
-        if (!candidate || !NodePath.isAbsolute(candidate)) continue;
-        try {
-          return await acquireDirectory(candidate);
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      throw lastError;
+      return acquireDirectory(NodeOS.tmpdir()).catch(() => acquireDirectory("/tmp"));
     }),
     (owned) =>
       Effect.promise(async () => {

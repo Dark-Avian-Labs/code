@@ -19,11 +19,11 @@ export const SecretRequestAnswerInput = Schema.Struct({
   threadId: ThreadId,
   turnItemId: TurnItemId,
   answer: Schema.Union([
-    Schema.Struct({ type: Schema.Literal("save"), secret: Schema.NonEmptyString }),
+    Schema.Struct({ type: Schema.Literal("save"), secret: TrimmedNonEmptyString }),
     /** A request with `fields`: one value per field name; an optional field left empty is omitted. */
     Schema.Struct({
       type: Schema.Literal("save"),
-      values: Schema.Record(Schema.String, Schema.NonEmptyString),
+      values: Schema.Record(Schema.String, TrimmedNonEmptyString),
     }),
     Schema.Struct({ type: Schema.Literal("decline") }),
     /** Read once through a configured secret provider; only servers advertising `secretRequestReferences` accept it. */
@@ -33,10 +33,14 @@ export const SecretRequestAnswerInput = Schema.Struct({
 export type SecretRequestAnswerInput = typeof SecretRequestAnswerInput.Type;
 
 /** A key pasted into the composer, kept out of chat in an owner-only file like a `file` answer. */
-export const SecretStorePastedInput = Schema.Struct({
-  threadId: ThreadId,
-  value: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
-});
+export const SecretStorePastedInput = Schema.Union([
+  Schema.Struct({
+    threadId: ThreadId,
+    value: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+  }),
+  /** Read once through a configured secret provider; only servers advertising `pastedSecretReferences` accept it. */
+  Schema.Struct({ threadId: ThreadId, reference: SecretReference }),
+]);
 export type SecretStorePastedInput = typeof SecretStorePastedInput.Type;
 
 export const SecretStorePastedResult = Schema.Struct({ file: Schema.String });
@@ -65,8 +69,6 @@ const SECRET_REQUEST_FAILURE_MESSAGES = {
   read_failed: "Could not read the secret.",
   ref_unavailable:
     "That secretRef was already used or does not exist. Ask the user again with request_secret.",
-  ref_wrong_project:
-    "That secretRef was entered in another project. Ask with request_secret from a thread in the project that uses it.",
   ref_expired: "That secretRef expired. Ask the user again with request_secret.",
   consume_failed: "Could not use that secretRef. Try again.",
   not_a_file_request:

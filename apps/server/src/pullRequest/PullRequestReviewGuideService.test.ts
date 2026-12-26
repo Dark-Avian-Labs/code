@@ -9,14 +9,11 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Tracer from "effect/Tracer";
-import {
-  ProjectId,
-  SourceControlProviderKind,
-  TextGenerationError,
-  type PullRequestActivity,
-  type PullRequestRef,
-  type RepositoryIdentity,
-} from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { TextGenerationError } from "@t3tools/contracts/git";
+import type { PullRequestActivity, PullRequestRef } from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import type {
   ProviderChangeRequestDetail,
@@ -28,7 +25,6 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides.ts";
 import * as ProjectService from "../project/ProjectService.ts";
-import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -184,10 +180,10 @@ const makeService = (input: {
   readonly upperSha: string;
   readonly generate: TextGeneration.TextGeneration["Service"]["generateReviewGuide"];
   readonly stored: Deferred.Deferred<void>;
+  readonly activity?: PullRequestActivity;
+  readonly detail?: Partial<ProviderChangeRequestDetail>;
   readonly identity?: RepositoryIdentity;
   readonly locator?: RepositoryIdentity["locator"];
-  readonly trackedFolders?: ReadonlyArray<{ readonly path: string; readonly name: string }>;
-  readonly folderIdentities?: ReadonlyMap<string, RepositoryIdentity>;
   readonly worktreesDirectory?: string;
   readonly gitDriver?: GitVcsDriver.GitVcsDriver["Service"];
 }) =>
@@ -204,16 +200,15 @@ const makeService = (input: {
             ...(input.identity ?? ACME_APP),
             locator: input.locator ?? { ...ACME_APP.locator, remoteUrl: input.remote },
           },
-          trackedFolders: input.trackedFolders ?? [],
           createdAt: "2026-07-01T00:00:00.000Z",
           updatedAt: "2026-07-01T00:00:00.000Z",
         },
       ],
-      resolveRepositoryIdentity: (cwd) => Effect.succeed(input.folderIdentities?.get(cwd) ?? null),
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
-          getChangeRequest: () => Effect.succeed(changeRequestDetail(input.headSha)),
-          getChangeRequestActivity: () => Effect.succeed(activity),
+          getChangeRequest: () =>
+            Effect.succeed({ ...changeRequestDetail(input.headSha), ...input.detail }),
+          getChangeRequestActivity: () => Effect.succeed(input.activity ?? activity),
           getChangeRequestStack: () => Effect.succeed(stack(input)),
         }),
       ],
@@ -247,11 +242,6 @@ const makeService = (input: {
       ),
       Layer.provide(prHarness.layer),
       Layer.provide(Layer.succeed(ProjectService.ProjectService, prHarness.projectService)),
-      Layer.provide(
-        Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-          resolve: (cwd) => Effect.succeed(input.folderIdentities?.get(cwd) ?? null),
-        }),
-      ),
       Layer.provide(ProviderRegistry.layerEmpty),
       Layer.provide(Layer.succeed(TextGeneration.TextGeneration, textGeneration)),
       Layer.provide(
@@ -512,41 +502,100 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
     }),
   );
 
-  it.effect("writes a guide for a pull request in one of the project's tracked repositories", () =>
+  it.effect("includes settled overview threads after inline threads in settled review", () =>
     Effect.gen(function* () {
       const repositories = yield* makeRepositories;
-      // The project root is a checkout of another repository, which has none of the PR's commits.
-      const projectRoot = `${repositories.root}/project-root`;
-      yield* git(repositories.root, ["init", "--quiet", "--initial-branch=main", projectRoot]);
+      const settledReview = yield* Deferred.make<string>();
       const stored = yield* Deferred.make<void>();
+      const makeComment = (id: string, login: string | null, body: string) => ({
+        id,
+        author: login === null ? null : { login, name: null, avatarUrl: null },
+        body,
+        createdAt: "2026-07-01T00:00:00Z",
+        url: null,
+      });
       const service = yield* makeService({
         ...repositories,
-        workspace: projectRoot,
         stored,
-        identity: {
-          ...ACME_APP,
-          canonicalKey: "github.com/acme/other",
-          displayName: "acme/other",
-          name: "other",
-        },
-        trackedFolders: [{ path: repositories.workspace, name: "app" }],
-        folderIdentities: new Map<string, RepositoryIdentity>([
-          [
-            repositories.workspace,
+        activity: {
+          ...activity,
+          reviewThreads: [
             {
-              ...ACME_APP,
-              provider: SourceControlProviderKind.make("github"),
-              locator: { ...ACME_APP.locator, remoteUrl: repositories.remote },
+              id: "inline-resolved",
+              path: "src/a.ts",
+              line: 3,
+              side: "right",
+              isResolved: true,
+              isOutdated: false,
+              comments: [makeComment("c1", "alice", "Keep inline check.")],
             },
           ],
-        ]),
-        generate: () => Effect.succeed({ stops: [] }),
+          overviewThreads: [
+            {
+              id: "overview-resolved",
+              path: null,
+              line: null,
+              side: "right",
+              isResolved: true,
+              isOutdated: false,
+              comments: [makeComment("c2", "bob", "Drop the legacy fallback.")],
+            },
+            {
+              id: "overview-unresolved",
+              path: null,
+              line: null,
+              side: "right",
+              isResolved: false,
+              isOutdated: false,
+              comments: [makeComment("c3", "carol", "Still open.")],
+            },
+            {
+              id: "overview-outdated",
+              path: null,
+              line: null,
+              side: "right",
+              isResolved: false,
+              isOutdated: true,
+              comments: [makeComment("c4", "dave", "Old approach replaced.")],
+            },
+          ],
+        },
+        generate: (input) =>
+          Deferred.succeed(settledReview, input.settledReview).pipe(Effect.as({ stops: [] })),
       });
-      const runs = yield* watchRuns;
-      yield* runs.generate(service, reference);
-      const result = yield* runs.settled(service, reference);
-      assert.notStrictEqual(result.run?._tag, "Failed", JSON.stringify(result.run));
-      assert.strictEqual(result.guide?.headSha, repositories.headSha);
+      yield* service.generate(reference);
+      assert.strictEqual(
+        yield* Deferred.await(settledReview),
+        [
+          "- src/a.ts (resolved, alice): Keep inline check.",
+          "- overview (resolved, bob): Drop the legacy fallback.",
+          "- overview (outdated, dave): Old approach replaced.",
+        ].join("\n"),
+      );
+      yield* Deferred.await(stored);
     }),
+  );
+
+  it.effect.each(["feature", "upper"] as const)(
+    "measures a pull request landed by merging %s from before the merge",
+    (branch) =>
+      Effect.gen(function* () {
+        const repositories = yield* makeRepositories;
+        const { remote } = repositories;
+        yield* git(remote, ["checkout", "--quiet", "stack-base"]);
+        yield* git(remote, ["merge", "--quiet", "--no-ff", "-m", "Land it", branch]);
+        const stored = yield* Deferred.make<void>();
+        const service = yield* makeService({
+          ...repositories,
+          stored,
+          detail: { state: "merged", mergedAt: "2026-07-03T00:00:00Z" },
+          generate: () => Effect.succeed({ stops: [] }),
+        });
+        const runs = yield* watchRuns;
+        yield* runs.generate(service, reference);
+        const result = yield* runs.settled(service, reference);
+        assert.notStrictEqual(result.run?._tag, "Failed", JSON.stringify(result.run));
+        assert.deepStrictEqual(result.guide?.stops[0]?.files, [{ path: "feature.txt" }]);
+      }),
   );
 });

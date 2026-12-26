@@ -3,6 +3,9 @@
 # (dependency install, Chromium) lives in update-content.sh.
 set -euo pipefail
 
+# Docker creates ~/.cache root-owned as the parent of the pnpm volume mount.
+sudo install -d -o "$(id -un)" -g "$(id -gn)" "$HOME/.cache" "$HOME/.cache/pnpm"
+
 # The Vite+ CLI is the repo task runner (vp i, vp run dev, vp test run).
 # Download to a file first: a curl failure inside $( ) would yield an empty
 # script and a false success. VP_NODE_MANAGER=no skips the installer's node
@@ -27,7 +30,7 @@ sudo ln -sf "$VP_BIN_DIR/vp" /usr/local/bin/vp
 # First-run terminal notice, rendered by the devcontainers base image.
 sudo mkdir -p /usr/local/etc/vscode-dev-containers
 sudo tee /usr/local/etc/vscode-dev-containers/first-run-notice.txt >/dev/null <<'EOF'
-DAL Code devcontainer
+T3 Code devcontainer
 
   vp run dev            start server + web, then open the pairing URL it
                         prints (the bare forwarded port will not authenticate)

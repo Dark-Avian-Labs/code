@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import { processOutput } from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -7,7 +7,7 @@ import { assert, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsSourceControlProvider from "./AzureDevOpsSourceControlProvider.ts";
@@ -29,15 +29,6 @@ it("reads the signed-in Azure account and says when az is signed out", () => {
       }),
     ).status,
     "unauthenticated",
-  );
-  assert.deepStrictEqual(
-    parseAuth(processOutput("https://tfs.example.com/DefaultCollection/_apis/projects/1\n")),
-    {
-      status: "authenticated",
-      account: Option.none(),
-      host: Option.some("tfs.example.com"),
-      detail: Option.none(),
-    },
   );
   assert.strictEqual(parseAuth(processOutput("\n")).status, "unknown");
 });

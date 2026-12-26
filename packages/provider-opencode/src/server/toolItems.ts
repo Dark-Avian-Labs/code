@@ -1,4 +1,4 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
@@ -117,6 +117,14 @@ function patchChanges(metadata: unknown) {
   });
 }
 
+function singlePatchPath(input: Record<string, unknown>) {
+  const patch = recordText(input, "patchText");
+  if (!patch || /^\*\*\* Move to:/m.test(patch)) return undefined;
+  const [first, second] = patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File:(.*)/gm);
+  if (second) return undefined;
+  return first?.[1]?.trim() || undefined;
+}
+
 function openCodeFileOperation(status: string | undefined) {
   switch (status) {
     case "added":
@@ -126,6 +134,19 @@ function openCodeFileOperation(status: string | undefined) {
     case "deleted":
       return "delete" as const;
   }
+}
+
+// For calls without a file status, as in OpenCode 1. There an `edit` without `oldString` may create
+// or overwrite the file, so it stays unknown.
+function statuslessFileOperation(
+  toolName: string,
+  input: Record<string, unknown>,
+  completedMetadata: unknown,
+) {
+  if (toolName === "edit") return recordText(input, "oldString") ? "edit" : undefined;
+  if (toolName !== "write") return undefined;
+  const exists = (completedMetadata as { readonly exists?: unknown } | null | undefined)?.exists;
+  return typeof exists === "boolean" ? (exists ? "edit" : "create") : undefined;
 }
 
 // OpenCode 2 reports each file's unified patch and line counts under metadata.files.
@@ -355,7 +376,6 @@ export function openCodeToolTurnItem(
     readonly output: string | undefined;
     readonly completedMetadata: unknown;
     readonly files?: ReadonlyArray<{ readonly uri: string; readonly mime: string }> | undefined;
-    readonly hostPlatform: NodeJS.Platform;
   },
 ): OrchestrationV2TurnItem {
   const unwrappedProxy = unwrapT3ToolCallProxy({ toolName: tool.name, args: tool.input });
@@ -370,10 +390,6 @@ export function openCodeToolTurnItem(
         ...base,
         type: "command_execution",
         input: recordString(input, "command", "cmd") ?? stableJson(input),
-        // On Windows OpenCode's bash tool falls back to cmd or PowerShell without Git Bash.
-        ...(tool.name === "bash" && tool.hostPlatform !== "win32"
-          ? { shell: "posix" as const }
-          : {}),
         ...commandDescription(input),
         ...(output === undefined ? {} : { output }),
         ...(exitCode === undefined ? {} : { exitCode }),
@@ -387,10 +403,8 @@ export function openCodeToolTurnItem(
         recordString(tool.completedMetadata, "diff", "patch") ??
         filePatches.diffStr ??
         (base.status === "failed" && output?.trim() ? output : undefined);
-      const files =
-        tool.name === "apply_patch" || tool.name === "patch"
-          ? patchChanges(tool.completedMetadata)
-          : [];
+      const isPatch = tool.name === "apply_patch" || tool.name === "patch";
+      const files = isPatch ? patchChanges(tool.completedMetadata) : [];
       // Clients read the diff of a lone add or delete change as raw file contents.
       const lone = files.length === 1 && ["add", "delete"].includes(files[0]?.operation ?? "");
       const changes = lone ? [] : files;
@@ -398,7 +412,8 @@ export function openCodeToolTurnItem(
         ? files[0]?.operation === "add"
           ? "create"
           : "delete"
-        : filePatches.operation;
+        : (filePatches.operation ??
+          statuslessFileOperation(tool.name, input, tool.completedMetadata));
       return {
         ...base,
         type: "file_change",
@@ -406,6 +421,9 @@ export function openCodeToolTurnItem(
           recordString(input, "filePath", "path", "file") ??
           files[0]?.path ??
           filePatches.path ??
+          (isPatch && (base.status === "running" || base.status === "failed")
+            ? singlePatchPath(input)
+            : undefined) ??
           tool.name,
         ...(oldStr === undefined ? {} : { oldStr }),
         ...(newStr === undefined ? {} : { newStr }),

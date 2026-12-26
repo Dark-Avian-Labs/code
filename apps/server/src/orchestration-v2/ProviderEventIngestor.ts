@@ -1,54 +1,55 @@
 import {
   NodeId,
   CommandId,
-  isOrchestrationV2WorkActive,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2StoredEvent,
-  type OrchestrationV2PlanArtifact,
-  type OrchestrationV2Run,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2ThreadProjection,
-  type ModelSelection,
-  OrchestrationV2ProviderTurn,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RawEventId,
   RunAttemptId,
   RunId,
-  type RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts";
+  type RuntimeRequestId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  isOrchestrationV2WorkActive,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2StoredEvent,
+  OrchestrationV2ProviderTurn,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
 
 import { AgentScope } from "@t3tools/shared/AgentScope";
-import * as ServerConfig from "../config.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   ProviderTurnAnalytics,
   type ProviderTurnAnalyticsContext,
 } from "../telemetry/ProviderUsageAnalytics.ts";
+import { TOOL_COUNT_FIELDS, type ToolCountField } from "../telemetry/eventProjection.ts";
+import { countToolNames, toolNameKey } from "../telemetry/toolNames.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { isLaunchNoticeItem } from "./NotificationMailbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import {
-  storeServedToolOutputImages,
-  stripUnservedToolOutputImageBytes,
-} from "./toolOutputImageBytes.ts";
+import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
+import { capToolItemForStorage } from "./toolItemStorage.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -236,6 +237,8 @@ export interface ProviderEventIngestorV2Shape {
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2DomainEvent>, ProviderEventIngestorV2Error>;
   readonly ingestNormalized: (
     input: ProviderEventIngestInput & {
+      /** The event may be stale: drop it if it would reopen work that ended after its snapshot. */
+      readonly keepLaterEnd?: boolean;
       readonly writeIfRunCurrent?: {
         readonly runId: RunId;
         readonly activeAttemptId: RunAttemptId;
@@ -291,9 +294,6 @@ export const layer: Layer.Layer<
   | ProjectionStore.ProjectionStoreV2
   | ThreadCommandExecutor.ThreadCommandExecutor
   | ProviderInstanceRegistry.ProviderInstanceRegistry
-  | ServerConfig.ServerConfig
-  | FileSystem.FileSystem
-  | Path.Path
 > = Layer.effect(
   ProviderEventIngestorV2,
   Effect.gen(function* () {
@@ -306,11 +306,20 @@ export const layer: Layer.Layer<
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
-    const imageStoreContext = yield* Effect.context<
-      ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
-    >();
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
+    // Events built here pass the domain schema; events assembled elsewhere (rewind retirements) do not.
+    const decodedEvents = new WeakSet<OrchestrationV2DomainEvent>();
+    // When each open provider turn first produced reasoning, a plan or text, for `ttftMs`.
+    const firstOutputAt = new Map<string, number>();
+    // The tool call items each open provider turn made, by item id, for the Full tool counts.
+    // A generic tool call also keeps the key its name is counted under.
+    interface CountedTool {
+      readonly field: ToolCountField;
+      readonly name?: string;
+    }
+    const toolItems = new Map<string, Map<string, CountedTool>>();
+    const MAX_COUNTED_TOOL_ITEMS = 10_000;
 
     const makeDomainEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -323,7 +332,6 @@ export const layer: Layer.Layer<
           readonly runId?: RunId | null;
           readonly nodeId?: NodeId | null;
           readonly occurredAt?: DateTime.Utc;
-          readonly backgroundRosterOnly?: true;
         },
       ) {
         const threadId = payloadInput.threadId ?? input.threadId;
@@ -332,7 +340,7 @@ export const layer: Layer.Layer<
           providerSessionId: input.providerSessionId,
         });
         const occurredAt = payloadInput.occurredAt ?? (yield* DateTime.now);
-        return yield* decodeDomainEvent(
+        const event = yield* decodeDomainEvent(
           compactUndefined({
             id: eventId,
             type: payloadInput.type,
@@ -344,9 +352,10 @@ export const layer: Layer.Layer<
             rawEventId: input.rawEventId,
             occurredAt,
             payload: payloadInput.payload,
-            backgroundRosterOnly: payloadInput.backgroundRosterOnly,
           }),
         );
+        decodedEvents.add(event);
+        return event;
       });
 
     const dismissNativeRequests = Effect.fn("ProviderEventIngestor.dismissNativeRequests")(
@@ -400,6 +409,49 @@ export const layer: Layer.Layer<
           Effect.map(({ providerTurns }) => providerTurns[0]),
           Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }),
         );
+
+    /** Stop and session release end stored work directly, without passing through the event stream. */
+    const endedAfterSnapshot = Effect.fn("ProviderEventIngestor.endedAfterSnapshot")(function* (
+      input: ProviderEventIngestInput,
+    ) {
+      const { event } = input;
+      const snapshot =
+        event.type === "subagent.updated"
+          ? event.subagent
+          : event.type === "node.updated"
+            ? event.node
+            : event.type === "turn_item.updated"
+              ? event.turnItem
+              : event.type === "provider_turn.updated"
+                ? event.providerTurn
+                : undefined;
+      if (snapshot === undefined || !isOrchestrationV2WorkActive(snapshot.status)) return false;
+      const takenAt = "updatedAt" in snapshot ? snapshot.updatedAt : snapshot.startedAt;
+      if (takenAt === null) return false;
+      const stored =
+        event.type === "subagent.updated"
+          ? (yield* projections.getThreadRecords(event.subagent.threadId, ["subagents"], {
+              subagentIds: [event.subagent.id],
+            })).subagents[0]
+          : event.type === "node.updated"
+            ? (yield* projections.getThreadRecords(event.node.threadId, ["nodes"], {
+                nodeIds: [event.node.id],
+              })).nodes[0]
+            : event.type === "turn_item.updated"
+              ? yield* projections.getTurnItem({
+                  threadId: event.turnItem.threadId,
+                  itemId: event.turnItem.id,
+                })
+              : event.type === "provider_turn.updated"
+                ? yield* storedProviderTurn(event.threadId ?? input.threadId, event.providerTurn.id)
+                : undefined;
+      return (
+        stored != null &&
+        !isOrchestrationV2WorkActive(stored.status) &&
+        stored.completedAt !== null &&
+        DateTime.isGreaterThan(stored.completedAt, takenAt)
+      );
+    });
 
     /** The root turn's `turn.terminal` ends its stored provider turn; adapters need not repeat it. */
     const endRootProviderTurn = Effect.fn("ProviderEventIngestor.endRootProviderTurn")(function* (
@@ -536,8 +588,6 @@ export const layer: Layer.Layer<
               ...thread,
               settledOverride: null,
               settledAt: null,
-              activeOrderKey: null,
-              activeOrderAt: null,
               unsettledAt: now,
               updatedAt: now,
             },
@@ -703,9 +753,6 @@ export const layer: Layer.Layer<
               const updated = yield* makeDomainEvent(input, {
                 type: "provider-thread.updated",
                 threadId,
-                ...(input.event.backgroundRosterOnly === true
-                  ? { backgroundRosterOnly: true }
-                  : {}),
                 payload: input.event.providerThread,
               });
               return input.event.retainedNativeTurnIds === undefined
@@ -771,20 +818,52 @@ export const layer: Layer.Layer<
                   nodeId: input.event.message.nodeId,
                 }),
               ];
-            case "turn_item.updated":
+            case "turn_item.updated": {
+              const { type, providerTurnId } = input.event.turnItem;
+              const outputKey = `${input.providerInstanceId}:${providerTurnId}`;
+              // A late update of a turn already reported must not start its entries again.
+              const open = providerTurnId != null && !completedTurnAnalytics.has(outputKey);
+              if (
+                open &&
+                (type === "assistant_message" ||
+                  type === "reasoning" ||
+                  type === "proposed_plan") &&
+                !firstOutputAt.has(outputKey)
+              ) {
+                firstOutputAt.set(outputKey, yield* Clock.currentTimeMillis);
+                if (firstOutputAt.size > 4096) {
+                  firstOutputAt.delete(firstOutputAt.keys().next().value!);
+                }
+              }
+              if (open && Object.hasOwn(TOOL_COUNT_FIELDS, type)) {
+                const items = toolItems.get(outputKey) ?? new Map<string, CountedTool>();
+                const { turnItem } = input.event;
+                // Each update of an item arrives here, so the count is by item id, up to a cap.
+                if (items.size < MAX_COUNTED_TOOL_ITEMS || items.has(turnItem.id)) {
+                  items.set(turnItem.id, {
+                    field: TOOL_COUNT_FIELDS[type as keyof typeof TOOL_COUNT_FIELDS],
+                    ...(turnItem.type === "dynamic_tool"
+                      ? { name: toolNameKey(turnItem.toolName) }
+                      : {}),
+                  });
+                }
+                toolItems.set(outputKey, items);
+                if (toolItems.size > 4096) toolItems.delete(toolItems.keys().next().value!);
+              }
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
                   threadId: input.event.turnItem.threadId,
-                  payload: boundFileChangeForStorage(
-                    yield* storeServedToolOutputImages(
+                  payload: capToolItemForStorage(
+                    boundFileChangeForStorage(
                       stripUnservedToolOutputImageBytes(input.event.turnItem),
-                    ).pipe(Effect.provide(imageStoreContext)),
+                    ),
                   ),
                   runId: input.event.turnItem.runId,
                   nodeId: input.event.turnItem.nodeId,
                 }),
               ];
+            }
             case "runtime_request.updated":
               return [
                 yield* makeDomainEvent(input, {
@@ -833,19 +912,13 @@ export const layer: Layer.Layer<
                 (item?.type !== "user_message" && item?.type !== "notification") ||
                 item.runId !== input.event.runId ||
                 item.status === input.event.status ||
-                (item.status !== "pending" && item.status !== "completed")
+                (item.status !== "pending" && item.status !== "completed") ||
+                // A launch notice the provider dropped unread stays pending so it is requeued.
+                (input.event.status === "cancelled" && isLaunchNoticeItem(item))
               ) {
                 return [];
               }
               const occurredAt = yield* DateTime.now;
-              // Turn-end confirmation without atPromptStart only proves an earlier steer was
-              // absorbed; stamping turn-end time would make settleAfterRun treat it as newer.
-              const completedAt =
-                input.event.status === "pending"
-                  ? null
-                  : input.event.status === "completed" && !input.event.atPromptStart
-                    ? (item.startedAt ?? occurredAt)
-                    : occurredAt;
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
@@ -853,7 +926,7 @@ export const layer: Layer.Layer<
                   payload: {
                     ...item,
                     status: input.event.status,
-                    completedAt,
+                    completedAt: input.event.status === "pending" ? null : occurredAt,
                     updatedAt: occurredAt,
                   },
                   runId: item.runId,
@@ -886,18 +959,14 @@ export const layer: Layer.Layer<
               const reported = (yield* agentScope.oomKilled(input.threadId))
                 ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
                 : input.event.failure;
-              // A proxied CLI can drop the reset time or report only a bare 429. The hub knows
-              // when its pool refills, but only a fresh reading proves that a 429 is a usage limit.
-              const askHub =
-                reported.class === "usage_limit"
-                  ? reported.resetAt == null
-                  : input.event.rateLimited === true && reported.code !== "oom_kill";
-              const endpoint = askHub
-                ? (yield* Effect.flatMap(
-                    instances.getInstance(input.providerInstanceId),
-                    (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
-                  ))?.auth.endpoint
-                : undefined;
+              // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
+              const endpoint =
+                reported.class === "usage_limit" && reported.resetAt == null
+                  ? (yield* Effect.flatMap(
+                      instances.getInstance(input.providerInstanceId),
+                      (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
+                    ))?.auth.endpoint
+                  : undefined;
               const hubResetAt =
                 endpoint === undefined
                   ? null
@@ -916,15 +985,10 @@ export const layer: Layer.Layer<
                     }).pipe(
                       Effect.orElseSucceed(() => null),
                       Effect.flatMap((model) =>
-                        usageLimitResets.resetAt(input.event.driver, endpoint, model, {
-                          freshOnly: reported.class !== "usage_limit",
-                        }),
+                        usageLimitResets.resetAt(input.event.driver, endpoint, model),
                       ),
                     );
-              const failure =
-                hubResetAt === null
-                  ? reported
-                  : { ...reported, class: "usage_limit" as const, resetAt: hubResetAt };
+              const failure = hubResetAt === null ? reported : { ...reported, resetAt: hubResetAt };
               return [
                 ...ended,
                 yield* makeDomainEvent(input, {
@@ -1008,6 +1072,13 @@ export const layer: Layer.Layer<
               return yield* eventSink
                 .write({
                   ...(compareAtCommit && { skipUnchangedNode: true }),
+                  ...(input.keepLaterEnd === true && {
+                    onlyIf: endedAfterSnapshot(input).pipe(
+                      Effect.map((ended) => !ended),
+                      Effect.orDie,
+                    ),
+                  }),
+                  ...(events.every((event) => decodedEvents.has(event)) && { decoded: true }),
                   guardPendingRequestCancellations,
                   ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                   ...(input.event.type === "steer.updated" &&
@@ -1135,9 +1206,29 @@ export const layer: Layer.Layer<
                     const oldest = completedTurnAnalytics.values().next().value;
                     if (oldest !== undefined) completedTurnAnalytics.delete(oldest);
                   }
+                  const outputAt = firstOutputAt.get(key);
+                  firstOutputAt.delete(key);
+                  const counted = [...(toolItems.get(key)?.values() ?? [])];
+                  const toolCounts: Partial<Record<ToolCountField, number>> = {};
+                  for (const { field } of counted) {
+                    toolCounts[field] = (toolCounts[field] ?? 0) + 1;
+                  }
+                  toolItems.delete(key);
                   yield* analytics.turnCompleted({
                     driver: input.event.driver,
                     providerTurn,
+                    toolCounts,
+                    toolNameCounts: countToolNames(
+                      counted.flatMap(({ name }) => (name === undefined ? [] : [name])),
+                    ),
+                    ...(outputAt === undefined || providerTurn.startedAt === null
+                      ? {}
+                      : {
+                          ttftMs: Math.max(
+                            0,
+                            outputAt - DateTime.toEpochMillis(providerTurn.startedAt),
+                          ),
+                        }),
                     ...(input.analyticsContext === undefined
                       ? {}
                       : { context: input.analyticsContext }),

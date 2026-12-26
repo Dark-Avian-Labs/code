@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { createModelSelection } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -139,21 +139,12 @@ const generateCommitMessage = (turnEvents: ReadonlyArray<Record<string, unknown>
 
 it.effect("keeps Pi's raw error text out of the error", () =>
   Effect.gen(function* () {
-    for (const [errorMessage, expected] of [
-      ["Invalid API key sk-test-SECRET123", "reported an error."],
-      [
-        '{"error":{"code":429,"message":"Quota exceeded for key AIzaSECRET123","status":"RESOURCE_EXHAUSTED"}}',
-        "returned HTTP 429.",
-      ],
-      [
-        'Mistral API error (429): {"object":"error","message":"Rate limit exceeded for SECRET123"}',
-        "returned HTTP 429.",
-      ],
-    ] as const) {
-      const error = yield* generateCommitMessage([failedTurnWith(errorMessage)]).pipe(Effect.flip);
-      assert.equal(error.detail, `Pi could not generate text: the model provider ${expected}`);
-      assert.notInclude(error.message, "SECRET123");
-    }
+    const error = yield* generateCommitMessage([
+      failedTurnWith("Invalid API key sk-test-SECRET123"),
+    ]).pipe(Effect.flip);
+
+    assert.equal(error.detail, "Pi could not generate text: the model provider reported an error.");
+    assert.notInclude(error.message, "SECRET123");
   }),
 );
 

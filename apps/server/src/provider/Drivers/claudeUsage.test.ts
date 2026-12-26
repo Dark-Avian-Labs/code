@@ -1,62 +1,28 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, expect, it } from "@effect/vitest";
-import { ClaudeSettings, ProviderInstanceId } from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
-import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
+import { describe, expect, it } from "@effect/vitest";
 
-import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
-import { claudeUsageFormat, claudeUsageReader, parseClaudeLine } from "./claudeUsage.ts";
+import { parseRateTable, priceUsageWithCacheSavings } from "../../usage/usagePricing.ts";
+import { claudeUsageFormat, parseClaudeLine } from "./claudeUsage.ts";
 
-const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
-
-function claudeLine(overrides: {
-  messageId: string;
-  contentType: string;
-  model?: string;
-  outputTokens?: number;
-  speed?: string;
-}): string {
+function claudeLine(input: { messageId: string; contentType: string }): string {
   return JSON.stringify({
     type: "assistant",
     timestamp: "2026-08-07T04:05:13.944Z",
     sessionId: "5a128faa-8253-489e-b935-6c08e8e670c0",
     cwd: "/home/theo/project",
     message: {
-      id: overrides.messageId,
+      id: input.messageId,
       role: "assistant",
-      model: overrides.model ?? "claude-fable-5",
-      content: [{ type: overrides.contentType }],
+      model: "claude-fable-5",
+      content: [{ type: input.contentType }],
       usage: {
         input_tokens: 2,
         cache_creation_input_tokens: 66818,
         cache_read_input_tokens: 1000,
-        output_tokens: overrides.outputTokens ?? 286,
-        ...(overrides.speed === undefined ? {} : { speed: overrides.speed }),
+        output_tokens: 286,
       },
     },
   });
 }
-
-it.layer(NodeServices.layer)("claudeUsageReader", (it) => {
-  it.effect("reads history from CLAUDE_CONFIG_DIR verbatim, trailing space included", () =>
-    Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const home = path.resolve("claude home ");
-      assert(claudeUsageReader.kind === "transcripts");
-      const directories = yield* claudeUsageReader.directories(
-        {
-          config: decodeClaudeSettings({ homePath: "" }),
-          environment: { CLAUDE_CONFIG_DIR: home },
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          configured: true,
-        },
-        { awaitRefresh: false },
-      );
-      expect(directories).toEqual([{ dir: path.join(home, "projects") }]);
-    }),
-  );
-});
 
 describe("parseClaudeLine", () => {
   it("extracts token totals and a dedupe key", () => {
@@ -209,6 +175,6 @@ describe("Claude cache write pricing", () => {
 
     if (record === undefined) throw new Error("expected a usage record");
     // 0.4M x $6.25/M + 0.6M x $10/M
-    expect(priceUsage(rates, record).costUsd).toBeCloseTo(8.5, 9);
+    expect(priceUsageWithCacheSavings(rates, record).costUsd).toBeCloseTo(8.5, 9);
   });
 });

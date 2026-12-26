@@ -1,17 +1,14 @@
-import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { graphemeSegmenter } from "@t3tools/shared/graphemes";
 
-import {
-  type CommandId,
-  type EventId,
-  MAX_SCRIPT_ID_LENGTH,
-  type ModelSelection,
-  type ProjectIconOverride,
-  ProjectId,
+import { type CommandId, type EventId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadEnvMode } from "@t3tools/contracts/environment";
+import { MAX_SCRIPT_ID_LENGTH, SCRIPT_RUN_COMMAND_PATTERN } from "@t3tools/contracts/keybindings";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  ProjectIconOverride,
   ProjectScript,
-  type ProjectTrackedFolder,
-  SCRIPT_RUN_COMMAND_PATTERN,
-  type ThreadEnvMode,
-} from "@t3tools/contracts";
+  ProjectTrackedFolder,
+} from "@t3tools/contracts/project";
 import { countProjectMonogramGraphemes } from "@t3tools/shared/projectMonogram";
 import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
@@ -111,11 +108,6 @@ export interface ProjectCommandState {
 }
 
 const isScriptRunCommand = Schema.is(SCRIPT_RUN_COMMAND_PATTERN);
-const hasAtMostOneSettleScript = Schema.is(
-  Schema.Array(ProjectScript).check(
-    Schema.makeFilter((scripts) => scripts.filter((script) => script.runOnSettle).length <= 1),
-  ),
-);
 
 /** Read state and commit the planned event under the project lock. */
 export function planProjectCommand(input: {
@@ -142,7 +134,7 @@ export function planProjectCommand(input: {
           workspaceRoot,
           conflictingProjectId: state.workspaceOwner.projectId,
         });
-  const validateScripts = (
+  const invalidScriptId = (
     scripts: ReadonlyArray<ProjectScript> | undefined,
     existingIds?: ReadonlySet<string>,
   ) => {
@@ -153,11 +145,6 @@ export function planProjectCommand(input: {
           `Script IDs must be 1-${MAX_SCRIPT_ID_LENGTH} lowercase letters, digits or hyphens, starting with a letter or digit (got ${script.id.length} characters).`,
         );
       }
-    }
-    if (!hasAtMostOneSettleScript(scripts)) {
-      return invariant(
-        "Only one project script can have runOnSettle enabled. Combine the commands in one script.",
-      );
     }
     return undefined;
   };
@@ -180,7 +167,7 @@ export function planProjectCommand(input: {
           `Project '${command.projectId}' already exists and cannot be created twice.`,
         );
       }
-      const scriptError = validateScripts(command.scripts);
+      const scriptError = invalidScriptId(command.scripts);
       if (scriptError !== undefined) return scriptError;
       const conflict = requireWorkspaceAvailable(command.workspaceRoot);
       if (conflict !== undefined) return Result.fail(conflict);
@@ -215,7 +202,7 @@ export function planProjectCommand(input: {
       }
       if (command.scripts !== undefined) {
         // Allow editing or removing persisted invalid script ids, while rejecting new invalid ids.
-        const scriptError = validateScripts(
+        const scriptError = invalidScriptId(
           command.scripts,
           new Set(project.scripts.map((script) => script.id)),
         );

@@ -366,7 +366,6 @@ export const IssueListProjectError = Schema.Struct({
   projectId: ProjectId,
   projectTitle: TrimmedNonEmptyString,
   message: TrimmedNonEmptyString,
-  reason: Schema.optional(Schema.Literal("unauthenticated")),
 });
 export type IssueListProjectError = typeof IssueListProjectError.Type;
 
@@ -694,13 +693,8 @@ export const IssueTrackerConnection = Schema.Struct({
   accountId: Schema.optional(IssueTrackerAccountId),
   /** A credential is stored. It may still be rejected, which `account` being null reports. */
   connected: Schema.Boolean,
-  /** Who the credential signs in as, or null when there is none, it was refused, or is `unverified`. */
+  /** Who the credential signs in as, or null when there is none or it was refused. */
   account: Schema.NullOr(TrimmedNonEmptyString),
-  /**
-   * The tracker could not check the stored credential (unreachable, rate-limited, an unexpected
-   * answer), so it was not refused. Absent from older servers, which report every failure as one.
-   */
-  unverified: Schema.optional(Schema.Boolean),
   /** Why a stored credential did not work, when it did not. */
   detail: Schema.NullOr(TrimmedNonEmptyString),
   /** The workspace the credential reaches, as its issue URLs name it; links elsewhere are foreign. */

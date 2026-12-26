@@ -1,12 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  WS_METHODS,
-  type ResolvedKeybindingsConfig,
-  type ServerConfig,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
   compileResolvedKeybindingsConfig,
@@ -328,11 +325,6 @@ describe("MasterSettingsInherit", () => {
                 command: "navigation.back",
                 replace: expect.objectContaining({ command: "navigation.back" }),
               },
-            },
-            {
-              environmentId: DEST_A,
-              method: WS_METHODS.serverRemoveKeybinding,
-              input: expect.objectContaining({ command: "navigation.back" }),
             },
           ]);
         }),

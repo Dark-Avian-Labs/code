@@ -1,13 +1,11 @@
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
-  EnvironmentId,
-  ProjectId,
-  ThreadId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -107,7 +105,7 @@ vi.mock("../state/use-atom-query-runner", () => ({
         ? AsyncResult.failure(Cause.fail(new Error("Family lookup failed")))
         : AsyncResult.success({ threads: state.familyThreads })
       : family === "worktreeThreadIds"
-        ? AsyncResult.success({ threadIds: state.worktreeThreadIds, managed: true })
+        ? AsyncResult.success({ threadIds: state.worktreeThreadIds })
         : family === "archivedShellSnapshot"
           ? (() => {
               state.onArchivedSnapshotRead?.();
@@ -442,6 +440,7 @@ describe("thread action permissions", () => {
       "clear-draft:thread",
       "release-uploads:side-chat",
       "clear-draft:side-chat",
+      "refresh-archive",
       "clear-terminal-ui",
     ]);
     expect(state.localEffects).not.toContain("clear-draft:fork");

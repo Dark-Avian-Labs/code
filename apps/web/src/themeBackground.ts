@@ -1,6 +1,6 @@
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { appAtomRegistry, subscribeAtomChanges } from "./rpc/atomRegistry";
 import { assetEnvironment } from "./state/assets";
@@ -74,7 +74,7 @@ export function applyThemeBackground(themeId: string | undefined): void {
           ?.background;
   const desktopBackground =
     environmentId === null &&
-    window.desktopBridge?.getClientPlatform() === "win32" &&
+    window.desktopBridge?.getClientPlatform?.() === "win32" &&
     window.desktopBridge.readLocalThemeBackground !== undefined;
   const key =
     themeId === undefined ||

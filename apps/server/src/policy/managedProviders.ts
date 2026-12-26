@@ -1,22 +1,26 @@
+import type {
+  ManagedProviderInstance,
+  ManagedProviderLimits,
+  ManagedPolicySummary,
+} from "@t3tools/contracts/managedPolicy";
 import {
-  AntigravitySettings,
-  ClaudeSettings,
-  CodexSettings,
   defaultInstanceIdForDriver,
-  disallowedProviderMessage,
-  type ManagedProviderInstance,
-  type ManagedProviderLimits,
-  type ManagedPolicySummary,
   ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
+  AntigravitySettings,
+  ClaudeSettings,
+  CodexSettings,
+  disallowedProviderMessage,
   resolveProviderInstanceEnabled,
-  type RuntimeMode,
   type ServerSettings,
-} from "@t3tools/contracts";
-import * as Struct from "effect/Struct";
+} from "@t3tools/contracts/settings";
 import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
+import { copilotClient } from "@t3tools/provider-copilot/client";
 import { cursorClient } from "@t3tools/provider-cursor/client";
 import { fxClient } from "@t3tools/provider-fx/client";
 import { kiroClient } from "@t3tools/provider-kiro/client";
@@ -43,6 +47,7 @@ const known = (
   ] as const;
 
 const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
+  copilotClient,
   cursorClient,
   fxClient,
   kiroClient,
@@ -385,25 +390,6 @@ export function makeManagedProviders(
         ProviderDriverKind.make(selection.instanceId),
     );
 
-  const PROJECT_SELECTION_KEYS = [
-    "textGenerationModelSelection",
-    "sourceControlWriterModelSelection",
-    "reviewGuideModelSelection",
-  ] as const;
-  // An omitted key follows the global selection, which is filtered the same way. Clients never
-  // see the selections hidden here, so an entry they rewrite (`next`) gets them back.
-  const limitProjectOverrides = (stored: ServerSettings, next?: ServerSettings) => {
-    const source = (next ?? stored).projectSettingsOverrides;
-    const limited = Object.entries(source).flatMap(([projectId, entry]) => {
-      const kept = stored.projectSettingsOverrides[projectId as keyof typeof source] ?? {};
-      const hidden = PROJECT_SELECTION_KEYS.filter((key) => !allowedSelection(stored, kept[key]));
-      if (hidden.length === 0) return [];
-      const value = next ? { ...Struct.pick(kept, hidden), ...entry } : Struct.omit(entry, hidden);
-      return [[projectId, value] as const];
-    });
-    return limited.length === 0 ? source : { ...source, ...Object.fromEntries(limited) };
-  };
-
   const cache = new WeakMap<ServerSettings, ServerSettings>();
   const applyLimits = (settings: ServerSettings): ServerSettings => {
     const cached = cache.get(settings);
@@ -444,7 +430,6 @@ export function makeManagedProviders(
       )
         ? settings.speechPostProcessingModelSelection
         : null,
-      projectSettingsOverrides: limitProjectOverrides(settings),
     };
     cache.set(settings, result);
     return result;
@@ -471,11 +456,7 @@ export function makeManagedProviders(
     const storedVariable = (name: string) =>
       stored?.environment?.find((existing) => variableKey(existing.name) === variableKey(name));
     const storedUnchanged = (variable: ProviderInstanceEnvironmentVariable) =>
-      (stored?.environment ?? []).some(
-        (existing) =>
-          variableKey(existing.name) === variableKey(variable.name) &&
-          sameVariable(variable, existing),
-      );
+      (stored?.environment ?? []).some((existing) => sameVariable(variable, existing));
     const echoed = (variable: ProviderInstanceEnvironmentVariable) =>
       !variable.sensitive &&
       pinned.some((pin) => pin.name === variable.name && pin.value === variable.value);
@@ -489,15 +470,11 @@ export function makeManagedProviders(
     }
     let environment: ReadonlyArray<ProviderInstanceEnvironmentVariable> = next.environment ?? [];
     for (const variable of pinned) {
-      const locked = rule.environment === "locked";
       const sent = environment.find(
         (existing) => variableKey(existing.name) === variableKey(variable.name),
       );
       const kept = storedVariable(variable.name);
-      if (
-        ((locked || kept === undefined) && sent !== undefined && echoed(sent)) ||
-        sameVariable(sent, kept)
-      ) {
+      if ((sent !== undefined && echoed(sent)) || sameVariable(sent, kept)) {
         // Put the user's own entries back where it was sent, or drop the echoed policy value.
         const storedEntries = (stored?.environment ?? []).filter(
           (existing) => variableKey(existing.name) === variableKey(variable.name),
@@ -509,7 +486,7 @@ export function makeManagedProviders(
           restored = true;
           return storedEntries;
         });
-      } else if (locked) {
+      } else if (rule.environment === "locked") {
         return {
           _tag: "Locked",
           path: `providerInstances.${instanceId}.environment.${variable.name}`,
@@ -538,17 +515,16 @@ export function makeManagedProviders(
     const config = { ...configRecord(next) };
     const harmless = PIN_BYPASS_FIELDS.get(next.driver) ?? {};
     for (const field of [...rule.config, ...rule.fill]) {
-      const locked = rule.config.includes(field);
       const value = configValue(next, field);
       const storedValue = configValue(stored, field);
       if (
-        ((locked || storedValue === undefined) && sameValue(value, pinnedValue(rule.pin, field))) ||
+        sameValue(value, pinnedValue(rule.pin, field)) ||
         sameValue(value, storedValue) ||
         (field in harmless && sameValue(value, harmless[field]))
       ) {
         if (storedValue === undefined) delete config[field];
         else config[field] = configRecord(stored)[field];
-      } else if (locked) {
+      } else if (rule.config.includes(field)) {
         return { _tag: "Locked", path: `providerInstances.${instanceId}.config.${field}` };
       }
     }
@@ -631,7 +607,6 @@ export function makeManagedProviders(
       settings: {
         ...next,
         providerInstances: providerInstances as ServerSettings["providerInstances"],
-        projectSettingsOverrides: limitProjectOverrides(current, next),
       },
     };
   };

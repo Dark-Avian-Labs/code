@@ -13,9 +13,10 @@ import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { EDITORS } from "@t3tools/contracts";
+import { EDITORS } from "@t3tools/contracts/editor";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -30,7 +31,7 @@ const windowsHost = HostProcess.Platform.defaultValue() === "win32";
 interface MockSpawnResult {
   readonly spawnError?: PlatformError.PlatformError;
   readonly exitCode?: number;
-  readonly stdout?: string;
+  readonly stdout?: string | ReadonlyArray<string>;
   readonly stall?: boolean;
 }
 
@@ -53,7 +54,11 @@ function makeMockDetachedHandle(input: MockSpawnResult & { readonly onUnref?: ()
     stdout:
       input.stdout === undefined
         ? Stream.empty
-        : Stream.make(new TextEncoder().encode(input.stdout)),
+        : Stream.fromIterable(
+            (typeof input.stdout === "string" ? [input.stdout] : input.stdout).map((chunk) =>
+              new TextEncoder().encode(chunk),
+            ),
+          ),
     stderr: Stream.empty,
     all: Stream.empty,
     getInputFd: () => Sink.drain,
@@ -314,7 +319,7 @@ it.effect.skipIf(windowsHost)(
       const codePath = path.join(binDir, "code");
       yield* fileSystem.writeFileString(codePath, "#!/bin/sh\n");
       yield* fileSystem.chmod(codePath, 0o755);
-      const appDir = "/tmp/.mount_T3-CodeAbc";
+      const appDir = "/tmp/.mount_DAL-CodeAbc";
 
       const spawned: ChildProcess.StandardCommand[] = [];
       yield* Effect.gen(function* () {
@@ -332,9 +337,9 @@ it.effect.skipIf(windowsHost)(
         Effect.provideService(HostProcess.Environment, {
           PATH: `${appDir}/usr/bin:${binDir}`,
           DISPLAY: ":0",
-          APPIMAGE: "/home/user/T3-Code.AppImage",
+          APPIMAGE: "/home/user/DAL-Code.AppImage",
           APPDIR: appDir,
-          ARGV0: "/home/user/T3-Code.AppImage",
+          ARGV0: "/home/user/DAL-Code.AppImage",
           OWD: "/home/user",
         }),
       );
@@ -525,7 +530,6 @@ it.effect.skipIf(windowsHost)(
               "HOME=/home/user",
               "WAYLAND_DISPLAY=wayland-1",
               "XAUTHORITY=/home/user/auth files/cookie",
-              "XDG_SESSION_TYPE=wayland",
             ],
           }),
         }),
@@ -535,8 +539,6 @@ it.effect.skipIf(windowsHost)(
           WAYLAND_DISPLAY: "wayland-1",
           // Raw, not the $'...' quoting `systemctl show-environment` would print.
           XAUTHORITY: "/home/user/auth files/cookie",
-          // Electron editors pick X11 over Wayland without it, and render at the wrong scale.
-          XDG_SESSION_TYPE: "wayland",
         },
       );
       assert.deepEqual(yield* launchEnv({ stdout: "invalid JSON" }), { PATH: binDir });
@@ -1268,6 +1270,87 @@ it.effect.skipIf(windowsHost)("does not offer the OpenZFS zed daemon as Zed on L
       );
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(windowsHost)(
+  "recognizes Zed when its version output arrives in several writes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-zed-probe-" });
+      const binDir = path.join(home, "bin");
+      const systemBin = path.join(home, "system-bin");
+      yield* fs.makeDirectory(binDir, { recursive: true });
+      yield* fs.makeDirectory(systemBin, { recursive: true });
+      const zedBin = path.join(binDir, "zed");
+      yield* fs.writeFileString(zedBin, "#!/bin/sh\n");
+      yield* fs.chmod(zedBin, 0o755);
+      const editor = EDITORS.find((editor) => editor.id === "zed")!;
+      const resolveWithVersionOutput = (stdout: ReadonlyArray<string>) =>
+        resolveEditorCommand(editor, { HOME: home, PATH: binDir }).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(Path.Path, withSystemBin(path, systemBin)),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() => Effect.succeed(makeMockDetachedHandle({ stdout }))),
+          ),
+        );
+
+      assert.deepEqual(
+        yield* resolveWithVersionOutput(["Z", "ed 0.170.0\n"]),
+        Option.some({ command: "zed", baseArgs: [] }),
+      );
+      assert.deepEqual(yield* resolveWithVersionOutput(["NotZed 1.0.0\n"]), Option.none());
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(windowsHost)(
+  "finds Zed Preview, Nightly, and Dev macOS bundles, preferring stable",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-zed-macos-" });
+      const systemBin = path.join(home, "system-bin");
+      yield* fs.makeDirectory(systemBin, { recursive: true });
+      const editor = EDITORS.find((editor) => editor.id === "zed")!;
+      const resolve = () =>
+        resolveEditorCommand(editor, { HOME: home, PATH: path.join(home, "empty") }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(Path.Path, withSystemBin(path, systemBin)),
+        );
+      const install = (bundle: string) =>
+        Effect.gen(function* () {
+          const cli = path.join(home, "Applications", bundle, "Contents/MacOS/cli");
+          yield* fs.makeDirectory(path.dirname(cli), { recursive: true });
+          yield* fs.writeFileString(cli, "#!/bin/sh\n");
+          yield* fs.chmod(cli, 0o755);
+          return cli;
+        });
+
+      const preview = yield* install("Zed Preview.app");
+      assert.deepEqual(yield* resolve(), Option.some({ command: preview, baseArgs: [] }));
+
+      const stable = yield* install("Zed.app");
+      assert.deepEqual(yield* resolve(), Option.some({ command: stable, baseArgs: [] }));
+
+      yield* fs.remove(preview);
+      yield* fs.remove(stable);
+      const nightly = yield* install("Zed Nightly.app");
+      assert.deepEqual(yield* resolve(), Option.some({ command: nightly, baseArgs: [] }));
+
+      yield* fs.remove(nightly);
+      const dev = yield* install("Zed Dev.app");
+      assert.deepEqual(yield* resolve(), Option.some({ command: dev, baseArgs: [] }));
+
+      yield* fs.remove(dev);
+      const numbered = yield* install("Zed 2.app");
+      assert.deepEqual(yield* resolve(), Option.some({ command: numbered, baseArgs: [] }));
+
+      yield* fs.remove(numbered);
+      assert.deepEqual(yield* resolve(), Option.none());
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect.skipIf(windowsHost)(

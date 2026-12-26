@@ -1,15 +1,14 @@
+import type { McpServerConfig } from "@t3tools/contracts/agentTools";
+import { AuthProvidersManageScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthProvidersManageScope,
-  AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
-  ProjectId,
   requiredScopesForServerSettingsPatch,
   ServerSettings,
-  type McpServerConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
-import { applyThreadToolOverrides, isSkillDisabled } from "./agentTools.ts";
+import { applyThreadToolOverrides } from "./agentTools.ts";
 import { resolveProjectSettings } from "./projectSettings.ts";
 import { applyServerSettingsPatch } from "./serverSettings.ts";
 
@@ -108,28 +107,6 @@ describe("thread tool overrides", () => {
       disabledSkills: ["grill-me"],
       mcpServers: { linear, supabase: { ...supabase, enabled: false } },
     });
-  });
-
-  it("matches skill names in either Unicode form", () => {
-    const composed = "Caf\u00e9";
-    const decomposed = "cafe\u0301";
-    expect(isSkillDisabled([composed], decomposed)).toBe(true);
-    expect(
-      applyThreadToolOverrides(
-        { ...effective, disabledSkills: [composed] },
-        {
-          skills: { [decomposed]: true },
-        },
-      ).disabledSkills,
-    ).toEqual([]);
-    expect(
-      applyThreadToolOverrides(
-        { ...effective, disabledSkills: [composed] },
-        {
-          skills: { [decomposed]: false },
-        },
-      ).disabledSkills,
-    ).toEqual([composed, decomposed].sort());
   });
 });
 

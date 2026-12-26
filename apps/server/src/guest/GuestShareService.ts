@@ -1,26 +1,29 @@
 import {
-  type ChatAttachment,
-  ChatAttachmentId,
   CommandId,
-  GUEST_SHARE_TTL_MS,
   GuestMessageId,
+  GuestShareId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import {
+  GUEST_SHARE_TTL_MS,
   GuestShareCreateError,
   type GuestShareCreateInput,
   type GuestShareCreateResult,
-  GuestShareId,
   type GuestRedeemRequest,
-  type GuestStreamEvent,
   type GuestSubmitRequest,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2CommandOutputFrame,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2GetTurnItemResult,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadStreamItem,
-  type OrchestrationV2TurnItem,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/guestShare";
+import type { GuestStreamEvent } from "@t3tools/contracts/guestStream";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2CommandOutputFrame,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2GetTurnItemResult,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -42,7 +45,6 @@ import * as PayloadSigner from "../auth/PayloadSigner.ts";
 import {
   attachmentFileExtension,
   createAttachmentId,
-  findReplyImageSnapshot,
   removeAttachmentFiles,
   resolveAttachmentPath,
   resolveAttachmentPathById,
@@ -66,6 +68,7 @@ import {
 import {
   compactHistoryPageForWire,
   compactThreadStreamItemForWire,
+  isToolOutputExpired,
   makeLiveBodyDeduper,
   projectThreadProjectionForWire,
   projectTurnItemForDetail,
@@ -225,7 +228,6 @@ export class GuestShareService extends Context.Service<
 
 /** A reply a guest's stream sent, with its image sources once a media request parsed them. */
 interface SentReply {
-  readonly threadId: ThreadId;
   readonly text: string;
   sources?: ReadonlyArray<string>;
 }
@@ -243,15 +245,18 @@ const threadOf = (event: OrchestrationV2DomainEvent): OrchestrationV2AppThread |
   }
 };
 
-/** A guest sees that a file changed, never the text of the change, whatever its status. */
-const withoutFileText = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
+/** Guests see the command preview and changed filenames, without host log paths or file diffs. */
+const guestTurnItem = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
+  if (item.type === "command_execution" && item.savedOutputPath) {
+    return { ...item, savedOutputPath: null };
+  }
   if (item.type !== "file_change") return item;
   const { diffStr: _diff, oldStr: _old, newStr: _new, ...shown } = item;
   return shown;
 };
-const rowWithoutFileText = <Row extends { readonly item: OrchestrationV2TurnItem }>(
+const guestTurnItemRow = <Row extends { readonly item: OrchestrationV2TurnItem }>(
   row: Row,
-): Row => ({ ...row, item: withoutFileText(row.item) });
+): Row => ({ ...row, item: guestTurnItem(row.item) });
 
 const make = Effect.gen(function* () {
   const observe = yield* HistoryReads.HistoryReads;
@@ -576,7 +581,7 @@ const make = Effect.gen(function* () {
       // Only replies with image syntax can show an image. One edited to drop its images stops
       // allowing them.
       if (item.text.includes("![") || /<img/i.test(item.text)) {
-        sentRecord(shareId).replies.set(key, { threadId: item.threadId, text: item.text });
+        sentRecord(shareId).replies.set(key, { text: item.text });
       } else {
         sentImageReplies.get(shareId)?.replies.delete(key);
       }
@@ -643,7 +648,7 @@ const make = Effect.gen(function* () {
           if (endsShare(item.event)) return item;
           if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
           return item.event.type === "turn-item.updated"
-            ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
+            ? { ...item, event: { ...item.event, payload: guestTurnItem(item.event.payload) } }
             : item;
         }),
         // A failed read closes the response without `ended`: the browser reconnects, and
@@ -657,8 +662,8 @@ const make = Effect.gen(function* () {
       snapshotSequence: snapshot.snapshotSequence,
       projection: projectThreadProjectionForWire({
         ...snapshot.projection,
-        turnItems: snapshot.projection.turnItems.map(withoutFileText),
-        visibleTurnItems: snapshot.projection.visibleTurnItems.map(rowWithoutFileText),
+        turnItems: snapshot.projection.turnItems.map(guestTurnItem),
+        visibleTurnItems: snapshot.projection.visibleTurnItems.map(guestTurnItemRow),
       }),
       pruneOffWindowMessages,
     });
@@ -788,7 +793,8 @@ const make = Effect.gen(function* () {
 
   const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
     const { item } = yield* threadItem(session, itemId);
-    const detail = projectTurnItemForDetail(withoutFileText(item));
+    if (isToolOutputExpired(item)) return yield* unavailable;
+    const detail = projectTurnItemForDetail(guestTurnItem(item));
     observe?.("guestDetail", [detail]);
     return { item: detail };
   });
@@ -807,7 +813,7 @@ const make = Effect.gen(function* () {
       page.items.map((row) => row.item),
     );
     observe?.("guestHistory", page.items);
-    const stripped = { ...page, items: page.items.map(rowWithoutFileText) };
+    const stripped = { ...page, items: page.items.map(guestTurnItemRow) };
     return options?.compactItemBodies === true ? compactHistoryPageForWire(stripped) : stripped;
   });
 
@@ -835,6 +841,7 @@ const make = Effect.gen(function* () {
       Math.max(0, Date.parse(share.expiresAt) - DateTime.toEpochMillis(yield* DateTime.now)),
     );
     return commandOutputs.subscribe({ threadId: item.threadId, itemId: item.id }).pipe(
+      Stream.map((frame) => (frame.savedOutputPath ? { ...frame, savedOutputPath: null } : frame)),
       // A lost hub stream ends the output; the row reloads it when reopened.
       Stream.catchCause(() => Stream.empty),
       Stream.interruptWhen(Effect.raceAll([shareEnded, untilExpiry, untilRevoked(session)])),
@@ -888,33 +895,25 @@ const make = Effect.gen(function* () {
       () => import("@t3tools/shared/markdownPipeline"),
     );
     // Each sent reply is parsed once, on the first request that needs it.
-    const showing = sent.filter((reply) =>
-      repliesShowImage(
+    if (
+      !repliesShowImage(
         path,
-        [reply],
-        (shown) => (shown.sources ??= chatMarkdownImageSources(shown.text)),
-      ),
-    );
-    if (showing.length === 0) return yield* unavailable;
+        sent,
+        (reply) => (reply.sources ??= chatMarkdownImageSources(reply.text)),
+      )
+    ) {
+      return yield* unavailable;
+    }
     // The bytes must be the image the name says, as for a guest's own upload.
-    const readable = (candidate: string) =>
-      fileSystem.open(candidate, { flag: "r" }).pipe(
-        Effect.flatMap((file) => file.readAlloc(GUEST_UPLOAD_HEADER_BYTES)),
-        Effect.scoped,
-        Effect.map(
-          (header) => Option.isSome(header) && matchesImageSignature(mimeType, header.value),
-        ),
-        Effect.orElseSucceed(() => false),
-      );
-    if (yield* readable(path)) return { path, mimeType };
-    // The file is gone or replaced; the copy kept when the reply was recorded still shows.
-    const snapshot = findReplyImageSnapshot({
-      attachmentsDir,
-      threadIds: showing.map((reply) => reply.threadId),
-      path,
-    });
-    if (snapshot === null || !(yield* readable(snapshot.path))) return yield* unavailable;
-    return { path: snapshot.path, mimeType };
+    const header = yield* fileSystem.open(path, { flag: "r" }).pipe(
+      Effect.flatMap((file) => file.readAlloc(GUEST_UPLOAD_HEADER_BYTES)),
+      Effect.scoped,
+      Effect.mapError(() => unavailable),
+    );
+    if (Option.isNone(header) || !matchesImageSignature(mimeType, header.value)) {
+      return yield* unavailable;
+    }
+    return { path, mimeType };
   });
 
   return GuestShareService.of({

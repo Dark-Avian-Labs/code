@@ -1,6 +1,6 @@
 /** Shared ranking keeps command palettes and MCP thread search consistent across surfaces. */
 
-import type { OrchestrationV2ThreadOpens } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadOpens } from "@t3tools/contracts/orchestrationV2";
 
 import { WORKTREE_BRANCH_PREFIX } from "./git.ts";
 import { graphemeCutIndex } from "./String.ts";
@@ -13,7 +13,6 @@ const SPACELESS = /[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]/;
 const LOWERCASE = /\p{Ll}/u;
 const UPPERCASE = /\p{Lu}/u;
 const DIGIT = /\p{N}/u;
-const ALL_DIGITS = /^\p{N}+$/u;
 const LETTER = /\p{L}/u;
 const COMBINING_MARKS = /\p{M}/gu;
 // Accents with no composed form ("ẹ́", "е́") survive NFC; Indic and Thai vowel signs are not among them.
@@ -123,18 +122,25 @@ function foldCharacter(character: string): string {
     .replace(/[łøđðħı]/, (letter) => STROKE_LETTERS[letter]!);
 }
 
+// Needs no limit: keys are single UTF-16 units, so it cannot outgrow the BMP.
+const foldedUnitCache = new Map<string, string>();
+
+function foldUnit(character: string): string {
+  const cached = foldedUnitCache.get(character);
+  if (cached !== undefined) return cached;
+  const folded = foldCharacter(character);
+  const unit = folded.length === 1 ? folded : character;
+  foldedUnitCache.set(character, unit);
+  return unit;
+}
+
 /**
  * `text` with case and accents folded one UTF-16 unit at a time, so offsets
  * and word starts still read from `text` and highlights need no mapping. A
  * letter that folds to more or less than one unit ("ß", "ﬁ") stays as it is.
  */
 function foldInPlace(text: string): string {
-  return text
-    .replace(/[\u0080-\uffff]/g, (character) => {
-      const folded = foldCharacter(character);
-      return folded.length === 1 ? folded : character;
-    })
-    .toLowerCase();
+  return text.replace(/[\u0080-\uffff]/g, foldUnit).toLowerCase();
 }
 
 function stripCombiningAccents(word: string): string {
@@ -395,9 +401,9 @@ function wordEnd(field: SearchField, index: number): number {
     }
     return end;
   }
-  let end = field.accented ? letterEnd(text, index) : index + 1;
+  let end = field.accented ? skipAccents(text, index + 1) : index + 1;
   while (end < text.length && !wordStarts[end] && ALPHANUMERIC.test(text[end]!)) {
-    end = field.accented ? letterEnd(text, end) : end + 1;
+    end = field.accented ? skipAccents(text, end + 1) : end + 1;
   }
   return end;
 }
@@ -476,7 +482,6 @@ interface PreparedToken {
   readonly firstWordBit: number;
   readonly typoStartMask: number;
   readonly hasLetter: boolean;
-  readonly allDigits: boolean;
   readonly ownBoundary: boolean;
   readonly isFiller: boolean;
 }
@@ -507,7 +512,6 @@ function prepareToken(text: string): PreparedToken {
     firstWordBit,
     typoStartMask,
     hasLetter: LETTER.test(text),
-    allDigits: ALL_DIGITS.test(text),
     ownBoundary: length > 0 && !ALPHANUMERIC.test(firstChar) && !SYMBOL.test(firstChar),
     isFiller: FILLER_WORDS.has(text),
   };
@@ -660,10 +664,10 @@ function typoLetters(field: SearchField): TypoLetters {
 }
 
 /**
- * Mid-word hits need 4+ chars and `midWord`; primary names also match 3+ trailing digits ("120" in "33120").
+ * Mid-word hits need four or more characters and `midWord`, so "del" does not find "model".
  * Typos preserve the first letter except for swaps; short tokens allow fewer edits to limit noise.
  * Numbers never match with a typo because different pull request numbers must stay distinct.
- * Sets `matchedToken*` when `isPrimary` is true and score > 0; returns the score (0 on miss).
+ * Returns the match score (0 on miss); sets `matchedToken*` when `isPrimary` is true and score > 0.
  */
 function matchToken(
   field: SearchField,
@@ -696,9 +700,6 @@ function matchToken(
   const wordStarts = field.wordStarts;
   const tokenText = token.text;
 
-  const midWordMatch = midWord && tokenLen >= 4;
-  const trailingDigits = isPrimary && tokenLen >= 3 && token.allDigits;
-
   if ((field.bigramMask & token.bigramMask) === token.bigramMask) {
     if (field.ascii) {
       for (
@@ -728,7 +729,7 @@ function matchToken(
             bestStart = index;
             bestEnd = end;
           }
-        } else if (bestScore === 0 && (midWordMatch || (trailingDigits && notCut(text, end)))) {
+        } else if (midWord && tokenLen >= 4 && bestScore === 0) {
           bestScore = MID_WORD;
           bestStart = index;
           bestEnd = end;
@@ -772,7 +773,7 @@ function matchToken(
             bestStart = index;
             bestEnd = end;
           }
-        } else if (bestScore === 0 && (midWordMatch || (trailingDigits && notCut(text, end)))) {
+        } else if (midWord && tokenLen >= 4 && bestScore === 0) {
           bestScore = MID_WORD;
           bestStart = index;
           bestEnd = end;
@@ -832,10 +833,7 @@ function joinedPrefixEnd(
 
 function plainWordLength(field: SearchField, start: number, end: number): number {
   if (!field.accented) return end - start;
-  return field.text
-    .slice(start, end)
-    .replace(COMBINING_ACCENT_ALL, "")
-    .replace(/[\u3099\u309a]/g, "").length;
+  return field.text.slice(start, end).replace(COMBINING_ACCENT_ALL, "").length;
 }
 
 /**
@@ -969,6 +967,8 @@ interface SearchFieldsMatch {
   readonly wholeWords: boolean;
   /** Every token matched at a word start, without a typo. */
   readonly strong: boolean;
+  /** No token but optional filler matched outside the `context` fields. */
+  readonly contextOnly: boolean;
   /** Source ranges matched in the first field, for highlighting. */
   readonly primaryRanges: ReadonlyArray<SearchRange>;
 }
@@ -979,12 +979,12 @@ function preparedField(weighted: WeightedSearchField): SearchField {
 
 const FILLER_WORDS = new Set(["a", "an", "and", "for", "in", "of", "on", "the", "to", "with"]);
 
-// Sorted, with overlapping ranges joined.
-function mergeRanges(ranges: ReadonlyArray<SearchRange>): SearchRange[] {
+// Sorted, with overlapping ranges joined, and touching ones too unless `keepTouching`.
+function mergeRanges(ranges: ReadonlyArray<SearchRange>, keepTouching = false): SearchRange[] {
   const merged: SearchRange[] = [];
   for (const range of [...ranges].sort((left, right) => left.start - right.start)) {
     const last = merged.at(-1);
-    if (last && range.start <= last.end) {
+    if (last && (keepTouching ? range.start < last.end : range.start <= last.end)) {
       merged[merged.length - 1] = { start: last.start, end: Math.max(last.end, range.end) };
     } else {
       merged.push({ start: range.start, end: range.end });
@@ -1144,6 +1144,7 @@ function matchExactPhrase(
   // An empty word would match everywhere, and loop forever in `findWholePhrase`.
   if (words.length === 0) return null;
   let best = 0;
+  let contextOnly = true;
   let primaryRange: SearchRange | undefined;
   for (let position = 0; position < fields.length; position++) {
     const weighted = fields[position]!;
@@ -1158,6 +1159,7 @@ function matchExactPhrase(
     const range = findWholePhrase(field, words);
     if (range === null) continue;
     if (weighted.weight > best) best = weighted.weight;
+    if (!weighted.context) contextOnly = false;
     if (position === 0) primaryRange = range;
   }
   if (best === 0) return null;
@@ -1172,6 +1174,7 @@ function matchExactPhrase(
     quality: best + bonus,
     wholeWords: best >= WHOLE_WORD,
     strong: true,
+    contextOnly,
     primaryRanges: primaryRange ? [primaryRange] : EMPTY_RANGES,
   };
 }
@@ -1211,6 +1214,7 @@ function matchSearchFields(
   let counted = 0;
   let notWhole = false;
   let strong = true;
+  let contextOnly = true;
   for (let tokenIndex = 0; tokenIndex < preparedTokens.length; tokenIndex++) {
     const token = preparedTokens[tokenIndex]!;
     let best = 0;
@@ -1219,6 +1223,7 @@ function matchSearchFields(
     let tokenPrimaryEnd = -1;
     let tokenPrimaryLetters: ReadonlyArray<SearchRange> | undefined;
     let atWordStart = false;
+    let inContent = false;
     for (let fieldIndex = 0; fieldIndex < fields.length; fieldIndex++) {
       const weighted = fields[fieldIndex]!;
       if (weighted.value.length === 0) continue;
@@ -1238,7 +1243,10 @@ function matchSearchFields(
         tokenPrimaryEnd = matchedTokenEnd;
         tokenPrimaryLetters = matchedTokenLetters;
       }
-      if (score >= 0.7 && !weighted.context) atWordStart = true;
+      if (!weighted.context) {
+        inContent = true;
+        if (score >= 0.7) atWordStart = true;
+      }
       const weightedScore = score * weight;
       if (weightedScore > best) best = weightedScore;
     }
@@ -1247,6 +1255,7 @@ function matchSearchFields(
       return null;
     }
     strong &&= atWordStart;
+    if (inContent && !(fillerOptional && token.isFiller)) contextOnly = false;
     if (hasTokenPrimary) {
       if (!hasSinglePrimary && primaryRanges === null) {
         hasSinglePrimary = true;
@@ -1297,6 +1306,7 @@ function matchSearchFields(
     quality,
     wholeWords: !notWhole,
     strong,
+    contextOnly,
     primaryRanges: resolvedRanges,
   };
 }
@@ -1410,6 +1420,7 @@ function messagePhraseFinder(query: string) {
   const foldedPhrase = wordsTogether(
     words.map((word) => stripCombiningAccents(foldInPlace(word))),
     exact,
+    true,
   );
   const queryNonAscii = NON_ASCII.test(query);
   // Apostrophes are straight in the query, and straightening keeps offsets.
@@ -1451,6 +1462,11 @@ const MESSAGE_PHRASE_BONUS = 0.25;
 const MESSAGE_NEAR_BONUS = 0.1;
 // About what a result row shows.
 const MESSAGE_NEAR_SPAN = 60;
+
+/** Holds the query's words, not just part of one. Older servers send no quality; theirs count as words. */
+export function isMessageWordMatch(quality: number | undefined): boolean {
+  return (quality ?? 1) >= MESSAGE_PREFIX;
+}
 
 export function isMessagePhraseMatch(quality: number | undefined): boolean {
   return (quality ?? 0) >= 1 + MESSAGE_PHRASE_BONUS;
@@ -1657,7 +1673,7 @@ export function messageMatcher(query: string): (text: string) => MessageMatch | 
     return {
       token,
       folded,
-      accented: new RegExp(accentedWordPattern(folded), "gu"),
+      accented: new RegExp(accentedWordPattern(folded, true), "gu"),
       nonAscii: NON_ASCII.test(token),
       mustStartWord: Array.from(token).length < MESSAGE_WORD_START_LENGTH,
       // Too short to search, so it only narrows: grading by it would reorder
@@ -1686,8 +1702,10 @@ export function messageMatcher(query: string): (text: string) => MessageMatch | 
         const foldedFound = findMessageToken(
           text,
           (folded ??= foldInPlace(text)),
-          // oxlint-disable-next-line eslint/no-cond-assign -- memoizes the decomposed-accent test per text, the first time a token needs it, like the folded text on the line above
-          (decomposed ??= DROPPED_ACCENT.test(text)) ? accented : foldedToken,
+          // oxlint-disable-next-line eslint/no-cond-assign -- memoizes the decomposed-accent or kana-voicing-mark test per text, the first time a token needs it, like the folded text on the line above
+          (decomposed ??= DROPPED_ACCENT.test(text) || KANA_VOICING_MARK.test(text))
+            ? accented
+            : foldedToken,
           tokens.length === 1,
         );
         if (foldedFound !== null && (found === null || foldedFound.quality >= found.quality)) {
@@ -1768,7 +1786,12 @@ function shortestSpan(places: ReadonlyArray<ReadonlyArray<number>>): {
  * snippet, and a short long token only counts where it starts a word.
  * Snippets vary per query, so they skip the field cache.
  */
-export function findSearchTokenRanges(text: string, query: string): SearchRange[] {
+export function findSearchTokenRanges(
+  text: string,
+  query: string,
+  // Find needs "error" in "errorerror" apart; highlights join it into one run.
+  separateTouching = false,
+): SearchRange[] {
   const { long, words, exact } = messageSearchTokens(query);
   // An exact query lights up only where its words are written together.
   if (exact && words.length > 1) {
@@ -1828,7 +1851,7 @@ export function findSearchTokenRanges(text: string, query: string): SearchRange[
       lit = matchEnd;
     }
   }
-  return exact ? separateExactRanges(ranges) : mergeRanges(ranges);
+  return exact ? separateExactRanges(ranges) : mergeRanges(ranges, separateTouching);
 }
 
 // Overlaps go, longest first; touching exact matches stay apart, so find opens
@@ -1849,14 +1872,40 @@ export interface SearchTextPart {
   readonly start: number;
 }
 
-// A bold part is shaped alone, so a cut inside किताबें or 👍🏽 draws a dotted circle or a lone swatch.
-function graphemeBoundary(text: string, index: number, forward: boolean): number {
-  if (index <= 0 || index >= text.length || text.charCodeAt(index) < 0x80) return index;
+interface GraphemeOffsets {
+  readonly characters: string[];
+  /** UTF-16 offset where each code point starts, plus the text length. */
+  readonly offsets: Uint32Array;
+}
+
+function buildGraphemeOffsets(text: string): GraphemeOffsets {
   const characters = Array.from(text);
-  let cut = Array.from(text.slice(0, index)).length;
+  const offsets = new Uint32Array(characters.length + 1);
+  for (let i = 0; i < characters.length; i += 1) {
+    offsets[i + 1] = offsets[i]! + characters[i]!.length;
+  }
+  return { characters, offsets };
+}
+
+// A bold part is shaped alone, so a cut inside किताबें or 👍🏽 draws a dotted circle or a lone swatch.
+function graphemeBoundary(
+  text: string,
+  index: number,
+  forward: boolean,
+  getTable: () => GraphemeOffsets,
+): number {
+  if (index <= 0 || index >= text.length || text.charCodeAt(index) < 0x80) return index;
+  const { characters, offsets } = getTable();
+  let cut = 0;
+  let high = characters.length;
+  while (cut < high) {
+    const mid = (cut + high) >>> 1;
+    if (offsets[mid]! < index) cut = mid + 1;
+    else high = mid;
+  }
   if (!forward) cut = graphemeCutIndex(characters, cut);
   while (forward && cut < characters.length && graphemeCutIndex(characters, cut) < cut) cut += 1;
-  return characters.slice(0, cut).join("").length;
+  return offsets[cut]!;
 }
 
 /** `text` cut into plain and highlighted parts at sorted, non-overlapping `ranges`. */
@@ -1865,10 +1914,12 @@ export function splitSearchText(
   ranges: ReadonlyArray<SearchRange>,
 ): SearchTextPart[] {
   const parts: SearchTextPart[] = [];
+  let table: GraphemeOffsets | undefined;
+  const getTable = () => (table ??= buildGraphemeOffsets(text));
   let cursor = 0;
   for (const range of ranges) {
-    const start = Math.max(cursor, graphemeBoundary(text, range.start, false));
-    const end = graphemeBoundary(text, range.end, true);
+    const start = Math.max(cursor, graphemeBoundary(text, range.start, false, getTable));
+    const end = graphemeBoundary(text, range.end, true, getTable);
     if (end <= start) continue;
     if (start > cursor) {
       parts.push({ text: text.slice(cursor, start), highlighted: false, start: cursor });
@@ -2048,7 +2099,7 @@ function matchReference(
   referenceQuery: string,
   anywhere: boolean,
   thread: ThreadSearchSubject,
-): SearchFieldsMatch | null {
+): Omit<SearchFieldsMatch, "contextOnly"> | null {
   if (thread.id && matchesReferenceValue(thread.id, referenceQuery, anywhere)) {
     return { quality: 0.6, wholeWords: false, strong: true, primaryRanges: EMPTY_RANGES };
   }
@@ -2244,6 +2295,11 @@ export interface ThreadSearchMatch {
   readonly groupQuality: number;
   /** Linked to the pull request or issue the query names; see `rankSearchGroups`. */
   readonly linked?: boolean;
+  /**
+   * Only the thread's project or environment name matched, and the thread was not picked for
+   * this query. Such a name says nothing about one thread, so the best message match goes above.
+   */
+  readonly contextOnly?: boolean;
   /** Settled threads yield equal-score ties to active ones; see `rankSearchGroups`. */
   readonly settled?: boolean;
   /** Use past the cap; breaks ties between equal scores. */
@@ -2565,6 +2621,7 @@ export function scoreThreadSearch(
     pickedAt?: number;
     pickedExactly?: boolean;
     linked?: boolean;
+    contextOnly?: boolean;
     settled?: boolean;
   } = {
     score: match.quality * Math.min(USE_BOOST_LIMIT, use),
@@ -2589,6 +2646,7 @@ export function scoreThreadSearch(
     if (pick.query === pq.picked) result.pickedExactly = true;
   }
   if (linkedHint !== undefined) result.linked = true;
+  else if (fieldMatch?.contextOnly && pick === undefined) result.contextOnly = true;
   if (thread.settled) result.settled = true;
   return result;
 }

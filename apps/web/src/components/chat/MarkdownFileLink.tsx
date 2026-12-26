@@ -8,11 +8,12 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import type { ContextMenuSource, EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ContextMenuSource } from "@t3tools/contracts/ipc";
 import { memo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useGT, useMessages } from "gt-react";
 import { FolderIcon } from "lucide-react";
-import { create } from "zustand";
 
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { readLocalApi } from "../../localApi";
@@ -21,7 +22,6 @@ import { shouldOpenMarkdownFileLinkInEditor } from "../../markdown-links";
 import type { markdownFileCopyPaths } from "../../markdownFileHostPath";
 import { documentChipKindForFileName } from "../../pierre-icons";
 import { ContextChip } from "../ContextChip";
-import { Spinner } from "../ui/spinner";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { SharedTooltipTrigger, useSharedTooltip, withSharedTooltip } from "../ui/shared-tooltip";
 import { MarkdownLinkContext } from "./ChatMarkdownMedia";
@@ -44,7 +44,6 @@ interface MarkdownFileLinkProps {
   isAppBundle?: boolean;
   workspaceRelativePath: string | null;
   panelPath: string | null;
-  line?: number | undefined;
   label: string;
   /** Whether read aloud says this chip's file, rather than passing over it. */
   spoken: boolean;
@@ -52,44 +51,23 @@ interface MarkdownFileLinkProps {
   theme: "light" | "dark";
   threadRef?: ScopedThreadRef | undefined;
   onOpen?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
-  onOpenInPanel: (panelPath: string, line: number | undefined) => Promise<void> | void;
+  onOpenInPanel: (panelPath: string, isDirectory: boolean) => void;
   /** Opens the file in the thread's diff, or null when no turn changed it. */
   resolveOpenInDiff?: (() => (() => void) | null) | undefined;
   resolveDragPath: () => Promise<string>;
   resolveCopyPaths: () => Promise<ReturnType<typeof markdownFileCopyPaths>>;
   openInEditorMenuLabel: string;
   onOpenInBrowser?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
-  onOpenInSystemBrowser?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
   onOpenMedia?: (() => void) | undefined;
   onReveal?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
   revealLabel?: string | undefined;
   onDownload?: (() => void) | undefined;
+  onCopyFile?: (() => void) | undefined;
   /** A link's own label. When set, it renders as an ordinary text link instead of a chip. */
   children?: ReactNode;
 }
 
 const MARKDOWN_FILE_LINK_CLASS_NAME = "chat-markdown-file-link";
-const PENDING_OPEN_INDICATOR_DELAY_MS = 150;
-
-const usePendingPanelOpen = create<{ owner: symbol | null; targetPath: string | null }>(() => ({
-  owner: null,
-  targetPath: null,
-}));
-let latestPanelOpen = 0;
-
-function trackPanelOpen(owner: symbol, targetPath: string, open: Promise<void> | void) {
-  const id = ++latestPanelOpen;
-  usePendingPanelOpen.setState({ owner: null, targetPath: null });
-  if (!open) return;
-  const timer = setTimeout(() => {
-    if (latestPanelOpen === id) usePendingPanelOpen.setState({ owner, targetPath });
-  }, PENDING_OPEN_INDICATOR_DELAY_MS);
-  const settle = () => {
-    clearTimeout(timer);
-    if (latestPanelOpen === id) usePendingPanelOpen.setState({ owner: null, targetPath: null });
-  };
-  void open.then(settle, settle);
-}
 
 export const MarkdownFileLink = memo(function MarkdownFileLink({
   environmentId,
@@ -99,7 +77,6 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   isAppBundle = false,
   workspaceRelativePath,
   panelPath,
-  line,
   label,
   spoken,
   copyMarkdown,
@@ -110,11 +87,11 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   resolveOpenInDiff,
   openInEditorMenuLabel,
   onOpenInBrowser,
-  onOpenInSystemBrowser,
   onOpenMedia,
   onReveal,
   revealLabel,
   onDownload,
+  onCopyFile,
   resolveCopyPaths,
   resolveDragPath,
   children,
@@ -123,10 +100,6 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   const gt = useGT();
   const nativeDrag = useNativeFileDrag(environmentId, resolveDragPath);
   const isDirectory = useFileMetadata(environmentId, iconPath)?.kind === "directory";
-  const [pendingOwner] = useState(() => Symbol("markdown-file-link"));
-  const isOpenPending = usePendingPanelOpen(
-    (state) => state.owner === pendingOwner && state.targetPath === targetPath,
-  );
   const handleOpenInEditor = () => {
     if (!onOpen) {
       return;
@@ -167,7 +140,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
 
   const handleOpenInFilePreview = () => {
     if (threadRef && panelPath) {
-      trackPanelOpen(pendingOwner, targetPath, onOpenInPanel(panelPath, line));
+      onOpenInPanel(panelPath, isDirectory);
       return;
     }
     if (onOpenMedia) {
@@ -177,13 +150,13 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     handleOpenInEditor();
   };
 
-  const handleOpenInBrowser = (open = onOpenInBrowser) => {
-    if (!open) {
+  const handleOpenInBrowser = () => {
+    if (!onOpenInBrowser) {
       return;
     }
     void (async () => {
       try {
-        const result = await open();
+        const result = await onOpenInBrowser();
         if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
           return;
         }
@@ -304,14 +277,14 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
           ...(onOpenInBrowser
             ? ([{ id: "open-in-browser", label: gt`Open in integrated browser` }] as const)
             : []),
-          ...(onOpenInSystemBrowser
-            ? ([{ id: "open-in-system-browser", label: gt`Open in system browser` }] as const)
-            : []),
           ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
           ...(onDownload && !isDirectory
             ? ([
                 { id: "download", label: gt({ context: "verb, saves a file" })`Download` },
               ] as const)
+            : []),
+          ...(onCopyFile && !isDirectory
+            ? ([{ id: "copy-file", label: gt`Copy file` }] as const)
             : []),
           ...copyItems.map(({ id, label }) => ({ id, label })),
         ] as const,
@@ -335,16 +308,16 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
         handleOpenInBrowser();
         return;
       }
-      if (clicked === "open-in-system-browser") {
-        handleOpenInBrowser(onOpenInSystemBrowser);
-        return;
-      }
       if (clicked === "reveal") {
         handleRevealInFileManager();
         return;
       }
       if (clicked === "download") {
         onDownload?.();
+        return;
+      }
+      if (clicked === "copy-file") {
+        onCopyFile?.();
         return;
       }
       if (clicked === "copy-relative" || clicked === "copy-full") {
@@ -425,7 +398,6 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       dir="ltr"
       render={<a href={href} />}
       className={MARKDOWN_FILE_LINK_CLASS_NAME}
-      aria-busy={isOpenPending || undefined}
       data-markdown-copy={copyMarkdown}
       data-spoken-file={spoken ? "" : undefined}
       onClick={handlePrimaryClick}
@@ -435,11 +407,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     >
       <FileTagChipContent
         icon={
-          isOpenPending ? (
-            <Spinner />
-          ) : isAppBundle ? (
-            <AppBundleIcon environmentId={environmentId} path={iconPath} />
-          ) : undefined
+          isAppBundle ? <AppBundleIcon environmentId={environmentId} path={iconPath} /> : undefined
         }
         path={iconPath}
         environmentId={environmentId}
@@ -454,7 +422,6 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       dir="ltr"
       render={<button type="button" />}
       aria-label={gt`File options for ${{ label }}`}
-      aria-busy={isOpenPending || undefined}
       aria-haspopup="menu"
       className={cn(MARKDOWN_FILE_LINK_CLASS_NAME, "select-text")}
       data-markdown-copy={copyMarkdown}
@@ -465,11 +432,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     >
       <FileTagChipContent
         icon={
-          isOpenPending ? (
-            <Spinner />
-          ) : isAppBundle ? (
-            <AppBundleIcon environmentId={environmentId} path={iconPath} />
-          ) : undefined
+          isAppBundle ? <AppBundleIcon environmentId={environmentId} path={iconPath} /> : undefined
         }
         path={iconPath}
         environmentId={environmentId}
@@ -519,7 +482,6 @@ function areMarkdownFileLinkPropsEqual(
     previous.environmentId === next.environmentId &&
     previous.workspaceRelativePath === next.workspaceRelativePath &&
     previous.panelPath === next.panelPath &&
-    previous.line === next.line &&
     previous.label === next.label &&
     previous.spoken === next.spoken &&
     previous.copyMarkdown === next.copyMarkdown &&
@@ -531,13 +493,13 @@ function areMarkdownFileLinkPropsEqual(
     previous.resolveOpenInDiff === next.resolveOpenInDiff &&
     previous.openInEditorMenuLabel === next.openInEditorMenuLabel &&
     previous.onOpenInBrowser === next.onOpenInBrowser &&
-    previous.onOpenInSystemBrowser === next.onOpenInSystemBrowser &&
     previous.onOpenMedia === next.onOpenMedia &&
     previous.onReveal === next.onReveal &&
     previous.resolveCopyPaths === next.resolveCopyPaths &&
     previous.resolveDragPath === next.resolveDragPath &&
     previous.revealLabel === next.revealLabel &&
     previous.onDownload === next.onDownload &&
+    previous.onCopyFile === next.onCopyFile &&
     previous.children === next.children
   );
 }

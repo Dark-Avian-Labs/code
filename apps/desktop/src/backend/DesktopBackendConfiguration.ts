@@ -5,7 +5,6 @@ import { currentDesktopBootstrapToken } from "@t3tools/shared/desktopBootstrapTo
 import {
   DESKTOP_READINESS_CHALLENGE_PARAM,
   DESKTOP_READINESS_PROOF_PATH,
-  desktopControlSocketProof,
   isValidDesktopReadinessProof,
 } from "@t3tools/shared/desktopReadinessProof";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -20,17 +19,19 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
+import { msg } from "gt-i18n";
 
 import serverPackageJson from "../../../server/package.json" with { type: "json" };
 
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
-import { macBackendHelperPath } from "./MacBackendHelper.ts";
 import * as DesktopCliShim from "../app/DesktopCliShim.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopServerExposure from "./DesktopServerExposure.ts";
+import { m } from "../i18n/messages.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
@@ -96,6 +97,7 @@ const WSL_FORWARDED_ENV_NAMES = [
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
   "T3CODE_TELEMETRY_ENABLED",
+  "T3CODE_TELEMETRY_TIER",
   "DO_NOT_TRACK",
   "T3CODE_FEATURE_FLAGS",
   // Otherwise the WSL server keeps exporting to endpoints from the bootstrap.
@@ -134,6 +136,14 @@ const nodeBinDirOf = (nodePath: string): string => {
 
 const backendChildEnvPatch = (): Record<string, string | undefined> =>
   Object.fromEntries(DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]));
+
+// Windows can add its Detectors* layers to the app's own process. Inherited by an agent's commands,
+// they make headless Edge relaunch itself under another PID. Other layers are the user's choice.
+const withoutWindowsDetectorLayers = (compatLayer: string | undefined): string | undefined =>
+  compatLayer
+    ?.split(" ")
+    .filter((layer) => !/^Detectors/i.test(layer))
+    .join(" ") || undefined;
 
 const getWslEnvEntryName = (entry: string): string => {
   const slashIndex = entry.indexOf("/");
@@ -378,10 +388,10 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
     allowBuild: input.allowBuild,
     nodeEngineRange: serverPackageJson.engines.node,
   };
-  const failedNodePty = (result: FailedNodePtyResult) =>
+  const failedNodePty = (result: FailedNodePtyResult, timeoutPrefix: string) =>
     ({
       _tag: "Failed",
-      reason: `WSL node-pty unavailable: ${result.reason}`,
+      reason: `${timeoutPrefix}WSL node-pty unavailable: ${result.reason}`,
       fatal: result.fatal,
       ...(result.retryLimit === undefined ? {} : { retryLimit: result.retryLimit }),
     }) as const;
@@ -402,22 +412,24 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
         fatal: true,
       } as const;
     }
-    const mountedAppRoot = yield* wslEnv.windowsToWslPath(runningDistro, serverTree.root);
-    return Option.isNone(mountedAppRoot)
-      ? ({
-          ok: false,
-          reason: `wslpath conversion failed for ${serverTree.root}`,
-          fatal: false,
-        } as const)
-      : ({ ok: true, windowsEntryPath, linuxAppRoot: mountedAppRoot.value } as const);
+    const mountedAppRoot = yield* wslEnv
+      .windowsToWslPath(runningDistro, serverTree.root)
+      .pipe(Effect.result);
+    if (Result.isSuccess(mountedAppRoot) && Option.isSome(mountedAppRoot.success)) {
+      return { ok: true, windowsEntryPath, linuxAppRoot: mountedAppRoot.success.value } as const;
+    }
+    const reason = Result.isFailure(mountedAppRoot)
+      ? m(msg("wslpath timed out waiting for WSL to respond."))
+      : `wslpath conversion failed for ${serverTree.root}`;
+    return { ok: false, reason, fatal: false } as const;
   });
 
-  let stagedFailure: { readonly reason: string } | undefined;
-  const failedStaged = (failure: { readonly reason: string }) =>
+  let stagedFailure: DesktopWslEnvironment.WslRuntimeFailure | undefined;
+  const failedStaged = (failure: DesktopWslEnvironment.WslRuntimeFailure) =>
     ({
       _tag: "Failed",
       reason: `WSL runtime unavailable: ${failure.reason}`,
-      fatal: true,
+      fatal: !failure.timedOut,
     }) as const;
 
   if (input.runtimeArchive !== null) {
@@ -442,7 +454,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
           runtimeId: input.runtimeArchive.runtimeId,
         } as const;
       }
-      stagedFailure = { reason: runtime.reason };
+      stagedFailure = runtime;
       yield* Effect.logWarning(
         "Could not stage the WSL runtime; launching from the mounted server tree instead.",
         { reason: runtime.reason },
@@ -452,15 +464,16 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
         "The staged WSL runtime probe failed; retrying from the mounted server tree.",
         { reason: stagedProbe.reason },
       );
-      stagedFailure = { reason: stagedProbe.reason };
+      stagedFailure = stagedProbe;
     }
   }
 
+  const timeoutPrefix = stagedFailure?.timedOut ? `${stagedFailure.reason}\n` : "";
   const mounted = yield* resolveMountedAppRoot;
   if (!mounted.ok) {
     return stagedFailure && mounted.fatal
       ? failedStaged(stagedFailure)
-      : ({ _tag: "Failed", reason: mounted.reason, fatal: mounted.fatal } as const);
+      : ({ _tag: "Failed", reason: timeoutPrefix + mounted.reason, fatal: mounted.fatal } as const);
   }
 
   const nodePtyResult = yield* wslEnv.ensureNodePty(
@@ -472,7 +485,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
     // Only substitute a staged failure for a fatal mounted failure; transient /mnt failures must remain retryable.
     return stagedFailure && nodePtyResult.fatal
       ? failedStaged(stagedFailure)
-      : failedNodePty(nodePtyResult);
+      : failedNodePty(nodePtyResult, timeoutPrefix);
   }
 
   return {
@@ -524,7 +537,6 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       readonly cliPath: Option.Option<string>;
       readonly shellEnvironmentPrepared: boolean;
       readonly desktopAppUpdate: boolean;
-      readonly macHelper: string | undefined;
     },
   ): Effect.fn.Return<
     DesktopBackendManager.DesktopBackendStartConfig,
@@ -534,6 +546,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     const backendExposure = yield* serverExposure.backendConfig;
+    const hostEnv = yield* HostProcess.Environment;
 
     const bootstrap = {
       mode: "desktop" as const,
@@ -559,18 +572,10 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     };
 
     return {
-      executablePath: input.macHelper ?? process.execPath,
+      executablePath: process.execPath,
       // Packaged builds have a separate cache; --require prevents cache settings leaking to provider subprocesses.
-      // --use-system-ca also stays off the env: Electron's CA bundle rejects chains the OS trusts.
       args: [
-        "--use-system-ca",
         ...(environment.isPackaged ? ["--require", environment.compileCachePath] : []),
-        ...(input.macHelper
-          ? [
-              "--require",
-              environment.path.join(environment.dirname, "backend/MacBackendPreload.cjs"),
-            ]
-          : []),
         environment.backendEntryPath,
         "--bootstrap-fd",
         "3",
@@ -579,6 +584,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       cwd: environment.backendCwd,
       env: {
         ...backendChildEnvPatch(),
+        __COMPAT_LAYER: withoutWindowsDetectorLayers(hostEnv.__COMPAT_LAYER),
         ELECTRON_RUN_AS_NODE: "1",
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
@@ -587,7 +593,6 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       extendEnv: true,
       bootstrap,
       bootstrapDelivery: "fd3",
-      closeInheritedFds: environment.platform === "linux",
       httpBaseUrl: backendExposure.httpBaseUrl,
       captureOutput: true,
       preflightFailure: Option.none(),
@@ -598,7 +603,6 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
 interface LaunchReadiness {
   readonly secret: string;
   readonly probe: Effect.Effect<DesktopBackendManager.BackendReadinessProbe>;
-  readonly controlSocketProof: string;
 }
 
 const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl")(function* (
@@ -606,7 +610,6 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     readonly port: number;
     readonly distro: string | null;
     readonly readiness: LaunchReadiness;
-    readonly desktopAppUpdate: boolean;
     readonly hostTailscaleServe?: DesktopBackendManager.DesktopBackendStartConfig["hostTailscaleServe"];
   },
 ): Effect.fn.Return<
@@ -637,7 +640,6 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     // PortSchema rejects 0 even when Tailscale Serve is disabled.
     tailscaleServeEnabled: false,
     tailscaleServePort: 443,
-    desktopAppUpdate: input.desktopAppUpdate,
     ...buildObservabilityFragment(input.observabilitySettings),
   };
 
@@ -711,19 +713,12 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     }
   }
 
-  let inheritedWslEnv: string | undefined;
   const parentEnvWithoutT3Home: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
-    // ponytail: case-insensitive match for Windows host env keys (T3CODE_HOME isolation & WSLENV forwarding)
-    const upper = key.toUpperCase();
-    if (upper === "T3CODE_HOME") continue;
-    if (upper === "WSLENV") {
-      inheritedWslEnv = value;
-      continue;
-    }
+    if (key === "T3CODE_HOME") continue;
     parentEnvWithoutT3Home[key] = value;
   }
-  const wslEnv = mergeWslEnv(inheritedWslEnv, forwardedEnvNames);
+  const wslEnv = mergeWslEnv(parentEnvWithoutT3Home.WSLENV, forwardedEnvNames);
 
   const baseConfig = {
     executablePath: "wsl.exe",
@@ -743,8 +738,6 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     httpBaseUrl,
     // wsl.exe carries no control channel, so the backend proves over HTTP that it is this launch.
     readinessProbe: input.readiness.probe,
-    // Nor can it carry update requests, so they travel over a socket the readiness secret guards.
-    ...(input.desktopAppUpdate ? { controlSocketProof: input.readiness.controlSocketProof } : {}),
     ...(input.hostTailscaleServe === undefined
       ? {}
       : { hostTailscaleServe: input.hostTailscaleServe }),
@@ -776,8 +769,8 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const runtime = preflight.runtime;
   const launchPath =
     runtime.kind === "executable"
-      ? `${preflight.resolvedPath}:${WSL_SERVER_SYSTEM_PATH}`
-      : `${nodeBinDirOf(runtime.nodePath)}:${preflight.resolvedPath}:${WSL_SERVER_SYSTEM_PATH}`;
+      ? `${WSL_SERVER_SYSTEM_PATH}:${preflight.resolvedPath}`
+      : `${nodeBinDirOf(runtime.nodePath)}:${WSL_SERVER_SYSTEM_PATH}:${preflight.resolvedPath}`;
   const command =
     runtime.kind === "executable"
       ? [runtime.entryPath]
@@ -791,7 +784,10 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       "--cd",
       "~",
       "--exec",
+      // Older wsl.exe builds set SHELL to the exec'd program (env); unset it so the server reads the account's shell.
       "env",
+      "-u",
+      "SHELL",
       `PATH=${launchPath}`,
       ...(preflight.t3Home === null ? [] : [`T3CODE_HOME=${preflight.t3Home}`]),
       ...command,
@@ -853,10 +849,7 @@ export const make = Effect.gen(function* () {
           ),
       };
     });
-    const controlSocketProof = yield* desktopControlSocketProof(secret).pipe(
-      Effect.provideService(Mac.Mac, mac),
-    );
-    return { secret, probe, controlSocketProof } satisfies LaunchReadiness;
+    return { secret, probe } satisfies LaunchReadiness;
   });
 
   const sharedInputs = Effect.gen(function* () {
@@ -889,7 +882,6 @@ export const make = Effect.gen(function* () {
       port: backendExposure.port,
       distro: persistedSettings.wslDistro,
       readiness: yield* makeLaunchReadiness,
-      desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),
       hostTailscaleServe: {
         tailscaleServeEnabled: backendExposure.tailscaleServeEnabled,
         tailscaleServePort: backendExposure.tailscaleServePort,
@@ -913,16 +905,8 @@ export const make = Effect.gen(function* () {
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
     );
     const shellEnvironmentPrepared = yield* shellEnvironment.installIntoProcess;
-    const helper =
-      environment.platform === "darwin" && environment.isPackaged
-        ? macBackendHelperPath(process.execPath)
-        : undefined;
     return yield* resolvePrimaryStartConfig({
       ...shared,
-      macHelper:
-        helper && (yield* fileSystem.exists(helper).pipe(Effect.orElseSucceed(() => false)))
-          ? helper
-          : undefined,
       resourceMonitorPath,
       cliPath,
       shellEnvironmentPrepared,
@@ -975,13 +959,7 @@ export const make = Effect.gen(function* () {
       function* (input) {
         const shared = yield* sharedInputs;
         const readiness = yield* makeLaunchReadiness;
-        const desktopAppUpdate = yield* Ref.get(desktopState.canInstallUpdates);
-        return yield* resolveWslStartConfig({
-          ...shared,
-          ...input,
-          readiness,
-          desktopAppUpdate,
-        }).pipe(
+        return yield* resolveWslStartConfig({ ...shared, ...input, readiness }).pipe(
           Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
           Effect.provideService(DesktopWslEnvironment.DesktopWslEnvironment, wslEnvironment),
           Effect.provideService(DesktopWslServerTree.DesktopWslServerTree, wslServerTree),

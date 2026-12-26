@@ -6,7 +6,7 @@ const { execFileMock } = vi.hoisted(() => ({ execFileMock: vi.fn() }));
 
 vi.mock("node:child_process", () => ({ execFile: execFileMock }));
 
-import { activeWindow } from "./ActiveWindow.ts";
+import { activeWindow, macCapturedWindow } from "./ActiveWindow.ts";
 
 beforeEach(() => {
   execFileMock.mockReset();
@@ -43,7 +43,7 @@ function macLookup(
       path: "/Applications/Editor.app",
       bundleId: "com.example.editor",
     },
-    windows: windows.map((window) => ({ ...window, processId: 123, alpha: window.alpha ?? 1 })),
+    windows: windows.map((window) => ({ ...window, alpha: window.alpha ?? 1 })),
   });
 }
 
@@ -149,30 +149,6 @@ it.each([
       { id: 80, title: "Other document", bounds: { x: 0, y: 39, width: 1_800, height: 1_130 } },
     ],
   },
-  {
-    name: "a point-sized Chrome helper window",
-    helpers: [{ id: 365_208, title: "", bounds: { x: 0, y: 124, width: 1, height: 1 } }],
-    content: {
-      id: 356_420,
-      title: "Google Chrome",
-      bounds: { x: 0, y: 39, width: 1_800, height: 1_130 },
-    },
-    background: [{ id: 294_123, title: "", bounds: { x: 0, y: 39, width: 1_800, height: 1_068 } }],
-  },
-  {
-    name: "a floating Chrome tooltip",
-    helpers: [{ id: 120, title: "", bounds: { x: 612, y: 418, width: 38, height: 22 } }],
-    content: { id: 71, title: "Google", bounds: { x: 0, y: 39, width: 1_512, height: 943 } },
-  },
-  {
-    name: "Chrome's find bar",
-    helpers: [{ id: 1_178_509, title: "", bounds: { x: 1_196, y: 102, width: 403, height: 84 } }],
-    content: {
-      id: 1_175_526,
-      title: "Page title",
-      bounds: { x: 0, y: 30, width: 1_920, height: 1_050 },
-    },
-  },
 ])("selects the content window behind $name", async ({ helpers, content, background = [] }) => {
   stubMacLookup(macLookup([...helpers, content, ...background]));
 
@@ -197,6 +173,27 @@ it.each([
 
   assert.strictEqual(window?.id, 1);
   assert.deepEqual(window?.bounds, bounds);
+});
+
+it.each([
+  {
+    name: "the window Chrome's link bubble is attached to",
+    image: { width: 3_840, height: 2_340 },
+    id: 2,
+  },
+  { name: "a small window that stands alone", image: { width: 322, height: 44 }, id: 1 },
+])("resolves a capture to $name", async ({ image, id }) => {
+  stubMacLookup(
+    macLookup([
+      { id: 1, title: "", bounds: { x: -1, y: 1_179, width: 161, height: 22 } },
+      { id: 2, title: "Video", bounds: { x: 0, y: 30, width: 1_920, height: 1_170 } },
+      { id: 3, title: "Other display", bounds: { x: -2_560, y: 0, width: 2_560, height: 1_440 } },
+    ]),
+  );
+
+  const window = macCapturedWindow((await activeWindow("darwin"))!, image, () => 2);
+
+  assert.strictEqual(window.id, id);
 });
 
 it("reports the process failure when osascript exits before reading stdin", async () => {

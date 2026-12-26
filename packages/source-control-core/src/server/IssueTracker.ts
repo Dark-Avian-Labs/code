@@ -4,29 +4,29 @@
  */
 import * as Schema from "effect/Schema";
 import type * as Effect from "effect/Effect";
-import type {
-  IssueState,
-  IssueCandidates,
-  IssueCapabilities,
-  IssueComment,
-  IssueCommentAudience,
-  IssueCommentsPage,
-  IssueCreateResult,
-  IssueEvent,
-  IssueInvolvement,
-  IssueListSort,
-  IssueLinkedPullRequest,
-  IssueListState,
-  IssueReaction,
-  IssueReactionContent,
-  IssueSummary,
-  IssueTemplateList,
-  IssueTrackerKind,
-  IssueTrackerScope,
-  IssueViewerPermissions,
-  StandaloneIssueTrackerDescriptor,
-} from "@t3tools/contracts";
-import { IssueTrackerKind as IssueTrackerKindSchema } from "@t3tools/contracts";
+import {
+  type IssueState,
+  type IssueCandidates,
+  type IssueCapabilities,
+  type IssueComment,
+  type IssueCommentAudience,
+  type IssueCommentsPage,
+  type IssueCreateResult,
+  type IssueEvent,
+  type IssueInvolvement,
+  type IssueListSort,
+  type IssueLinkedPullRequest,
+  type IssueListState,
+  type IssueReaction,
+  type IssueReactionContent,
+  type IssueSummary,
+  type IssueTemplateList,
+  type IssueTrackerKind,
+  type IssueTrackerScope,
+  type IssueViewerPermissions,
+  type StandaloneIssueTrackerDescriptor,
+  IssueTrackerKind as IssueTrackerKindSchema,
+} from "@t3tools/contracts/issue";
 import type { IssueLink } from "../shared/definition.ts";
 
 /**
@@ -110,11 +110,6 @@ export type IssueInvolvementFilter =
 export interface IssueTrackerApi {
   readonly kind: IssueTrackerKind;
   readonly capabilities: IssueCapabilities;
-  /**
-   * Names the scope in every request and authenticates by host, so an issue on the host
-   * definition's `publicHost` can be read from a project with no checkout on that host.
-   */
-  readonly readsPublicHostWithoutCheckout?: boolean;
 
   /** The signed-in account, which is what involvement filtering compares against. */
   readonly getViewer: (input: {
@@ -141,19 +136,18 @@ export interface IssueTrackerApi {
       },
   ) => Effect.Effect<TrackerIssuePage, IssueTrackerError>;
 
-  /**
-   * The address the tracker's server gives a scope's own pages, for a tracker whose server may be
-   * reached under another host than its pages name. Absent means `host` serves them.
-   */
-  readonly getScopeUrl?: (input: IssueScopeTarget) => Effect.Effect<string, IssueTrackerError>;
-
   /** Summaries for the requested keys only. Omit issues the viewer cannot read. */
   readonly getIssueSummaries?: (
     input: IssueScopeTarget & { readonly keys: ReadonlyArray<string> },
   ) => Effect.Effect<ReadonlyArray<TrackerIssueSummary>, IssueTrackerError>;
 
-  /** The issue with its first page of conversation, in one read where the tracker allows. */
-  readonly getIssue: (input: IssueTarget) => Effect.Effect<TrackerIssueDetail, IssueTrackerError>;
+  /**
+   * The issue with its first page of conversation, in one read where the tracker allows. A `brief`
+   * read may leave out reactions, events and permissions, which only the issue page uses.
+   */
+  readonly getIssue: (
+    input: IssueTarget & { readonly brief?: boolean },
+  ) => Effect.Effect<TrackerIssueDetail, IssueTrackerError>;
 
   /** Confirms an issue exists and names it for a thread link. */
   readonly getIssueLink?: (
