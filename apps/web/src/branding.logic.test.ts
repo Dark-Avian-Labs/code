@@ -7,6 +7,7 @@ describe("resolveWindowTitle", () => {
     appDisplayName: "DAL Code (Beta)",
     projectTitle: "t3code",
     threadTitle: "Fix titles",
+    desktop: false,
   } as const;
 
   it("appends the app name to the project and thread", () => {

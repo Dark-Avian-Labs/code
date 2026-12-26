@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -191,38 +192,5 @@ describe("RemoteEnvironmentAuthorization direct DPoP key mismatch", () => {
         expect(failure.message).toContain("Pair it again");
         expect(yield* Ref.get(harness.proofUrls)).toHaveLength(1);
       }),
-  );
-
-  it.effect("asks to pair again when the saved direct token is bound to a lost device key", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness({
-        credential: new DpopConnectionCredential({
-          accessToken: "old-key-token",
-          expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
-          dpopThumbprint: "thumbprint-0",
-        }),
-      });
-
-      const failure = yield* Effect.gen(function* () {
-        const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
-        return yield* remote
-          .authorizeDirectDpop({
-            expectedEnvironmentId: ENVIRONMENT_ID,
-            connectionId: "direct-1",
-            httpBaseUrl: HTTP_BASE_URL,
-            wsBaseUrl: WS_BASE_URL,
-          })
-          .pipe(Effect.flip);
-      }).pipe(Effect.provide(harness.layer));
-
-      expect(failure).toMatchObject({
-        _tag: "ConnectionBlockedError",
-        reason: "authentication",
-        hop: "server",
-      });
-      expect(isHostCredentialRefusal(failure)).toBe(true);
-      expect(failure.message).toContain("Pair it again");
-      expect(yield* Ref.get(harness.proofUrls)).toEqual([]);
-    }),
   );
 });

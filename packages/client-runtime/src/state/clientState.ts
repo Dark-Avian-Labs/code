@@ -14,8 +14,10 @@ import * as VcsStatuses from "./vcsStatuses.ts";
 export const layer = (subscription?: EnvironmentServers.ServerConfigSubscriptionOptions) => {
   const servers = EnvironmentServers.layer(subscription);
   return Layer.mergeAll(
-    ThreadCommandQueue.layer.pipe(Layer.provideMerge(EnvironmentShells.layer)),
-    EnvironmentThreads.layer,
+    ThreadCommandQueue.layer.pipe(
+      Layer.provideMerge(EnvironmentShells.layer),
+      Layer.provideMerge(EnvironmentThreads.layer),
+    ),
     servers,
     MasterSettingsInherit.layer.pipe(Layer.provide(servers)),
     VcsStatuses.layer,

@@ -188,6 +188,13 @@ overrides:
   "@anthropic-ai/claude-agent-sdk>@anthropic-ai/claude-agent-sdk-linux-x64-musl": "-"
   "@anthropic-ai/claude-agent-sdk>@anthropic-ai/claude-agent-sdk-win32-arm64": "-"
   "@anthropic-ai/claude-agent-sdk>@anthropic-ai/claude-agent-sdk-win32-x64": "-"
+  # Patched releases for audit findings that stay inside the same major where one exists.
+  cross-spawn: 7.1.2
+  "ws@8": 8.23.4
+  "ws@7": 7.5.16
+  parse5: 8.1.1
+  http-cache-semantics: 4.3.0
+  domutils: 4.1.2
   # The SDK always launches the user's Copilot executable, so its bundled runtimes are unused.
   "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-arm64": "-"
   "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-x64": "-"
@@ -369,7 +376,7 @@ patchedDependencies:
   prosemirror-view@1.42.3: patches/prosemirror-view@1.42.3.patch
   # Small compressed messages skip libuv's thread pool, so slow file reads no longer hold up
   # pings and other short RPC messages.
-  ws@8.22.0: patches/ws@8.22.0.patch
+  ws@8.23.4: patches/ws@8.23.4.patch
 
 # Unmet peers fail resolution, so a pin outside a dependency's peer range is
 # caught when the lockfile changes instead of scrolling past as a warning.

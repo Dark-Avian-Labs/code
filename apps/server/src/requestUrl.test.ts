@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { HttpServerRequest } from "effect/http";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Option from "effect/Option";
 
 import { requestUrl } from "./requestUrl.ts";

@@ -2585,6 +2585,7 @@ export const ClientServerSettingsPatch = ServerSettingsPatch.mapFields(
     "defaultSidebarRowLayoutSetAt",
   ]),
 );
+export type ClientServerSettingsPatch = typeof ClientServerSettingsPatch.Type;
 
 /** The host runs saved project scripts, some without anyone asking: on worktree creation and on settle. */
 function carriesProjectScripts(patch: ServerSettingsPatch): boolean {

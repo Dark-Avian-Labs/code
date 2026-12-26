@@ -16,8 +16,7 @@
     "./server/PullRequestProvider": "./src/server/PullRequestProvider.ts",
     "./server/SourceControlHost": "./src/server/SourceControlHost.ts",
     "./server/SourceControlProvider": "./src/server/SourceControlProvider.ts",
-    "./server/SourceControlRateLimit": "./src/server/SourceControlRateLimit.ts",
-    "./server/keyringCliProcess": "./src/server/keyringCliProcess.ts"
+    "./server/SourceControlRateLimit": "./src/server/SourceControlRateLimit.ts"
   },
   "dependencies": {
     "@t3tools/contracts": "workspace:*",

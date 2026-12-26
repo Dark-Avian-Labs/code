@@ -9,6 +9,8 @@
       // Keep vendored reference repositories outside the root project.
       "project": ["*.{js,mjs,cjs,ts,mts,cts}", ".github/**/*.cjs"],
       "entry": [
+        // CodeRabbit loads its configuration by filename.
+        ".coderabbit.config.ts",
         // scripts/i18n-untranslated.ts passes it to `vp lint --config`.
         "vite.i18n-audit.config.ts",
       ],
@@ -114,6 +116,8 @@
         "src/components/wrapped/mobileWrappedEntry.tsx!",
         "src/components/wrapped/mobileWrappedUtilsShim.ts!",
         "scripts/warm-dep-cache.ts",
+        "scripts/verify-built-boot.ts",
+        "scripts/verify-eager-chunks.ts",
         "test/fixtures/**/*.mjs",
       ],
       // UI component modules are copied and adapted as cohesive sets. Keep their
@@ -131,8 +135,10 @@
       "ignoreDependencies": ["@astrojs/check", "@t3tools/docs"],
     },
     "apps/mobile-nitro": {
+      // Explicit entry overrides Knip's default src/index.tsx discovery, so list it too.
+      "entry": ["src/index.tsx!", "scripts/ios-release-identity.ts"],
       // Nitro UI loads the bundler plugin by its path in app.json.
-      "ignore": ["bundler/stripImportMetaEnv.ts"],
+      "ignore": ["src/ui/EnvironmentConnectionNotice.tsx", "bundler/stripImportMetaEnv.ts"],
     },
     "apps/mobile": {
       // Expo loads plugins and the fingerprint config by string; Metro embeds the browser entry in the native WebView.

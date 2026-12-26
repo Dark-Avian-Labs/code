@@ -32,6 +32,7 @@ import {
 } from "../ThreadStatusIndicators";
 
 import { ThreadDetailsPrRow } from "./ThreadDetailsPrRow";
+import { visibleRowCount } from "./visibleRowCount";
 
 function ThreadDetailsPrLinkRow({
   environmentId,
@@ -117,6 +118,22 @@ function ThreadDetailsPrRows({
           .map((line) => line.link)
           .filter((link) => threadPullRequestKeyOf(link) !== threadPullRequestKeyOf(currentLink));
   if (rest.length === 0) return currentRow;
+  if (visibleRowCount(rest.length, 0) === rest.length) {
+    return (
+      <>
+        {currentRow}
+        {rest.map((link) => (
+          <ThreadDetailsPrLinkRow
+            key={threadPullRequestKeyOf(link)}
+            environmentId={row.environmentId}
+            projectId={projectId}
+            link={link}
+            onOpen={(event) => onOpenLink(event, link.url)}
+          />
+        ))}
+      </>
+    );
+  }
 
   // Open, the toggle stays where it was pressed, above the rows it revealed, so it folds them
   // without a scroll past the list.

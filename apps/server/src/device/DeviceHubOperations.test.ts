@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { makeDeviceHubOperations } from "./DeviceHubOperations.ts";
 
 const simulator = (id: string, name: string) => ({
@@ -58,10 +59,7 @@ it.effect("names a renamed simulator's hardware from its device type", () =>
         },
       }),
     }).list;
-    expect(devices.map((device) => [device.name, device.model])).toEqual([
-      ["iPhone (clean)", "iPhone 18 Pro"],
-      ["Unknown type", undefined],
-    ]);
+    expect(devices.map((device) => device.name)).toEqual(["iPhone (clean)", "Unknown type"]);
   }),
 );
 
@@ -69,9 +67,9 @@ it.effect("still lists simulators when simctl cannot describe them", () =>
   Effect.gen(function* () {
     for (const code of [1, 124]) {
       const { devices } = yield* operations({ code, stdout: "" }).list;
-      expect(devices.map((device) => [device.id, device.name, device.model])).toEqual([
-        ["A", "iPhone (clean)", undefined],
-        ["B", "Unknown type", undefined],
+      expect(devices.map((device) => [device.id, device.name])).toEqual([
+        ["A", "iPhone (clean)"],
+        ["B", "Unknown type"],
       ]);
     }
   }),

@@ -1,4 +1,5 @@
-import type { ServerProvider, ServerProviderUsageWindow } from "@t3tools/contracts";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   planUsageWindows,
   remainingPercent,
@@ -54,7 +55,7 @@ function shortUsageLabel(window: ServerProviderUsageWindow): string {
 function windowRank(driver: string, window: ServerProviderUsageWindow): number {
   const cursorRank = CURSOR_RANK[window.id];
   if (driver === "cursor" && cursorRank !== undefined) return cursorRank;
-  const kindRank = { session: 0, weekly: 1, monthly: 2, other: 3 }[window.kind] ?? 4;
+  const kindRank = ({ session: 0, weekly: 1, monthly: 2, other: 3 } as const)[window.kind] ?? 4;
   if (driver !== "antigravity") return kindRank;
   const id = window.id.toLowerCase();
   const group = id.startsWith("gemini") ? 0 : id.startsWith("3p") ? 1 : 2;

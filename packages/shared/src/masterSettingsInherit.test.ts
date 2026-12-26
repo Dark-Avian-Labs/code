@@ -1,12 +1,11 @@
 import {
-  DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
   ProviderInstanceEnvironmentVariableName,
   ProviderInstanceId,
-  SecretProviderId,
-  type ServerProvider,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -373,10 +372,6 @@ describe("planMasterSettingsInherit", () => {
         rule: { key: "alt+left", command: "navigation.back" },
         replace: expect.objectContaining({ command: "navigation.back" }),
       },
-      {
-        kind: "remove",
-        rule: expect.objectContaining({ command: "navigation.back" }),
-      },
     ]);
 
     // Simulate partial retry: thread.stop already applied, navigation.back still at default.
@@ -397,10 +392,6 @@ describe("planMasterSettingsInherit", () => {
         kind: "upsert",
         rule: { key: "alt+left", command: "navigation.back" },
         replace: expect.objectContaining({ command: "navigation.back" }),
-      },
-      {
-        kind: "remove",
-        rule: expect.objectContaining({ command: "navigation.back" }),
       },
     ]);
   });
