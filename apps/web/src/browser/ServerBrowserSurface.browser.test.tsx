@@ -51,7 +51,10 @@ function setup() {
   }));
 }
 
-async function renderSurface(controller: PreviewStreamControl["controller"]) {
+async function renderSurface(
+  controller: PreviewStreamControl["controller"],
+  controlPosition: "titlebar" | "top" = "top",
+) {
   const container = document.createElement("div");
   container.style.cssText = "width: 400px; height: 300px; display: flex;";
   await using stack = new AsyncDisposableStack();
@@ -61,6 +64,7 @@ async function renderSurface(controller: PreviewStreamControl["controller"]) {
         environmentId={EnvironmentId.make("environment-copy")}
         threadId="thread-copy"
         tabId="tab-copy"
+        controlPosition={controlPosition}
         visible
         followSize={false}
         className="flex-1"
@@ -79,6 +83,24 @@ async function renderSurface(controller: PreviewStreamControl["controller"]) {
   stack.move();
   return { screen, input, canvas };
 }
+
+it("keeps the popout control clickable beside the draggable title bar and native buttons", async () => {
+  setup();
+  const { screen, canvas } = await renderSurface("unclaimed", "titlebar");
+  await using _screen = screen;
+  const surface = canvas.closest<HTMLElement>("[data-server-browser-surface]")!;
+  surface.classList.add("wco");
+  surface.style.setProperty("--workspace-native-controls-inset", "150px");
+  const button = screen.getByRole("button", { name: "Take control" }).element();
+  const bar = button.parentElement!;
+  expect(getComputedStyle(bar).getPropertyValue("-webkit-app-region")).toBe("drag");
+  expect(getComputedStyle(button).getPropertyValue("-webkit-app-region")).toBe("no-drag");
+  expect(
+    bar.getBoundingClientRect().right - button.getBoundingClientRect().right,
+  ).toBeGreaterThanOrEqual(150);
+  await userEvent.click(button);
+  expect(mocks.sent).toContainEqual({ type: "takeControl" });
+});
 
 const keys = () => mocks.sent.filter((input) => input.type === "key");
 

@@ -1,7 +1,11 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useSyncExternalStore } from "react";
 
-import { makeNodesWithThisDocument, mirrorDocumentStyles } from "~/threadPopoutStore";
+import {
+  makeNodesWithThisDocument,
+  mirrorDocumentStyles,
+  trackWindowButtons,
+} from "~/threadPopoutStore";
 
 interface DocumentPictureInPicture {
   requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
@@ -14,6 +18,7 @@ export interface ServerPictureInPictureSession {
   readonly tabId: string;
   readonly window: Window;
   readonly mount: HTMLElement;
+  readonly desktopTitleBar: boolean;
 }
 
 let active: (ServerPictureInPictureSession & { readonly stop: () => void }) | null = null;
@@ -69,11 +74,14 @@ export function closeServerPictureInPicture(): void {
   emit();
 }
 
-async function openPopoutWindow(requestId: number): Promise<Window | null> {
+async function openPopoutWindow(requestId: number) {
   const pictureInPicture = documentPictureInPicture();
   if (pictureInPicture) {
     try {
-      return await pictureInPicture.requestWindow({ width: 640, height: 400 });
+      return {
+        child: await pictureInPicture.requestWindow({ width: 640, height: 400 }),
+        desktopName: null,
+      };
     } catch {
       // Document PiP can refuse after the user gesture is gone; a normal window still works.
     }
@@ -87,7 +95,7 @@ async function openPopoutWindow(requestId: number): Promise<Window | null> {
   }
   const child = window.open("about:blank", name, "popup=yes,width=640,height=400");
   if (child === null) throw new Error("The preview window could not be opened.");
-  return child;
+  return { child, desktopName: window.desktopBridge ? name : null };
 }
 
 /** Open during user activation so the browser allows the window. */
@@ -99,14 +107,18 @@ export async function openServerPictureInPicture(input: {
 }): Promise<void> {
   closeServerPictureInPicture();
   const requestId = openRequestId;
-  const child = await openPopoutWindow(requestId);
-  if (child === null) return;
+  const popout = await openPopoutWindow(requestId);
+  if (popout === null) return;
+  const { child, desktopName } = popout;
   if (requestId !== openRequestId || child.closed) {
     if (!child.closed) child.close();
     return;
   }
   makeNodesWithThisDocument(child.document);
   const stopMirroringStyles = mirrorDocumentStyles(child.document);
+  const stopTrackingButtons = desktopName
+    ? trackWindowButtons(child.document, desktopName)
+    : undefined;
   try {
     child.document.documentElement.style.height = "100%";
     child.document.body.style.cssText = "margin:0;height:100%;overflow:hidden";
@@ -123,9 +135,11 @@ export async function openServerPictureInPicture(input: {
       tabId: input.tabId,
       window: child,
       mount,
+      desktopTitleBar: desktopName !== null,
       stop: () => {
         window.removeEventListener("pagehide", onLeave);
         child.removeEventListener("pagehide", onLeave);
+        stopTrackingButtons?.();
         stopMirroringStyles();
         if (!child.closed) child.close();
       },
@@ -135,6 +149,7 @@ export async function openServerPictureInPicture(input: {
     active = current;
     emit();
   } catch (error) {
+    stopTrackingButtons?.();
     stopMirroringStyles();
     if (!child.closed) child.close();
     throw error;

@@ -67,6 +67,7 @@ function PreviewPopoutSession({ session }: { readonly session: ServerPictureInPi
           tabId={session.tabId}
           pdfUrl={pdfUrl}
           visible
+          controlPosition={session.desktopTitleBar ? "titlebar" : "top"}
           followSize
           className="h-full w-full"
           onPopup={(popupTabId) => showPreviewPopup(threadRef, popupTabId, "floating")}
