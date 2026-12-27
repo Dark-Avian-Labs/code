@@ -80,21 +80,58 @@ describe("usage hover rows", () => {
     ]);
   });
 
-  it("marks Antigravity third-party quota bars as secondary", () => {
+  it("resolves per-bar usageColors, falls back to accentColor, and leaves defaults undefined", () => {
     const rows = buildUsageHoverRows(
       [
         {
           driver: ProviderDriverKind.make("antigravity"),
           label: "Antigravity",
-          windows: [window("3p-weekly", "weekly", 10), window("gemini-weekly", "weekly", 10)],
+          accentColor: "#445566",
+          usageColors: { "gemini-5h": "#12ab34", "3p-weekly": "invalid" },
+          windows: [
+            window("gemini-5h", "session", 10),
+            window("gemini-weekly", "weekly", 10),
+            window("3p-weekly", "weekly", 10),
+          ],
+        },
+        {
+          driver: ProviderDriverKind.make("codex"),
+          label: "Codex",
+          windows: [window("primary", "session", 15)],
         },
       ],
       false,
     );
 
-    expect(rows[0]?.bars.map((bar) => [bar.id, bar.secondary])).toEqual([
-      ["gemini-weekly", false],
-      ["3p-weekly", true],
+    const antigravity = rows.find((row) => row.driver === "antigravity");
+    const codex = rows.find((row) => row.driver === "codex");
+    expect(antigravity?.bars.map((bar) => [bar.id, bar.color])).toEqual([
+      ["gemini-5h", "#12ab34"],
+      ["gemini-weekly", "#445566"],
+      ["3p-weekly", "#445566"],
     ]);
+    expect(codex?.bars.map((bar) => [bar.id, bar.color])).toEqual([["primary", undefined]]);
+  });
+
+  it("prefers any pooled account's explicit usageColors over another account's accentColor", () => {
+    const rows = buildUsageHoverRows(
+      [
+        {
+          driver: ProviderDriverKind.make("antigravity"),
+          label: "Antigravity",
+          accentColor: "#445566",
+          windows: [window("3p-5h", "session", 20)],
+        },
+        {
+          driver: ProviderDriverKind.make("antigravity"),
+          label: "Antigravity",
+          usageColors: { "3p-5h": "#cc5500" },
+          windows: [window("3p-5h", "session", 40)],
+        },
+      ],
+      false,
+    );
+
+    expect(rows[0]?.bars.map((bar) => [bar.id, bar.color])).toEqual([["3p-5h", "#cc5500"]]);
   });
 });

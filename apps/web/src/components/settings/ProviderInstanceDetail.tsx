@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/provider-environment-variables";
 import {
   canManageProviderAccount,
+  clearProviderUsageColors,
   managedInstanceLocks,
   managedProviderEnableDenial,
   withGenericProviderEnvironment,
@@ -19,6 +20,7 @@ import {
   withProviderDisplayName,
   withProviderEnabled,
   withProviderEnvironment,
+  withProviderUsageColor,
   missingProviderProgram,
   signInKeyText,
 } from "@t3tools/client-runtime/provider-instance-settings";
@@ -36,6 +38,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import { resolveProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 import type { CustomModelDefinition } from "@t3tools/shared/model";
+import { resolveUsageWindowColor, usageColorTargets } from "@t3tools/shared/usageLimits";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   AlertTriangleIcon,
@@ -62,6 +65,7 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/men
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { barColor } from "../usage/UsageLimits";
 import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
 import {
@@ -91,7 +95,7 @@ import type { ProviderMenuAction } from "./ProviderSetupSection";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SaveMark, useSaveFeedback } from "./SaveFeedback";
 import type { SecretSource } from "./SecretSourceInput";
-import { SettingsRow, SettingsSection } from "./settingsLayout";
+import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 
 const NO_PROJECTS: ReadonlyArray<{
   readonly id: ProjectId;
@@ -301,6 +305,16 @@ export function ProviderInstanceDetail({
     onUpdate(withProviderEnvironment(instance, environment));
   const nameSave = useSaveFeedback();
   const usageSave = useSaveFeedback();
+  const usageColorsSave = useSaveFeedback();
+  const usageColorRows = usageColorTargets(
+    instance.driver,
+    provider?.usageLimits?.windows,
+    instance.usageColors,
+  );
+  const hasCustomUsageColors = Object.keys(instance.usageColors ?? {}).length > 0;
+  const defaultUsageBarColor = isProviderDriverKind(instance.driver)
+    ? barColor(instance.driver)
+    : "var(--foreground)";
   const accountRows = account({
     signInKey: signInKey && { ...signInKey, onUse: () => setEnteringKey(true) },
     keyRow:
@@ -729,6 +743,76 @@ export function ProviderInstanceDetail({
             </div>
           }
         />
+        {usageColorRows.length > 0 ? (
+          <SettingsRow
+            title={
+              <>
+                <T>Usage bar colors</T>
+                <SaveMark status={usageColorsSave.status} />
+              </>
+            }
+            description={gt`Pick a color for each usage limit bar without adding an initials badge.`}
+            resetAction={
+              !readOnly && hasCustomUsageColors ? (
+                <SettingResetButton
+                  ariaLabel={gt`Reset usage bar colors`}
+                  tooltip={gt`Reset to defaults`}
+                  onClick={() =>
+                    usageColorsSave.track(onUpdate(clearProviderUsageColors(instance)))
+                  }
+                />
+              ) : undefined
+            }
+          >
+            <div
+              {...inertWhenReadOnly}
+              className={cn("flex flex-col gap-1.5 pt-1 pb-2.5", inertWhenReadOnly.className)}
+            >
+              {usageColorRows.map((target) => {
+                const savedColor =
+                  instance.usageColors && Object.hasOwn(instance.usageColors, target.id)
+                    ? normalizeProviderAccentColor(instance.usageColors[target.id])
+                    : undefined;
+                const effectiveColor = resolveUsageWindowColor({
+                  usageColors: instance.usageColors,
+                  windowId: target.id,
+                  accentColor: instance.accentColor,
+                  fallbackColor: defaultUsageBarColor,
+                });
+                return (
+                  <div key={target.id} className="flex min-w-0 items-center gap-3">
+                    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                      {target.label}
+                    </span>
+                    <span
+                      aria-hidden
+                      className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-current/15"
+                    >
+                      <span
+                        className="block h-full w-2/3 rounded-full"
+                        style={{ backgroundColor: effectiveColor }}
+                      />
+                    </span>
+                    <ProviderAccentColorPicker
+                      layout="inline"
+                      displayName={target.label}
+                      tooltip={gt`Usage bar color`}
+                      changeLabel={gt`Change usage bar color for ${{ window: target.label }}`}
+                      addLabel={gt`Add usage bar color for ${{ window: target.label }}`}
+                      defaultColor={normalizeProviderAccentColor(effectiveColor)}
+                      value={savedColor}
+                      onCommit={(value) =>
+                        usageColorsSave.track(
+                          onUpdate(withProviderUsageColor(instance, target.id, value)),
+                        )
+                      }
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </SettingsRow>
+        ) : null}
       </SettingsSection>
 
       {provider?.driver === "acpRegistry" ? (

@@ -19,6 +19,8 @@ import {
   exhaustedUsageWindow,
   paceOf,
   paceRemainingPercent,
+  resolveUsageWindowColor,
+  usageColorTargets,
   usageLimitDisplayPercent,
   resolveNewThreadModelSelection,
   unshownFailedHubAccounts,
@@ -1363,5 +1365,120 @@ describe("external usage links", () => {
     const presentations = managed({ status });
     expect(collectExternalUsageLinks(presentations)).toHaveLength(links);
     expect(collectLimitNotices(presentations)).toHaveLength(notices);
+  });
+});
+
+describe("usage bar colors", () => {
+  it("resolves per-window usage color over accent color and fallback", () => {
+    expect(
+      resolveUsageWindowColor({
+        usageColors: { "gemini-5h": "#12ab34", "3p-5h": "invalid" },
+        windowId: "gemini-5h",
+        accentColor: "#ff0000",
+        fallbackColor: "#888888",
+      }),
+    ).toBe("#12ab34");
+    expect(
+      resolveUsageWindowColor({
+        usageColors: { "3p-5h": "invalid" },
+        windowId: "3p-5h",
+        accentColor: "#ff0000",
+        fallbackColor: "#888888",
+      }),
+    ).toBe("#ff0000");
+    expect(
+      resolveUsageWindowColor({
+        usageColors: { "gemini-5h": "#12ab34" },
+        windowId: "toString",
+        accentColor: undefined,
+        fallbackColor: "#888888",
+      }),
+    ).toBe("#888888");
+  });
+
+  it("discovers defaults, live windows, Cursor split rules, and orphaned saved colors", () => {
+    expect(usageColorTargets("antigravity", undefined, undefined).map((entry) => entry.id)).toEqual(
+      ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"],
+    );
+    expect(usageColorTargets("codex", undefined, undefined).map((entry) => entry.id)).toEqual([
+      "primary",
+      "secondary",
+    ]);
+    expect(usageColorTargets("unknownDriver", undefined, undefined)).toEqual([]);
+
+    expect(
+      usageColorTargets(
+        "claudeAgent",
+        [
+          {
+            id: "seven_day_sonnet",
+            kind: "weekly",
+            label: "Sonnet",
+            usedPercent: 10,
+            windowDurationMins: 7 * 24 * 60,
+          },
+          {
+            id: "five_hour",
+            kind: "session",
+            label: "Session",
+            usedPercent: 20,
+            windowDurationMins: 5 * 60,
+          },
+        ],
+        { seven_day_opus: "#7744aa", ignored_bad: "not-a-color" },
+      ),
+    ).toEqual([
+      { id: "five_hour", label: "Session (5h)" },
+      { id: "seven_day_sonnet", label: "Sonnet (7d)" },
+      { id: "seven_day_opus", label: "Opus (7d)" },
+    ]);
+
+    expect(
+      usageColorTargets(
+        "cursor",
+        [
+          { id: "totalPercentUsed", kind: "monthly", label: "Overall", usedPercent: 50 },
+          { id: "autoPercentUsed", kind: "monthly", label: "Cursor Models", usedPercent: 30 },
+          { id: "apiPercentUsed", kind: "monthly", label: "Other Models", usedPercent: 20 },
+        ],
+        undefined,
+      ).map((entry) => entry.id),
+    ).toEqual(["autoPercentUsed", "apiPercentUsed"]);
+
+    expect(
+      usageColorTargets(
+        "cursor",
+        [{ id: "totalPercentUsed", kind: "monthly", label: "Overall", usedPercent: 50 }],
+        undefined,
+      ).map((entry) => entry.id),
+    ).toEqual(["totalPercentUsed"]);
+  });
+
+  it("carries usageColors through collectLimitAccounts and collectProviderUsageLimits", () => {
+    const usageColors = { primary: "#11aa44", secondary: "#3355dd" };
+    const codexProvider = provider({
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      usageColors,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [{ id: "primary", kind: "session", label: "Session", usedPercent: 20 }],
+      },
+    });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: { providers: [codexProvider] },
+        },
+      ],
+    ]);
+
+    expect(collectLimitAccounts(presentations)[0]?.usageColors).toEqual(usageColors);
+    expect(
+      collectProviderUsageLimits(ProviderInstanceId.make("codex"), [codexProvider], [], now)
+        ?.accounts[0]?.usageColors,
+    ).toEqual(usageColors);
   });
 });

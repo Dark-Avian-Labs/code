@@ -145,6 +145,15 @@ export function rebaseProviderInstance(
       );
     }
     const fields = [before ?? {}, after ?? {}, current ?? {}].map(asFields);
+    if (key === "usageColors" && fields.every((value) => value !== null)) {
+      const merged = rebaseFields(
+        fields[0]!,
+        fields[1]!,
+        fields[2]!,
+        (_key, _before, edited) => edited,
+      );
+      return Object.keys(merged).length > 0 ? merged : undefined;
+    }
     return key === "config" && fields.every((value) => value !== null)
       ? rebaseFields(fields[0]!, fields[1]!, fields[2]!, (_key, _before, edited) => edited)
       : after;

@@ -16,6 +16,8 @@ export function UsageLimitsHoverCard() {
   const accounts = collectLimitAccounts(presentations).map((account) => ({
     driver: account.driver,
     label: account.displayName ?? PROVIDER_DISPLAY_NAMES[account.driver] ?? account.driver,
+    accentColor: account.accentColor,
+    usageColors: account.usageColors,
     windows: account.limits.windows,
   }));
   const rows = buildUsageHoverRows(accounts, showUsed);
@@ -42,9 +44,7 @@ export function UsageLimitsHoverCard() {
                           className="block h-full rounded-full"
                           style={{
                             width: `${bar.displayed}%`,
-                            background: bar.secondary
-                              ? `color-mix(in oklab, ${barColor(row.driver)} 48%, var(--muted-foreground))`
-                              : barColor(row.driver),
+                            background: bar.color ?? barColor(row.driver),
                           }}
                         />
                       </span>

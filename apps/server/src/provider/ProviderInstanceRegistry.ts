@@ -79,6 +79,7 @@ const entryEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boole
 const withoutPresentation = ({
   displayName: _displayName,
   accentColor: _accentColor,
+  usageColors: _usageColors,
   usageAccess: _usageAccess,
   ...runtime
 }: ProviderInstanceConfig) => runtime;
@@ -122,6 +123,11 @@ const withLivePresentation = (
       const stamped = value || (key === "displayName" ? defaultSnapshotDisplayName : undefined);
       if (stamped) next[key] = stamped;
       else delete next[key];
+    }
+    if (current.usageColors && Object.keys(current.usageColors).length > 0) {
+      next.usageColors = current.usageColors;
+    } else {
+      delete next.usageColors;
     }
     return next;
   };

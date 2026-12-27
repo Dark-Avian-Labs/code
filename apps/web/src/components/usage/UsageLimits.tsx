@@ -1,5 +1,6 @@
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderUsageColors } from "@t3tools/contracts/providerInstance";
 import {
   type ProviderConsumeResetCreditOutcome,
   ProviderConsumeResetCreditInput,
@@ -9,13 +10,13 @@ import {
 import { ServerProvider } from "@t3tools/contracts/server";
 import { UsageProviderKind } from "@t3tools/contracts/usage";
 import { useAtomValue } from "@effect/atom-react";
-import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import { resetCreditFailureText } from "@t3tools/client-runtime/state/usage";
 import {
   type LimitPace,
   paceOf,
   paceRemainingPercent,
   remainingPercent,
+  resolveUsageWindowColor,
   usageLimitDisplayPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
@@ -224,18 +225,20 @@ function WindowBar({
 export function LimitWindows({
   driver,
   accentColor,
+  usageColors,
   windows,
   now,
   compact = false,
 }: {
   readonly driver: ServerProvider["driver"];
   readonly accentColor?: string | undefined;
+  readonly usageColors?: ProviderUsageColors | undefined;
   readonly windows: ReadonlyArray<ServerProviderUsageWindow>;
   readonly now: number;
   readonly compact?: boolean;
 }) {
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
-  const color = normalizeProviderAccentColor(accentColor) ?? barColor(driver);
+  const fallbackColor = barColor(driver);
   const gt = useGT();
   const m = useMessages();
   return (
@@ -249,6 +252,12 @@ export function LimitWindows({
       {windows.map((window) => {
         const pace = paceOf(window, now);
         const resetsIn = formatResetsIn(window, now, m);
+        const color = resolveUsageWindowColor({
+          usageColors,
+          windowId: window.id,
+          accentColor,
+          fallbackColor,
+        });
         return (
           <Fragment key={window.id}>
             <span className="flex min-w-0 items-center gap-2 text-xs">

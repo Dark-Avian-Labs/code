@@ -1,6 +1,8 @@
+import type { ProviderUsageColors } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
+  normalizeHexColor,
   planUsageWindows,
   remainingPercent,
   usageLimitDisplayPercent,
@@ -23,6 +25,8 @@ const CURSOR_RANK: Record<string, number> = {
 export interface UsageHoverAccount {
   readonly driver: ServerProvider["driver"];
   readonly label: string;
+  readonly accentColor?: string | undefined;
+  readonly usageColors?: ProviderUsageColors | undefined;
   readonly windows: readonly ServerProviderUsageWindow[];
 }
 
@@ -31,7 +35,7 @@ export interface UsageHoverBar {
   readonly short: string;
   readonly title: string;
   readonly displayed: number;
-  readonly secondary: boolean;
+  readonly color: string | undefined;
 }
 
 export interface UsageHoverRow {
@@ -62,7 +66,10 @@ function windowRank(driver: string, window: ServerProviderUsageWindow): number {
   return group * 10 + kindRank;
 }
 
-function visibleWindows(driver: string, windows: readonly ServerProviderUsageWindow[]) {
+function visibleWindows<T extends ServerProviderUsageWindow>(
+  driver: string,
+  windows: readonly T[],
+): readonly T[] {
   if (driver !== "cursor") return windows;
   const hasAuto = windows.some((window) => window.id === "autoPercentUsed");
   const hasApi = windows.some((window) => window.id === "apiPercentUsed");
@@ -77,24 +84,40 @@ function poolWindows(driver: string, accounts: readonly UsageHoverAccount[]) {
       window: ServerProviderUsageWindow;
       usedSum: number;
       count: number;
+      color: string | undefined;
+      accentColor: string | undefined;
     }
   >();
   for (const account of accounts) {
+    const accountAccent = normalizeHexColor(account.accentColor);
     for (const window of planUsageWindows(driver, account.windows)) {
+      const explicitColor =
+        account.usageColors && Object.hasOwn(account.usageColors, window.id)
+          ? normalizeHexColor(account.usageColors[window.id])
+          : undefined;
       const key = `${window.kind}:${window.id}`;
       const group = groups.get(key);
       if (!group) {
-        groups.set(key, { window, usedSum: window.usedPercent, count: 1 });
+        groups.set(key, {
+          window,
+          usedSum: window.usedPercent,
+          count: 1,
+          color: explicitColor,
+          accentColor: accountAccent,
+        });
         continue;
       }
       group.usedSum += window.usedPercent;
       group.count += 1;
+      group.color ??= explicitColor;
+      group.accentColor ??= accountAccent;
     }
   }
   return [...groups.values()]
     .map((group) => ({
       ...group.window,
       usedPercent: Math.round(group.usedSum / group.count),
+      color: group.color ?? group.accentColor,
     }))
     .sort(
       (left, right) =>
@@ -126,7 +149,7 @@ export function buildUsageHoverRows(
         short: shortUsageLabel(window),
         title: window.label,
         displayed: usageLimitDisplayPercent(remainingPercent(window), showUsed),
-        secondary: driver === "antigravity" && window.id.toLowerCase().startsWith("3p-"),
+        color: window.color,
       })),
     });
   }

@@ -10,6 +10,7 @@ import { render } from "../../../test/render";
 import {
   deriveProviderInstanceEntries,
   resolveProviderInstanceInitials,
+  shouldShowInstanceBadge,
 } from "~/providerInstances";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
@@ -87,4 +88,84 @@ it.each([
     default: await popoverBadge(/12% left/, "12%"),
     second: await popoverBadge(/100% left/, "100%"),
   }).toEqual({ default: defaultBadge, second: secondBadge });
+});
+
+it("colors Antigravity pool bars from usageColors without adding an initials badge", async () => {
+  const antigravity: ServerProvider = {
+    instanceId: ProviderInstanceId.make("antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+    displayName: "Antigravity",
+    usageColors: {
+      "gemini-5h": "#12ab34",
+      "3p-5h": "#cc5500",
+    },
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated", email: "user@example.com" },
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      windows: [
+        {
+          id: "gemini-5h",
+          kind: "session",
+          label: "Session",
+          usedPercent: 25,
+          windowDurationMins: 300,
+        },
+        {
+          id: "3p-5h",
+          kind: "session",
+          label: "Claude and GPT session",
+          usedPercent: 50,
+          windowDurationMins: 300,
+        },
+      ],
+    },
+  };
+
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <UsageLimitsPooled
+        now={now}
+        presentations={
+          new Map([
+            [
+              EnvironmentId.make("primary"),
+              { entry: { target: { label: "Local" } }, serverConfig: { providers: [antigravity] } },
+            ],
+          ])
+        }
+      />
+    </RegistryContext.Provider>,
+  );
+
+  const geminiButton = screen
+    .getByRole("button", { name: /75% left/ })
+    .first()
+    .element();
+  const thirdPartyButton = screen
+    .getByRole("button", { name: /50% left/ })
+    .first()
+    .element();
+  const geminiFill = geminiButton.querySelector<HTMLElement>('[style*="background-color"]');
+  const thirdPartyFill = thirdPartyButton.querySelector<HTMLElement>('[style*="background-color"]');
+  expect(geminiFill?.style.backgroundColor).toBe("rgb(18, 171, 52)");
+  expect(thirdPartyFill?.style.backgroundColor).toBe("rgb(204, 85, 0)");
+
+  const [entry] = deriveProviderInstanceEntries([antigravity]);
+  expect(shouldShowInstanceBadge(entry!, [entry!])).toBe(false);
+
+  await screen
+    .getByRole("button", { name: /75% left/ })
+    .first()
+    .hover();
+  const panel = () => page.getByRole("dialog").query()?.querySelector("[data-current]");
+  await expect.poll(() => panel()?.textContent).toContain("75%");
+  expect(panel()?.querySelector("[data-provider-accent-color]")).toBeNull();
 });

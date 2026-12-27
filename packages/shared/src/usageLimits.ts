@@ -1,7 +1,7 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInstanceId, ProviderUsageColors } from "@t3tools/contracts/providerInstance";
 import type {
   UsageLimitsReport,
   ProviderConsumeResetCreditInput,
@@ -391,6 +391,7 @@ export interface LimitAccount {
   readonly email: string | undefined;
   readonly plan: string | undefined;
   readonly accentColor: string | undefined;
+  readonly usageColors?: ProviderUsageColors | undefined;
   readonly environments: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly label: string;
@@ -488,12 +489,17 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
       [previous, next].find(
         (account) => account.displayName && !isDriverName(account.displayName),
       ) ?? (previous.displayName === null ? next : previous);
+    const usageColors =
+      previous.usageColors && next.usageColors
+        ? { ...next.usageColors, ...previous.usageColors }
+        : (previous.usageColors ?? next.usageColors);
     accounts.set(key, {
       ...previous,
       displayName: hubEmail && isDriverName(displayName) ? null : displayName,
       namedBy,
       plan: planSources.get(key)?.plan ?? previous.plan ?? next.plan,
       accentColor: previous.accentColor ?? next.accentColor,
+      usageColors,
       environments,
       sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
       redeem:
@@ -520,6 +526,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         email: provider.auth.email,
         plan: provider.auth.label,
         accentColor: provider.accentColor,
+        usageColors: provider.usageColors,
         environments: [{ environmentId, label }],
         sourceLabel: null,
         redeem: { environmentId, input: { instanceId: provider.instanceId } },
@@ -546,6 +553,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
           email: account.email,
           plan: account.plan,
           accentColor: undefined,
+          usageColors: undefined,
           environments: [],
           sourceLabel,
           redeem: account.usageLimits.resetCredits?.nextCreditId
@@ -1310,6 +1318,7 @@ export function collectProviderUsageLimits(
           : { instanceId: credits?.provider.instanceId ?? provider.instanceId },
       ...(provider.displayName ? { displayName: provider.displayName } : {}),
       ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
+      ...(provider.usageColors ? { usageColors: provider.usageColors } : {}),
       ...(provider.auth.email ? { email: provider.auth.email } : {}),
       limits: shownCredits ? { ...orderedLimits, resetCredits: shownCredits } : orderedLimits,
     });
@@ -1343,4 +1352,143 @@ export function collectProviderUsageLimits(
     }
   }
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
+}
+
+interface UsageColorTarget {
+  readonly id: string;
+  readonly label: string;
+}
+
+const DEFAULT_USAGE_COLOR_TARGETS: Readonly<Record<string, readonly UsageColorTarget[]>> = {
+  antigravity: [
+    { id: "gemini-5h", label: "Session (5h)" },
+    { id: "gemini-weekly", label: "Weekly (7d)" },
+    { id: "3p-5h", label: "Claude and GPT session (5h)" },
+    { id: "3p-weekly", label: "Claude and GPT weekly (7d)" },
+  ],
+  codex: [
+    { id: "primary", label: "Session (5h)" },
+    { id: "secondary", label: "Weekly (7d)" },
+  ],
+  claudeAgent: [
+    { id: "five_hour", label: "Session (5h)" },
+    { id: "seven_day", label: "Weekly (7d)" },
+  ],
+  cursor: [
+    { id: "autoPercentUsed", label: "Cursor Models" },
+    { id: "apiPercentUsed", label: "Other Models" },
+  ],
+  opencode: [
+    { id: "go_rolling", label: "Go session (5h)" },
+    { id: "go_weekly", label: "Go weekly (7d)" },
+    { id: "go_monthly", label: "Go monthly" },
+  ],
+  githubCopilot: [
+    { id: "premium_interactions", label: "Monthly" },
+    { id: "chat", label: "Monthly chat" },
+  ],
+  muse: [
+    { id: "session", label: "Session" },
+    { id: "weekly", label: "Weekly (7d)" },
+  ],
+};
+
+const KNOWN_SAVED_USAGE_COLOR_LABELS: Readonly<Record<string, string>> = {
+  seven_day_sonnet: "Sonnet (7d)",
+  seven_day_opus: "Opus (7d)",
+  monthly_spend: "Monthly spend",
+};
+
+export function normalizeHexColor(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  return /^#[0-9a-fA-F]{6}$/u.test(trimmed) ? trimmed : undefined;
+}
+
+export function resolveUsageWindowColor(input: {
+  readonly usageColors?: Readonly<Record<string, string>> | undefined;
+  readonly windowId: string;
+  readonly accentColor?: string | undefined;
+  readonly fallbackColor: string;
+}): string {
+  const perWindow =
+    input.usageColors && Object.hasOwn(input.usageColors, input.windowId)
+      ? normalizeHexColor(input.usageColors[input.windowId])
+      : undefined;
+  return perWindow ?? normalizeHexColor(input.accentColor) ?? input.fallbackColor;
+}
+
+function formatUsageColorTargetLabel(window: ServerProviderUsageWindow): string {
+  if (
+    (window.kind === "session" || window.kind === "weekly") &&
+    typeof window.windowDurationMins === "number" &&
+    window.windowDurationMins > 0
+  ) {
+    const duration =
+      window.windowDurationMins < 24 * 60
+        ? `${Math.round(window.windowDurationMins / 60)}h`
+        : `${Math.round(window.windowDurationMins / 1440)}d`;
+    if (!window.label.toLowerCase().includes(duration.toLowerCase())) {
+      return `${window.label} (${duration})`;
+    }
+  }
+  return window.label;
+}
+
+export function usageColorTargets(
+  driver: string,
+  liveWindows: readonly ServerProviderUsageWindow[] | undefined,
+  savedColors: Readonly<Record<string, string>> | undefined,
+): readonly UsageColorTarget[] {
+  const defaults = Object.hasOwn(DEFAULT_USAGE_COLOR_TARGETS, driver)
+    ? DEFAULT_USAGE_COLOR_TARGETS[driver]!
+    : [];
+  let filtered = planUsageWindows(driver, liveWindows ?? []);
+  if (driver === "cursor") {
+    const hasAuto = filtered.some((window) => window.id === "autoPercentUsed");
+    const hasApi = filtered.some((window) => window.id === "apiPercentUsed");
+    if (hasAuto && hasApi) {
+      filtered = filtered.filter((window) => window.id !== "totalPercentUsed");
+    }
+    filtered = [...filtered].sort(
+      (left, right) => cursorUsageWindowRank(left.id) - cursorUsageWindowRank(right.id),
+    );
+  } else if (driver === "antigravity") {
+    filtered = sortUsageWindows(driver as ServerProvider["driver"], filtered);
+  } else if (filtered.length > 1) {
+    filtered = [...filtered].sort((left, right) =>
+      compareUsageWindows(driver as ServerProvider["driver"], left, right),
+    );
+  }
+
+  const seen = new Set<string>();
+  const targets: UsageColorTarget[] = [];
+  for (const window of filtered) {
+    if (seen.has(window.id)) continue;
+    seen.add(window.id);
+    targets.push({ id: window.id, label: formatUsageColorTargetLabel(window) });
+  }
+  if (targets.length === 0) {
+    for (const target of defaults) {
+      if (seen.has(target.id)) continue;
+      seen.add(target.id);
+      targets.push(target);
+    }
+  }
+
+  if (savedColors) {
+    const knownLabel = (id: string) =>
+      defaults.find((entry) => entry.id === id)?.label ??
+      CURSOR_USAGE_WINDOWS.find((entry) => entry.id === id)?.label ??
+      (Object.hasOwn(KNOWN_SAVED_USAGE_COLOR_LABELS, id)
+        ? KNOWN_SAVED_USAGE_COLOR_LABELS[id]
+        : undefined) ??
+      id;
+    for (const [id, color] of Object.entries(savedColors)) {
+      if (seen.has(id) || normalizeHexColor(color) === undefined) continue;
+      seen.add(id);
+      targets.push({ id, label: knownLabel(id) });
+    }
+  }
+  return targets;
 }
