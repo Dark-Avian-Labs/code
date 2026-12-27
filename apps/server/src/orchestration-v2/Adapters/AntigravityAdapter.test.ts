@@ -3666,6 +3666,100 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
       }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("keeps a still-running command alive when a wake reply hits quota", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile("t3-agy-wake-quota-keeps-cmd-");
+      const cmd1 = {
+        toolCallId: "call_cmd1",
+        kind: "execute",
+        title: "node task_one.mjs",
+        rawInput: { CommandLine: "node task_one.mjs", WaitMsBeforeAsync: 10000 },
+      } as const;
+      const cmd2 = {
+        toolCallId: "call_cmd2",
+        kind: "execute",
+        title: "vite",
+        rawInput: { CommandLine: "vite", WaitMsBeforeAsync: 10000 },
+      } as const;
+      const agy = yield* openRunningCommand(
+        {},
+        {
+          profileDirectory: profile.dir,
+          agentVersion: "1.5.29",
+          holdsFirstPrompt: true,
+          skipInitialUsage: true,
+          initialToolCalls: [
+            { sessionUpdate: "tool_call", ...cmd1, status: "in_progress" },
+            { sessionUpdate: "tool_call", ...cmd2, status: "in_progress" },
+          ],
+          onFollowUpPrompt: ({ send }) =>
+            send(u.msg("Dev server still running.")).pipe(Effect.as(END_TURN)),
+        },
+      );
+      const turn1 = yield* agy.thread.startTurn("turn 1");
+      yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (e) => e.turnItem.type === "assistant_message",
+      );
+      yield* profile.writePlannerStep(0, { status: 3 });
+      yield* agy.send(AGY_USAGE);
+      yield* TestClock.adjust("11 seconds");
+      assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+      assert.lengthOf(
+        agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+          .pendingBackgroundTasks ?? [],
+        2,
+      );
+
+      yield* agy.send(u.cmdDone(cmd1));
+      yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (e) =>
+          e.turnItem.nativeItemRef?.nativeId === cmd1.toolCallId &&
+          e.turnItem.status === "completed",
+      );
+      yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const updatesBeforeWake = new Set(agy.harness.eventsOf("provider_thread.updated"));
+      const wake = yield* agy.thread.startTurn("wake", agy.continuation);
+      const wakeUpdate = yield* agy.harness.awaitEventOf(
+        "provider_thread.updated",
+        (e) => e.providerThread.status === "active" && !updatesBeforeWake.has(e),
+      );
+      assert.lengthOf(wakeUpdate.providerThread.pendingBackgroundTasks ?? [], 1);
+
+      const spawned = agy.spawnCount();
+      yield* profile.appendStep(101, 3, "Task finished");
+      yield* profile.appendStep(
+        17,
+        3,
+        '{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetTimeStamp":"2026-12-22T21:28:07Z"}}',
+      );
+      yield* agy.send({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "step-2",
+        content: { type: "text", text: "⚠ Individual quota reached. Resets in 3h18m17s." },
+      });
+      yield* TestClock.adjust("2 minutes");
+      const terminal = yield* wake.awaitTerminal();
+      assert.equal(terminal.status, "failed");
+      assert.deepInclude(terminal.failure, {
+        class: "usage_limit",
+        resetAt: "2026-12-22T21:28:07.000Z",
+      });
+      const latest = agy.harness.eventsOf("provider_thread.updated").at(-1);
+      assert.lengthOf(latest?.providerThread.pendingBackgroundTasks ?? [], 1);
+
+      yield* agy.thread.startTurn("turn 2");
+      yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (e) =>
+          e.turnItem.type === "assistant_message" &&
+          e.turnItem.text === "Dev server still running.",
+      );
+      assert.equal(agy.spawnCount(), spawned, "a restart would end cmd2");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect(
     "drops a finished detached command from pendingBackgroundTasks when its wake ends without starting",
     () =>

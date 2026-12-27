@@ -23,7 +23,7 @@ Nothing. You pay your own model/agent providers. T3 Connect is free for up to 3 
 
 ## Can I fork or redistribute DAL Code?
 
-Yes, for the source code. The [MIT License](https://github.com/pingdotgg/t3code/blob/main/LICENSE) covers source code only—not T3 Code's trademarks, name, wordmark, logos, or icons. Any public fork or build must use its own branding and clearly state that it is unofficial and not affiliated with T3 Tools, Inc. See [TRADEMARK.md](https://github.com/pingdotgg/t3code/blob/main/TRADEMARK.md).
+Yes, for the source code. The MIT License covers source code only, not T3 Code's trademarks, name, wordmark, logos, or icons. This fork uses its own DAL Code branding and is unofficial and not affiliated with T3 Tools, Inc. See the repository's `LICENSE` and `TRADEMARK.md` files.
 
 ## Can I connect more than 3 machines with T3 Connect?
 

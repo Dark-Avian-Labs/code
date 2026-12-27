@@ -113,10 +113,11 @@ function retryDelayMs(failures: number, random: number): number {
   return Math.round(ceiling / 2 + (ceiling / 2) * random);
 }
 
+const isBlockedTelemetryHost = (host: string) =>
+  host.trim() === "" || host.toLowerCase().includes("t3.codes");
+
 const TelemetryEnvConfig = Config.all({
-  ingestHost: Config.String("T3CODE_TELEMETRY_HOST").pipe(
-    Config.withDefault("https://ingest.t3.codes"),
-  ),
+  ingestHost: Config.String("T3CODE_TELEMETRY_HOST").pipe(Config.withDefault("")),
   flushBatchSize: Config.Number("T3CODE_TELEMETRY_FLUSH_BATCH_SIZE").pipe(Config.withDefault(20)),
   maxBufferedEvents: Config.Number("T3CODE_TELEMETRY_MAX_BUFFERED_EVENTS").pipe(
     Config.withDefault(1_000),
@@ -357,6 +358,7 @@ export const make = Effect.gen(function* () {
   }
 
   const postEvents = (tier: SendingTier, events: ReadonlyArray<BufferedAnalyticsEvent>) => {
+    if (isBlockedTelemetryHost(telemetryConfig.ingestHost)) return Effect.void;
     const installId = events[0]?.installId ?? null;
     return HttpClientRequest.post(`${telemetryConfig.ingestHost}/v2/events`).pipe(
       HttpClientRequest.bodyJson({
@@ -459,6 +461,7 @@ export const make = Effect.gen(function* () {
 
   const record: AnalyticsService["Service"]["record"] = Effect.fn("AnalyticsService.record")(
     function* (event, properties) {
+      if (isBlockedTelemetryHost(telemetryConfig.ingestHost)) return false;
       const tier = yield* sendingTier;
       if (tier === "off") return false;
       const projected = projectEvent(tier, event, properties);

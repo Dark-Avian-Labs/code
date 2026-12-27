@@ -1716,6 +1716,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
           </div>
         }
       >
+        <SettingsMasterRow environments={environments} />
         {environmentsView === "map" ? (
           <EnvironmentsMap
             footerId={searchableSetting("linked-environments").id}
@@ -1803,9 +1804,6 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
             />
           ))
         : null}
-      <SettingsSection title={gt`Settings master`}>
-        <SettingsMasterRow environments={environments} />
-      </SettingsSection>
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
     </SettingsPageContainer>

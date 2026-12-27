@@ -119,11 +119,13 @@ import {
   runStateSelector,
   selectCompactionRows,
   selectConversationRows,
+  selectErrorRows,
   selectHasDeferredTurnWork,
   selectPendingBackgroundTasks,
   selectPendingHandoffSource,
   selectPendingRequests,
   selectRowCounts,
+  selectSecretRequestRows,
   selectStopRequestedRunIds,
   selectThreadStartCheckpointInFullHistory,
   selectThreadStartCheckpointInPagedHistory,
@@ -784,6 +786,14 @@ export default function ChatView(props: ChatViewProps) {
   const serverConversationRows = useQuietThreadVisibleTurnItemsValue(
     routeThreadDetailRef,
     selectConversationRows,
+  );
+  const serverErrorRows = useQuietThreadVisibleTurnItemsValue(
+    routeThreadDetailRef,
+    selectErrorRows,
+  );
+  const serverSecretRequestRows = useQuietThreadVisibleTurnItemsValue(
+    routeThreadDetailRef,
+    selectSecretRequestRows,
   );
   const serverCompactionRows = useQuietThreadVisibleTurnItemsValue(
     routeThreadDetailRef,
@@ -2140,7 +2150,7 @@ export default function ChatView(props: ChatViewProps) {
     threadError: timelineThreadError,
     threadErrorIsServerRuntimeError,
     errorCode: serverRuntime?.lastErrorCode ?? null,
-    turnItems: serverConversationRows,
+    turnItems: serverErrorRows,
   });
   const effectiveBannerThreadError =
     workspaceError && threadErrorIsServerRuntimeError
@@ -4206,7 +4216,7 @@ export default function ChatView(props: ChatViewProps) {
   } = activeThread;
   const detailsTaskList = embedded ? null : findLatestTaskList(serverProjection);
 
-  const pendingSecretRequests: ReadonlyArray<SecretRequestItem> = serverConversationRows.flatMap(
+  const pendingSecretRequests: ReadonlyArray<SecretRequestItem> = serverSecretRequestRows.flatMap(
     (row) =>
       row.item.type === "secret_request" &&
       secretRequestDisplay(row.item, row.visibility, messages).kind === "pending"

@@ -1,6 +1,6 @@
 {
   "9f95a43f23581494": "DAL Code failed to start",
-  "eb7a98801da6a8d7": "Este T3 home não está disponível",
+  "2b457eb406689347": "This DAL Code home is unavailable",
   "a296e790f9a214aa": ["Mudar para ", ["requestedApp"], "?"],
   "0ce4afa127b42905": ["Ao mudar, ", ["runningApp"], " será fechado. Os comandos nos terminais locais vão parar, e os agentes em execução podem ser interrompidos."],
   "ca6445ddae9080f7": ["Mudar para ", ["requestedApp"]],
@@ -177,7 +177,7 @@
   "d0e24bc088b596e9": "Procurar…",
   "823f1de841139edb": "Use apenas código em que você confia.",
   "bcc8af7701664bbc": "Esta interface e futuras alterações podem acessar seus ambientes conectados e executar comandos com suas permissões.",
-  "913be9aaf7c9ef7c": "Use por sua conta e risco. A responsabilidade da T3 Tools é limitada.",
+  "9b93b3c15f62a3ed": "Use at your own risk.",
   "5b9857a9cd0e7a6f": "Termos de Serviço",
   "da5fddb339325f89": "Guia de interfaces personalizadas",
   "cb27bf7770f47446": "Confiar e usar",

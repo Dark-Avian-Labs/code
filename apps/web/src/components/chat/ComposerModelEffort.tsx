@@ -844,7 +844,7 @@ export function ComposerEffortControl(props: {
             size={props.size}
             data-composer-shortcut="composer.effort"
             aria-label={ariaLabel}
-            className="text-muted-foreground hover:text-foreground data-popup-open:bg-accent data-popup-open:text-accent-foreground"
+            className="text-muted-foreground hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground"
           />
         }
       >

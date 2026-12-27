@@ -2,7 +2,7 @@
 
 The `t3` command runs and manages DAL Code servers, background services, remote access, threads, workflows, and diagnostics. Run `t3 --help` or `t3 <command> --help` for full flags.
 
-See [Install DAL Code](./install.md#command-line) for installation (`curl -fsSL https://t3.codes/install.sh | sh`, `irm https://t3.codes/install.ps1 | iex`, or `npx t3@latest`).
+See [Install DAL Code](./install.md#command-line) for installation. Official `t3.codes` installers and `npx t3@latest` install T3 Code, not this fork.
 
 ## Running and connecting
 

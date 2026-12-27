@@ -1,6 +1,6 @@
 {
   "9f95a43f23581494": "DAL Code failed to start",
-  "eb7a98801da6a8d7": "此 T3 主目录不可用",
+  "2b457eb406689347": "This DAL Code home is unavailable",
   "a296e790f9a214aa": ["切换到 ", ["requestedApp"], "？"],
   "0ce4afa127b42905": ["切换将关闭 ", ["runningApp"], "。本地终端中的命令将停止，正在运行的智能体可能会被中断。"],
   "ca6445ddae9080f7": ["切换到 ", ["requestedApp"]],
@@ -177,7 +177,7 @@
   "d0e24bc088b596e9": "浏览…",
   "823f1de841139edb": "请仅使用你信任的代码。",
   "bcc8af7701664bbc": "此前端及其后续修改可以访问已连接的环境，并以你的权限执行命令。",
-  "913be9aaf7c9ef7c": "使用风险由你自行承担。T3 Tools 的责任有限。",
+  "9b93b3c15f62a3ed": "Use at your own risk.",
   "5b9857a9cd0e7a6f": "服务条款",
   "da5fddb339325f89": "自定义前端指南",
   "cb27bf7770f47446": "信任并使用",

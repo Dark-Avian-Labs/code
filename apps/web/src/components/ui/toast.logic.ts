@@ -15,6 +15,7 @@ export function hasVisibleToastAction(actionProps: unknown): boolean {
 }
 
 export function isCompactConfirmationToast(toast: {
+  readonly type?: unknown;
   readonly description?: unknown;
   readonly actionProps?: unknown;
   readonly data?:
@@ -22,11 +23,18 @@ export function isCompactConfirmationToast(toast: {
         readonly expandableContent?: unknown;
         readonly additionalActions?: readonly unknown[];
         readonly secondaryActionProps?: unknown;
+        readonly copyText?: unknown;
+        readonly hideCopyButton?: boolean | undefined;
       }
     | undefined;
 }): boolean {
+  const hasCopyErrorButton =
+    toast.type === "error" &&
+    !toast.data?.hideCopyButton &&
+    typeof toast.data?.copyText === "string";
   return (
     (toast.description == null || toast.description === "" || toast.description === false) &&
+    !hasCopyErrorButton &&
     !toast.data?.expandableContent &&
     !hasVisibleToastAction(toast.actionProps) &&
     (toast.data?.additionalActions?.length ?? 0) === 0 &&

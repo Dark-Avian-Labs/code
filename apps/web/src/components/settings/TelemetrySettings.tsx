@@ -257,15 +257,20 @@ export function TelemetrySettings() {
             ? `${note(lock)}.`
             : tier === null
               ? gt`Loading…`
-              : m(TIER_DESCRIPTIONS[tier])}{" "}
-          <a
-            className="underline underline-offset-2 hover:text-foreground"
-            href={PRIVACY_POLICY_URL}
-            target="_blank"
-            rel="noreferrer noopener"
-          >
-            <T>Learn more</T>
-          </a>
+              : m(TIER_DESCRIPTIONS[tier])}
+          {PRIVACY_POLICY_URL ? (
+            <>
+              {" "}
+              <a
+                className="underline underline-offset-2 hover:text-foreground"
+                href={PRIVACY_POLICY_URL}
+                target="_blank"
+                rel="noreferrer noopener"
+              >
+                <T>Learn more</T>
+              </a>
+            </>
+          ) : null}
         </>
       }
       control={

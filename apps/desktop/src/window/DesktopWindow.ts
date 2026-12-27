@@ -110,6 +110,9 @@ const TITLEBAR_DARK_SYMBOL_COLOR = "#f8fafc";
 const MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS = 500;
 // Wide enough for the right panel to sit beside the chat instead of opening as a sheet.
 const THREAD_POPOUT_SIZE = { width: 1080, height: 800 } as const;
+const PREVIEW_POPOUT_FRAME_PREFIX = "t3-preview-popout:";
+const PREVIEW_POPOUT_SIZE = { width: 640, height: 400 } as const;
+const PREVIEW_POPOUT_MIN_SIZE = { width: 320, height: 220 } as const;
 const DEVELOPMENT_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
 const RENDERER_RECOVERY_RELOAD_DELAY_MS = 500;
 const RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
@@ -932,17 +935,23 @@ export const make = Effect.gen(function* () {
         return openWebLink(details);
       }
       const { workAreaSize } = Electron.screen.getDisplayMatching(window.getBounds());
+      const isPreviewPopout = details.frameName.startsWith(PREVIEW_POPOUT_FRAME_PREFIX);
+      const popoutSize = isPreviewPopout ? PREVIEW_POPOUT_SIZE : THREAD_POPOUT_SIZE;
+      const popoutMinSize = isPreviewPopout
+        ? PREVIEW_POPOUT_MIN_SIZE
+        : DesktopAppSettings.MIN_MAIN_WINDOW_SIZE;
       return {
         action: "allow",
         overrideBrowserWindowOptions: {
-          width: Math.min(THREAD_POPOUT_SIZE.width, workAreaSize.width),
-          height: Math.min(THREAD_POPOUT_SIZE.height, workAreaSize.height),
-          minWidth: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.width,
-          minHeight: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.height,
+          width: Math.min(popoutSize.width, workAreaSize.width),
+          height: Math.min(popoutSize.height, workAreaSize.height),
+          minWidth: popoutMinSize.width,
+          minHeight: popoutMinSize.height,
+          ...(isPreviewPopout ? { alwaysOnTop: true } : {}),
           autoHideMenuBar: true,
           backgroundColor: window.getBackgroundColor(),
           ...iconOption,
-          // The chat draws its own header, like the main window.
+          // Both pop-outs draw their own header, like the main window.
           ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
         },
       };
@@ -1473,8 +1482,10 @@ export const make = Effect.gen(function* () {
     if (Option.isSome(existingWindow)) return;
 
     const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
+    const iconOption = getIconOption(yield* assets.iconPaths, environment.platform);
     if (yield* Ref.get(desktopState.quitting)) return;
     const splash = yield* electronWindow.create({
+      ...iconOption,
       width: 360,
       height: 220,
       resizable: false,
