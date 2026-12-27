@@ -96,6 +96,47 @@ it("loops sleep mode Zzz continuously without freezing and respects reduced moti
   expect(reduced.strip.getAnimations()).toHaveLength(0);
 });
 
+it("loops idle continuously in roam and stay modes and respects reduced motion", () => {
+  using stack = new DisposableStack();
+  stack.use(fakeTimers());
+  const { cat, strip } = createCat(stack);
+  const pet = startKitty(cat, strip, 1.5, "roam", false);
+  stack.defer(() => pet.dispose());
+
+  expect(cat.dataset.pose).toBe("IDLE");
+  const anim = strip.getAnimations()[0]!;
+  expect(anim.playState).toBe("running");
+  expect(anim.effect!.getTiming().iterations).toBe(Infinity);
+  expect(anim.effect!.getTiming().duration).toBe(880);
+
+  anim.pause();
+  anim.currentTime = 2500;
+  const at2500 = getComputedStyle(strip).transform;
+  anim.currentTime = 2700;
+  const at2700 = getComputedStyle(strip).transform;
+  anim.currentTime = 6000;
+  const at6000 = getComputedStyle(strip).transform;
+
+  expect(at2500).not.toBe(at2700);
+  expect(at6000).not.toBe("matrix(1, 0, 0, 1, -560, 0)");
+
+  pet.dispose();
+  const stay = createCat(stack);
+  const stayPet = startKitty(stay.cat, stay.strip, 1.5, "stay", false);
+  stack.defer(() => stayPet.dispose());
+  expect(stay.cat.dataset.pose).toBe("IDLE");
+  const stayAnim = stay.strip.getAnimations()[0]!;
+  expect(stayAnim.playState).toBe("running");
+  expect(stayAnim.effect!.getTiming().iterations).toBe(Infinity);
+  expect(stayAnim.effect!.getTiming().duration).toBe(880);
+
+  stayPet.dispose();
+  const reduced = createCat(stack);
+  const reducedPet = startKitty(reduced.cat, reduced.strip, 1.5, "roam", true);
+  stack.defer(() => reducedPet.dispose());
+  expect(reduced.strip.getAnimations()).toHaveLength(0);
+});
+
 it("loops a random nap continuously until waking up", () => {
   using stack = new DisposableStack();
   stack.use(fakeTimers());
