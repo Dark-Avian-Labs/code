@@ -324,6 +324,48 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("keeps the live instance and restamps snapshots when usageColors change", () =>
+    Effect.gen(function* () {
+      let closed = 0;
+      const driver: typeof CodexDriver = {
+        ...CodexDriver,
+        create: (input) =>
+          Effect.gen(function* () {
+            const instance = yield* CodexDriver.create(input);
+            yield* Effect.addFinalizer(() => Effect.sync(() => closed++));
+            return instance;
+          }),
+      };
+      const instanceId = ProviderInstanceId.make("account-colors");
+      const entry = {
+        driver: CodexDriver.driverKind,
+        enabled: false,
+        config: makeCodexConfig({}),
+      };
+      const { registry, mutator } = yield* makeProviderInstanceRegistry({
+        drivers: [driver],
+        configMap: { [instanceId]: entry },
+      });
+      const instance = yield* registry.getInstance(instanceId);
+      const changes = yield* registry.subscribeChanges;
+      yield* mutator.reconcile({
+        [instanceId]: { ...entry, usageColors: { primary: "#12ab34" } },
+      });
+      expect(closed).toBe(0);
+      expect(yield* registry.getInstance(instanceId)).toBe(instance);
+      yield* PubSub.take(changes);
+      expect(yield* instance!.snapshot.getSnapshot).toMatchObject({
+        usageColors: { primary: "#12ab34" },
+      });
+
+      yield* mutator.reconcile({ [instanceId]: entry });
+      expect(closed).toBe(0);
+      expect(yield* registry.getInstance(instanceId)).toBe(instance);
+      yield* PubSub.take(changes);
+      expect((yield* instance!.snapshot.getSnapshot).usageColors).toBeUndefined();
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("tells clients which instances can investigate a checkout", () =>
     Effect.gen(function* () {
       const reader = ProviderInstanceId.make("reader");

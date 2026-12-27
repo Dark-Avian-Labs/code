@@ -411,4 +411,27 @@ describe("planMasterSettingsInherit", () => {
     expect(plan.keybindings).toEqual([]);
     expect(plan.keybindingOperations).toEqual([]);
   });
+
+  it("inherits provider instances that only customize usageColors", () => {
+    const antigravityId = ProviderInstanceId.make("antigravity");
+    const master = settings({
+      providerInstances: {
+        [antigravityId]: {
+          driver: ProviderDriverKind.make("antigravity"),
+          usageColors: { "gemini-5h": "#12ab34", "3p-5h": "#aa4422" },
+        },
+      },
+    });
+    const plan = planMasterSettingsInherit({
+      master,
+      destination: DEFAULT_SERVER_SETTINGS,
+      destinationProviders: emptyProviders,
+      masterKeybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+      destinationKeybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+    });
+    expect(plan.patch.providerInstances?.[antigravityId]).toEqual({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageColors: { "gemini-5h": "#12ab34", "3p-5h": "#aa4422" },
+    });
+  });
 });

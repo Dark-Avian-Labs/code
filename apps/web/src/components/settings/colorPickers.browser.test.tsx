@@ -58,4 +58,27 @@ describe("provider accent color picker", () => {
       .element(screen.getByRole("button", { name: "Add accent color for Example provider" }))
       .toBeVisible();
   });
+
+  it("supports custom labels and defaultColor for usage bar pickers", async () => {
+    const onCommit = vi.fn();
+    await using screen = await renderPicker(
+      <ProviderAccentColorPicker
+        layout="inline"
+        displayName="Session (5h)"
+        tooltip="Usage bar color"
+        addLabel="Add usage bar color for Session (5h)"
+        changeLabel="Change usage bar color for Session (5h)"
+        defaultColor="#12ab34"
+        value={undefined}
+        onCommit={onCommit}
+      />,
+    );
+
+    await open("Add usage bar color for Session (5h)");
+    await userEvent.click(page.getByRole("button", { name: "Add color", exact: true }));
+    expect(onCommit).toHaveBeenLastCalledWith("#12ab34");
+    await expect
+      .element(screen.getByRole("button", { name: "Change usage bar color for Session (5h)" }))
+      .toBeVisible();
+  });
 });

@@ -390,10 +390,15 @@ function sanitizeProviderInstance(instance: ProviderInstanceConfig): ProviderIns
     (isPlainRecord(sanitizedConfig) && Object.keys(sanitizedConfig).length === 0)
       ? undefined
       : sanitizedConfig;
+  const usageColors =
+    instance.usageColors && Object.keys(instance.usageColors).length > 0
+      ? instance.usageColors
+      : undefined;
   return {
     driver: instance.driver,
     ...(instance.displayName === undefined ? {} : { displayName: instance.displayName }),
     ...(instance.accentColor === undefined ? {} : { accentColor: instance.accentColor }),
+    ...(usageColors === undefined ? {} : { usageColors }),
     ...(instance.enabled === undefined ? {} : { enabled: instance.enabled }),
     ...(environment === undefined || environment.length === 0 ? {} : { environment }),
     ...(config === undefined ? {} : { config }),
@@ -406,6 +411,7 @@ function instanceLooksDefault(instance: ProviderInstanceConfig | undefined): boo
   return (
     sanitized.displayName === undefined &&
     sanitized.accentColor === undefined &&
+    sanitized.usageColors === undefined &&
     sanitized.enabled === undefined &&
     sanitized.environment === undefined &&
     (sanitized.config === undefined ||

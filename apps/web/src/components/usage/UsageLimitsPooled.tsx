@@ -10,12 +10,12 @@ import {
   type LimitPoolWindow,
   paceRemainingPercent,
   remainingPercent,
+  resolveUsageWindowColor,
   usageLimitDisplayPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
 import { T, Var, useGT, useMessages, plural, part } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
-import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import { AlertTriangleIcon, ExternalLinkIcon, InfoIcon, TicketIcon } from "lucide-react";
 import {
   createContext,
@@ -662,7 +662,12 @@ function PoolBar({
               window={member.window}
               reset={restores.get(member.account.key)}
               refillPercent={member.refillPercent}
-              color={normalizeProviderAccentColor(member.account.accentColor) ?? color}
+              color={resolveUsageWindowColor({
+                usageColors: member.account.usageColors,
+                windowId: member.window.id,
+                accentColor: member.account.accentColor,
+                fallbackColor: color,
+              })}
               now={now}
               index={position + 1}
               showAccountName={pool.columns.length > 1}

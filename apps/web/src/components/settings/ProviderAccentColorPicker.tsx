@@ -109,6 +109,10 @@ function ProviderCustomColorPanel(props: {
 function ProviderCustomColorPicker(props: {
   readonly displayName: string;
   readonly value: string | undefined;
+  readonly defaultColor?: string | undefined;
+  readonly tooltip?: string | undefined;
+  readonly changeLabel?: string | undefined;
+  readonly addLabel?: string | undefined;
   readonly onPreview: (value: string) => void;
   readonly onCommit: (value: string) => void;
   readonly onClear: () => void;
@@ -116,6 +120,7 @@ function ProviderCustomColorPicker(props: {
 }) {
   const gt = useGT();
   const normalized = normalizeProviderAccentColor(props.value);
+  const defaultColor = normalizeProviderAccentColor(props.defaultColor) ?? FALLBACK_ACCENT_COLOR;
   return (
     <Popover
       onOpenChange={(open) => {
@@ -123,7 +128,7 @@ function ProviderCustomColorPicker(props: {
       }}
     >
       <SharedTooltipTrigger
-        label={gt`Accent color`}
+        label={props.tooltip ?? gt`Accent color`}
         render={
           <PopoverTrigger
             render={
@@ -133,8 +138,10 @@ function ProviderCustomColorPicker(props: {
                 variant="outline"
                 aria-label={
                   normalized
-                    ? gt`Change accent color for ${{ provider: props.displayName }}`
-                    : gt`Add accent color for ${{ provider: props.displayName }}`
+                    ? (props.changeLabel ??
+                      gt`Change accent color for ${{ provider: props.displayName }}`)
+                    : (props.addLabel ??
+                      gt`Add accent color for ${{ provider: props.displayName }}`)
                 }
               >
                 {normalized ? (
@@ -153,7 +160,7 @@ function ProviderCustomColorPicker(props: {
       />
       <PopoverPopup side="bottom" align="start" sideOffset={6} padding="none">
         <ProviderCustomColorPanel
-          value={normalized ?? FALLBACK_ACCENT_COLOR}
+          value={normalized ?? defaultColor}
           onPreview={props.onPreview}
           onCommit={props.onCommit}
           showAddButton={!normalized}
@@ -184,11 +191,24 @@ function ProviderCustomColorPicker(props: {
 export function ProviderAccentColorPicker(props: {
   readonly displayName: string;
   readonly value: string | undefined;
+  readonly defaultColor?: string | undefined;
+  readonly tooltip?: string | undefined;
+  readonly changeLabel?: string | undefined;
+  readonly addLabel?: string | undefined;
   readonly onCommit: (value: string) => void;
   readonly description?: string;
   readonly layout?: "stacked" | "inline";
 }) {
-  const { description, displayName, layout = "stacked", onCommit } = props;
+  const {
+    addLabel,
+    changeLabel,
+    defaultColor,
+    description,
+    displayName,
+    layout = "stacked",
+    onCommit,
+    tooltip,
+  } = props;
   const value = props.value ?? "";
   // The draft shows a dragged or just-committed color only while `value` is
   // still the one it was picked against, so the persisted value (or any outside
@@ -213,6 +233,10 @@ export function ProviderAccentColorPicker(props: {
     <ProviderCustomColorPicker
       displayName={displayName}
       value={normalizeProviderAccentColor(shownValue)}
+      defaultColor={defaultColor}
+      tooltip={tooltip}
+      changeLabel={changeLabel}
+      addLabel={addLabel}
       onPreview={(color) =>
         setDraft({
           color: normalizeProviderAccentColor(color) ?? "",

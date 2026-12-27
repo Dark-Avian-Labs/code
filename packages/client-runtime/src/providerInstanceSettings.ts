@@ -440,6 +440,27 @@ export function withProviderAccentColor(
   return accentColor ? { ...rest, accentColor } : rest;
 }
 
+export function withProviderUsageColor(
+  instance: ProviderInstanceConfig,
+  windowId: string,
+  value: string,
+): ProviderInstanceConfig {
+  const { usageColors: previous, ...rest } = instance;
+  const next = { ...previous };
+  const color = normalizeProviderAccentColor(value);
+  if (color) {
+    next[windowId] = color;
+  } else {
+    delete next[windowId];
+  }
+  return Object.keys(next).length > 0 ? { ...rest, usageColors: next } : rest;
+}
+
+export function clearProviderUsageColors(instance: ProviderInstanceConfig): ProviderInstanceConfig {
+  const { usageColors: _omit, ...rest } = instance;
+  return rest;
+}
+
 export function withProviderConfig(
   instance: ProviderInstanceConfig,
   config: Record<string, unknown> | undefined,

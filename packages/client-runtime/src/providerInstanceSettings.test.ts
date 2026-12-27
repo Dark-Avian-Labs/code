@@ -7,10 +7,12 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildProviderInstanceOverridePatch,
+  clearProviderUsageColors,
   managedInstanceLocks,
   canWriteProviderOverride,
   resolveProviderInstanceEnablement,
   resolveRemoteOperateAccess,
+  withProviderUsageColor,
 } from "./providerInstanceSettings.ts";
 
 describe("buildProviderInstanceOverridePatch", () => {
@@ -164,5 +166,31 @@ describe("managedInstanceLocks", () => {
     expect(locks && [...locks.configKeys]).toEqual(["binaryPath"]);
     expect(locks && [...locks.environmentNames]).toEqual(["OPENAI_BASE_URL", "HTTPS_PROXY"]);
     expect(locks?.reason).toBe("Managed by Example Corp.");
+  });
+});
+
+describe("provider usage colors", () => {
+  it("updates individual windows, omits empty maps, and leaves accentColor untouched", () => {
+    const base = { driver: codex };
+    const one = withProviderUsageColor(base, "primary", "#11aa44");
+    expect(one).toEqual({ driver: codex, usageColors: { primary: "#11aa44" } });
+    expect(one.accentColor).toBeUndefined();
+
+    const two = withProviderUsageColor(one, "secondary", "#2244cc");
+    expect(two).toEqual({
+      driver: codex,
+      usageColors: { primary: "#11aa44", secondary: "#2244cc" },
+    });
+
+    const clearedOne = withProviderUsageColor(two, "primary", "");
+    expect(clearedOne).toEqual({ driver: codex, usageColors: { secondary: "#2244cc" } });
+
+    const clearedLast = withProviderUsageColor(clearedOne, "secondary", "invalid");
+    expect(clearedLast).toEqual({ driver: codex });
+    expect("usageColors" in clearedLast).toBe(false);
+
+    const clearedAll = clearProviderUsageColors(two);
+    expect(clearedAll).toEqual({ driver: codex });
+    expect("usageColors" in clearedAll).toBe(false);
   });
 });

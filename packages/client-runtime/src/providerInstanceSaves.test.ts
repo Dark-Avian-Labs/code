@@ -81,4 +81,29 @@ describe("provider instance saves", () => {
       displayName: "Home",
     });
   });
+
+  it("merges concurrent usageColors edits across distinct bars and drops an empty map", () => {
+    const base: ProviderInstanceConfig = {
+      driver,
+      usageColors: { primary: "#111111" },
+    };
+    const latest: ProviderInstanceConfig = {
+      driver,
+      usageColors: { primary: "#111111", secondary: "#222222" },
+    };
+    expect(
+      rebaseProviderInstance(base, { driver, usageColors: { primary: "#333333" } }, latest),
+    ).toEqual({
+      driver,
+      usageColors: { primary: "#333333", secondary: "#222222" },
+    });
+
+    const cleared = rebaseProviderInstance(
+      latest,
+      { driver, usageColors: { secondary: "#222222" } },
+      { driver, usageColors: { primary: "#111111" } },
+    );
+    expect(cleared).toEqual({ driver });
+    expect("usageColors" in cleared).toBe(false);
+  });
 });
