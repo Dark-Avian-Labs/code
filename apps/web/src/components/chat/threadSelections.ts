@@ -109,6 +109,14 @@ export const selectConversationRows = (rows: Rows) =>
       (row.item.type === "user_message" || row.item.type === "user_input_request"),
   );
 
+export const selectErrorRows = (rows: Rows) => rows.filter((row) => row.item.type === "error");
+
+export const selectSecretRequestRows = (rows: Rows) =>
+  rows.filter(
+    (row): row is OrchestrationV2ProjectedTurnItem =>
+      isCompleteTurnItemRow(row) && row.item.type === "secret_request",
+  );
+
 export const selectCompactionRows = (rows: Rows) =>
   rows.filter((row) => row.item.type === "compaction");
 

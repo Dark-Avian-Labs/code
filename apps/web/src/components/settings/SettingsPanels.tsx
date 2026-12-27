@@ -2583,9 +2583,9 @@ const AGENT_FEEDBACK_MODE_LABELS: Record<AgentFeedbackMode, string> = {
   auto: msg("Automatic"),
 };
 const AGENT_FEEDBACK_MODE_DESCRIPTIONS: Record<AgentFeedbackMode, string> = {
-  off: msg("Agents send no feedback to the T3 team."),
+  off: msg("Agents send no feedback to the DAL team."),
   "on-request": msg(
-    "When you ask, agents show you a short report about DAL Code and send it to the T3 team if you approve.",
+    "When you ask, agents show you a short report about DAL Code and send it to the DAL team if you approve.",
   ),
   auto: msg(
     "Agents also report DAL Code problems they hit on their own, such as a T3 tool that failed.",
@@ -2851,23 +2851,25 @@ export function AboutSettingsPanel() {
       </SettingsSection>
 
       <SettingsSection id="legal" title={gt`Legal`}>
-        <SettingsRow
-          {...setting("privacy-policy")}
-          description={
-            telemetryOff === undefined
-              ? gt`How we handle your data, including the pseudonymous product usage data DAL Code collects.`
-              : gt`How we handle your data. ${{ telemetryOff }}`
-          }
-          control={
-            <Button
-              render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
-              size="sm"
-              variant="outline"
-            >
-              <T>View policy</T>
-            </Button>
-          }
-        />
+        {PRIVACY_POLICY_URL ? (
+          <SettingsRow
+            {...setting("privacy-policy")}
+            description={
+              telemetryOff === undefined
+                ? gt`How we handle your data, including the pseudonymous product usage data DAL Code collects.`
+                : gt`How we handle your data. ${{ telemetryOff }}`
+            }
+            control={
+              <Button
+                render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
+                size="sm"
+                variant="outline"
+              >
+                <T>View policy</T>
+              </Button>
+            }
+          />
+        ) : null}
         <SettingsRow
           {...setting("open-source-licenses")}
           description={gt`Notices for dependencies, assets, and optional tools used by DAL Code.`}

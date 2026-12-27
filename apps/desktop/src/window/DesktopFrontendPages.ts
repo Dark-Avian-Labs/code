@@ -8,8 +8,8 @@ import pickerTemplate from "./frontendPicker.html?raw";
 import unavailableTemplate from "./frontendUnavailable.html?raw";
 
 export const PICKER_ORIGIN = "https://frontend-picker.invalid";
-export const GUIDE = "https://t3.codes/docs/custom-frontends";
-export const TERMS = "https://t3.codes/terms-of-service#liability";
+export const GUIDE = "";
+export const TERMS = "";
 
 export function pickerHtml(source: string, error?: string) {
   return renderHtml(pickerTemplate, {
@@ -20,8 +20,15 @@ export function pickerHtml(source: string, error?: string) {
     invalid: String(!!error),
     describedby: error ? 'aria-describedby="error"' : "",
     error: error ? `<p class="error" id="error" role="alert">${escapeHtml(error)}</p>` : "",
-    terms: TERMS,
-    guide: GUIDE,
+    termsLink: TERMS ? ` <a href="${TERMS}">${escapeHtml(m(msg("Terms of Service")))}</a>` : "",
+    guideLink: GUIDE
+      ? `<a href="${GUIDE}">
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14" />
+          </svg>
+          ${escapeHtml(m(msg("Custom frontend guide")))}
+        </a>`
+      : "",
     title: escapeHtml(m(msg("Custom frontend"))),
     description: escapeHtml(
       m(msg("DAL Code will load this frontend at startup. Switch back anytime from View.")),
@@ -36,9 +43,7 @@ export function pickerHtml(source: string, error?: string) {
         ),
       ),
     ),
-    liability: escapeHtml(m(msg("Use at your own risk. T3 Tools’ liability is limited."))),
-    termsLabel: escapeHtml(m(msg("Terms of Service"))),
-    guideLabel: escapeHtml(m(msg("Custom frontend guide"))),
+    liability: escapeHtml(m(msg("Use at your own risk."))),
     cancel: escapeHtml(m(msg("Cancel"))),
     confirm: escapeHtml(m(msg("Trust and Use"))),
   });

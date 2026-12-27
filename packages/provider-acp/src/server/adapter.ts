@@ -11405,10 +11405,25 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               );
               if (!stillCurrent()) return;
               if (outcome !== undefined) {
-                yield* requireRuntimeRestart;
-                yield* terminalizeOpenForegroundTools(context, "failed");
+                const keepsRunningCommands =
+                  outcome.threadDisposition === "reusable" &&
+                  (context.tools.values().some(isDetachableOpenPromptCommand) ||
+                    (yield* hasRunningDetachedOutlivingCommands(context.nativeThreadId, {
+                      commandsOnly: true,
+                    })));
+                if (!keepsRunningCommands) {
+                  yield* requireRuntimeRestart;
+                }
+                if (keepsRunningCommands) {
+                  yield* keepAwaitingTools(context, isDetachableOpenPromptCommand);
+                  yield* detachUnawaitedTools(context);
+                }
+                yield* terminalizeOpenForegroundTools(context, "failed", {
+                  keepsRunningCommands,
+                });
                 yield* finalizeTurn(context, "failed", outcome.failure, {
                   childTurnsContinue: hasSurvivingBackgroundWork(context),
+                  keepsBackgroundWork: keepsRunningCommands,
                   threadDisposition: outcome.threadDisposition,
                 });
                 return;

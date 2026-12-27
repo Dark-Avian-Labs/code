@@ -979,7 +979,10 @@ export const BranchToolbar = memo(function BranchToolbar({
       {!showGitControls ? null : !showBranchControls ? (
         startsNewWorktree ? (
           <span
-            className="min-w-0 flex-initial truncate px-1.75 @xl/composer-surface:ml-auto"
+            className={cn(
+              "min-w-0 flex-initial truncate px-1.75",
+              !embeddedInTray && "@xl/composer-surface:ml-auto",
+            )}
             data-composer-context-control
           >
             {plainProjectBaseBranch === ""
@@ -1020,9 +1023,7 @@ export const BranchToolbar = memo(function BranchToolbar({
         ref={attachStrip}
         data-slot="composer-context-strip"
         data-compact={labelsOverflow ? "" : undefined}
-        className={cn(
-          "flex min-w-0 items-center gap-1 overflow-x-clip text-xs font-normal text-muted-foreground",
-        )}
+        className="flex min-w-0 items-center gap-1 overflow-x-clip text-xs font-normal text-muted-foreground"
       >
         {composerStripContent}
       </div>
@@ -1033,7 +1034,7 @@ export const BranchToolbar = memo(function BranchToolbar({
     <ComposerSurface.ContextStrip
       ref={attachStrip}
       data-compact={labelsOverflow ? "" : undefined}
-      className={cn("gap-1 text-xs font-normal text-foreground/70 dark:text-muted-foreground")}
+      className="gap-1 text-xs font-normal text-foreground/70 dark:text-muted-foreground"
     >
       {composerStripContent}
     </ComposerSurface.ContextStrip>

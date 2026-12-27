@@ -1241,47 +1241,47 @@ export function ServerBrowserSurface(props: {
             )}
           </div>
         ) : null}
+        {visible && hostSetup ? (
+          <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background p-4 text-center">
+            <p role="alert" className="max-w-sm text-sm text-muted-foreground">
+              {previewStreamHostSetupMessage(hostSetup, resolve)}
+            </p>
+            <CommandBlock command={hostSetup.command} className="w-full max-w-md text-left" />
+            <Button variant="outline" size="sm" onClick={() => setHostSetup(null)}>
+              <T>Try again</T>
+            </Button>
+          </div>
+        ) : null}
+        {visible && unavailable !== null ? (
+          <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background p-4 text-center">
+            <p role="alert" className="max-w-sm text-sm text-muted-foreground">
+              {unavailable}
+            </p>
+            <Button variant="outline" size="sm" onClick={() => setUnavailable(null)}>
+              <T>Try again</T>
+            </Button>
+          </div>
+        ) : null}
+        {visible && accessDenied ? (
+          // The page can be invisible beneath an empty or unreachable state; reconnect must remain reachable.
+          <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-background p-3 text-center">
+            <p role="alert" className="text-xs text-muted-foreground">
+              <T>Browser connection was refused.</T>
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                unauthorizedRef.current = 0;
+                setAccessDenied(false);
+                refreshPreviewStreamAccess(environmentId);
+              }}
+            >
+              <T>Reconnect</T>
+            </Button>
+          </div>
+        ) : null}
       </div>
-      {visible && hostSetup ? (
-        <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background p-4 text-center">
-          <p role="alert" className="max-w-sm text-sm text-muted-foreground">
-            {previewStreamHostSetupMessage(hostSetup, resolve)}
-          </p>
-          <CommandBlock command={hostSetup.command} className="w-full max-w-md text-left" />
-          <Button variant="outline" size="sm" onClick={() => setHostSetup(null)}>
-            <T>Try again</T>
-          </Button>
-        </div>
-      ) : null}
-      {visible && unavailable !== null ? (
-        <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background p-4 text-center">
-          <p role="alert" className="max-w-sm text-sm text-muted-foreground">
-            {unavailable}
-          </p>
-          <Button variant="outline" size="sm" onClick={() => setUnavailable(null)}>
-            <T>Try again</T>
-          </Button>
-        </div>
-      ) : null}
-      {visible && accessDenied ? (
-        // The page can be invisible beneath an empty or unreachable state; reconnect must remain reachable.
-        <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-background p-3 text-center">
-          <p role="alert" className="text-xs text-muted-foreground">
-            <T>Browser connection was refused.</T>
-          </p>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              unauthorizedRef.current = 0;
-              setAccessDenied(false);
-              refreshPreviewStreamAccess(environmentId);
-            }}
-          >
-            <T>Reconnect</T>
-          </Button>
-        </div>
-      ) : null}
     </div>
   );
 }

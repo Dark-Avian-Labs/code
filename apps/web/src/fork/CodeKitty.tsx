@@ -54,7 +54,7 @@ export function CodeKitty() {
   const label = gt`Code Kitty settings`;
   const modeLabels = { roam: gt`Roam`, stay: gt`Stay`, sleep: gt`Sleep` };
   return (
-    <SidebarMenuItem className="shrink-0">
+    <SidebarMenuItem className="min-w-0 *:max-w-full">
       <Popover>
         <SharedTooltipTrigger
           label={label}

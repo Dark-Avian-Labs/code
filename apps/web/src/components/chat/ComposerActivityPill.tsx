@@ -330,8 +330,13 @@ export function ComposerActivityPill(props: {
           ) : null}
           <ChevronUpIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
         </button>
-      ) : (
-        <div className={cn("pointer-events-auto w-full", cardWidthClass, CARD_SURFACE_CLASS)}>
+      ) : null}
+      {state.kind === "secret" || isExpanded ? (
+        <div
+          // Keep the secret form mounted while collapsed so unsent input survives toggling.
+          hidden={isCollapsed}
+          className={cn("pointer-events-auto w-full", cardWidthClass, CARD_SURFACE_CLASS)}
+        >
           {expandedContent}
           <div className="relative border-t border-border/60">
             <button
@@ -353,7 +358,7 @@ export function ComposerActivityPill(props: {
             {dismissControl}
           </div>
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

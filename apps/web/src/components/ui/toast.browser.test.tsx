@@ -3,6 +3,7 @@ import { page } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { AnchoredToastProvider, ToastProvider, toastManager } from "./toast";
+import { isCompactConfirmationToast } from "./toast.logic";
 
 describe("toastManager", () => {
   it("shows a toast added before any provider mounted", async () => {
@@ -49,6 +50,18 @@ describe("toastManager", () => {
       .closest("[data-compact-confirmation]");
     expect(compactToast).toHaveAttribute("data-compact-confirmation");
     expect(detailedToast).toBeNull();
+  });
+
+  it("does not treat a title-only error toast with copyText as compact unless copy is hidden", () => {
+    expect(isCompactConfirmationToast({ type: "error", data: { copyText: "stack trace" } })).toBe(
+      false,
+    );
+    expect(
+      isCompactConfirmationToast({
+        type: "error",
+        data: { copyText: "stack trace", hideCopyButton: true },
+      }),
+    ).toBe(true);
   });
 
   it("keeps the empty anchored toast viewport out of the accessibility tree", async () => {

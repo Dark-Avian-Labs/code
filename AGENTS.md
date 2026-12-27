@@ -10,29 +10,45 @@ Keep these fork features, design changes, and bugfixes across upstream merges. I
 
 ### Config changes
 
-- PR #4: Master Machine Config Setting (`50949e45a3`, `e7dc7614c3`)
-- PR #14: Antigravity "Use AI Credits" Setting (`0878ac35ab`)
-- PR #13: Cursor Cloud Agent Setup (`cf35f8002e`)
+- PR #4: Master Machine Config Setting (`50949e45a3`, `e7dc7614c3`). Keep `msg("settings master inherit copy new machine")` in `apps/web/src/components/settings/settingsSearch.ts`, keep `<SettingsMasterRow>` inside the `Environments` section of `ConnectionsSettings.tsx`, keep the settings master lines in `docs/internals/01_architecture.md` and `docs/user/project-settings.md`, and add any new host-only `ServerSettings` fields (such as `telemetryTier`, `telemetryTierUpdatedAt`) to `SKIP_SETTING_KEYS` in `packages/shared/src/masterSettingsInherit.ts`.
+- PR #14: Antigravity "Use AI Credits" Setting (`0878ac35ab`). Wired across `packages/contracts/src/settings.ts`, `packages/client-runtime/src/providerSettingsForm.ts`, `apps/server/src/provider/antigravityAuthSupport.ts`, and `apps/server/src/provider/Drivers/AntigravityDriver.ts` (`prepareSpawn`).
+- PR #13: Cursor Cloud Agent Setup (`cf35f8002e`). Keep `.cursor/environment.json`, `.cursor/install.sh`, and `.cursor/start.sh`.
 
 ### Features
 
-- PR #8: Popout preview window retains controls (`a6aa72da5b`)
-- PR #14: Heatmap (`39d24cb8af`)
-- PR #17, #20: Code Kitty (`a620f91a33`, `510c0acec9`)
+- PR #8, #26: Popout preview window retains controls (`a6aa72da5b`, `f10dcdd17f`). In `apps/desktop/src/window/DesktopWindow.ts`, keep `PREVIEW_POPOUT_FRAME_PREFIX` (`"t3-preview-popout:"`) with `640x400` size, `320x220` min size, and `alwaysOnTop: true`, alongside PR #26's custom titlebar (`getWindowTitleBarOptions`, `syncMacosWindowButtons`, `syncWindowAppearance`). In `apps/web/src/browser/ServerBrowserSurface.tsx`, keep error overlays inside the `flex-1` body so they do not cover the titlebar drag region. Keep the `Pop out` bullet in `docs/user/browser.md`.
+- PR #14: Heatmap (`39d24cb8af`). Keep `apps/web/src/fork/ContributionHeatmap.tsx` and `UsageLimitsHover.tsx` mounted in `SidebarChrome.tsx`.
+- PR #17, #20, #25: Code Kitty (`a620f91a33`, `510c0acec9`, `8a942188f6`). Keep `apps/web/src/fork/CodeKitty.tsx`'s `<SidebarMenuItem>` on `min-w-0 *:max-w-full` to match `SidebarUtilityItem` at narrow sidebar widths, and verify all DOM selectors in `apps/web/src/fork/kitty.ts` still exist in the rendered tree.
 
 ### Rebranding and design
 
-- PR #7, #20, #22: Use 2 SVG Logos to create all the branding icons and logos (`812b95a51c`, `1eb7f16f4d`, `983e757793`, `8565c15212`, `77129ab137`)
-- PR #22: Change notification number to white circle (`d343957873`)
-- PR #15: Chat UI redesign (`df7074b438`, `3f053d34ed`)
-- PR #18: DAL Rebrand (`addc62ee0c`, `d939e614ac`, `f796549b73`, `cee4ddd4f6`)
-- PR #19: Point URLs to DAL/code (`cb47750548`)
+- PR #7, #20, #22: Use 2 SVG Logos to create all the branding icons and logos (`812b95a51c`, `1eb7f16f4d`, `983e757793`, `8565c15212`, `77129ab137`). Keep `...iconOption` on `showConnectingSplash` in `apps/desktop/src/window/DesktopWindow.ts` so Windows and Linux show the DAL Code icon during startup.
+- PR #22: Change notification number to white circle (`d343957873`). Keep `bridge ? "white" : "#e5484d"` and `bridge ? "black" : "white"` in `apps/web/src/threadNotifications.ts`.
+- PR #15: Chat UI redesign (`df7074b438`, `3f053d34ed`).
+  - `selectConversationRows` in `apps/web/src/components/chat/threadSelections.ts` keeps only `user_message` and `user_input_request`. Keep `selectErrorRows` for `errorAlreadyInTimeline` and `selectSecretRequestRows` for `pendingSecretRequests` in `ChatView.tsx` (otherwise pending secret requests are hidden from both the timeline and composer pill, and duplicate error banners never suppress).
+  - Keep `PendingSecretRequestForm` mounted with `hidden={isCollapsed}` in `ComposerActivityPill.tsx` so collapsing a docked secret card preserves unsent input.
+  - Keep `!embeddedInTray` guards on `@xl/composer-surface:ml-auto` controls and hints in `BranchToolbar.tsx`.
+  - Keep `isCompactConfirmationToast` in `apps/web/src/components/ui/toast.logic.ts` excluding error toasts that render a `copyText` button.
+- PR #18: DAL Rebrand (`addc62ee0c`, `d939e614ac`, `f796549b73`, `cee4ddd4f6`).
+  - Telemetry and legal opt-out: `apps/server/src/telemetry/AnalyticsService.ts` defaults `T3CODE_TELEMETRY_HOST` to `""` and blocks empty or `t3.codes` hosts in both `record` and `postEvents`. Keep `PRIVACY_POLICY_URL = ""` in `apps/web/src/legalLinks.ts`, guard links in `SettingsPanels.tsx` and `TelemetrySettings.tsx`, keep `WelcomePage.tsx` stating DAL Code does not send usage data to T3 Tools, and keep `T3CODE_CLERK_*` and `T3CODE_RELAY_URL` commented out in `.env.example`.
+  - Desktop and build metadata: `apps/desktop/src/app/DesktopEnvironment.ts` omits the `(Beta)` suffix from `displayName`. `apps/desktop/src/window/DesktopFrontendPages.ts` leaves `GUIDE` and `TERMS` empty, renders no T3 Tools liability link or text, and `DesktopFrontendPicker.ts` guards non-empty URLs. Keep `maintainer`, `homepage`, and `author` in `scripts/build-desktop-artifact.ts` pointed at DAL / Lutz.
+  - Copy and packaging: keep `InstallT3Commands.tsx` warning users off `t3.codes` installers, keep `"This DAL Code home is unavailable"` in desktop app/pool errors, keep `"DAL team"` feedback copy in server, web, and `client-runtime`, and keep `"DAL Code"` in `native/browser-secret/main.c`, `native/hyprland-snap-shot/src/ipc.rs`, `native/kde-snap-shot/src/main.rs`, `packaging/aur/*/PKGBUILD`, `.devcontainer/on-create.sh`, `docs/user/{cli,custom-frontends,faq}.md`, and `docs/operations/02_connect-setup.md`.
+- PR #19: Point URLs to DAL/code (`cb47750548`).
 
 ### Bugfixes (may be added upstream later)
 
-- PR #16: Stop Hover from stealing enter when adding new Project (`ea2e852c2a`)
-- PR #12: Quota Warnings from background agents marked runs complete (`ec1895a954`, `5ce5f66eaf`)
-- Cursor usageAccess flag was ignored (`8483db7ccb`). No Forgejo PR. The v0.1.18 merge restored it in `de7a0208f9`.
+- PR #16, #27: Stop Hover from stealing enter when adding new Project (`ea2e852c2a`, `1005c13591`). Keep `keepHighlight={autoHighlightsFirstRow}` on `<CommandPaletteContent>` and live `highlight.getState().value` checks in `handleKeyDown` in `apps/web/src/components/CommandPalette.tsx` (covered by `CommandPalette.composition.browser.test.tsx`).
+- PR #12: Quota Warnings from background agents marked runs complete (`ec1895a954`, `5ce5f66eaf`). Keep `deferredReplyFailure` in `packages/provider-acp/src/server/adapter.ts` in parity with the main prompt-settlement `keepsRunningCommands` / `keepsBackgroundWork` path so a wake quota failure does not restart the runtime or fail still-running commands.
+- Cursor usageAccess flag was ignored (`8483db7ccb`). No Forgejo PR. The v0.1.18 merge restored it in `de7a0208f9`. Keep `withUsageAccess` wrapping both `readCursorUsageLimits` call sites in `packages/provider-cursor/src/server/driver.ts`.
+
+### Upstream merge checklist
+
+After resolving merge conflicts, run these checks before opening the merge PR:
+
+1. `vp run icons:check` and `node scripts/i18n-check.ts`.
+2. Grep for reverted upstream values outside `.repos/`, `apps/mobile*`, and `apps/marketing`: `ingest.t3.codes`, `t3.codes/privacy-policy`, `t3.codes/terms-of-service`, `t3.codes/install`, `"Feedback for the T3 team"`, `"This T3 home is unavailable"`, and `"DAL Code (Beta)"` (excluding intentional migration or installer match lists).
+3. Inspect `CommandPalette.tsx` for `keepHighlight={autoHighlightsFirstRow}`, `ChatView.tsx` for `selectErrorRows` and `selectSecretRequestRows`, `DesktopWindow.ts` for `PREVIEW_POPOUT_FRAME_PREFIX` and splash `...iconOption`, and `packages/provider-acp/src/server/adapter.ts` for `deferredReplyFailure` + `keepsRunningCommands`.
+4. Confirm `apps/web/src/components/settings/settingsSearch.ts` still matches `"settings master"` and `packages/shared/src/masterSettingsInherit.ts` skips any new host-only `ServerSettings` keys.
 
 ## Terminology
 

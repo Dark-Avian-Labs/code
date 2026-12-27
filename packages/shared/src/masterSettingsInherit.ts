@@ -61,6 +61,8 @@ const SKIP_SETTING_KEYS = new Set<string>([
   "dismissedMcpSignIns",
   "codexMcpToolApprovals",
   "compactIdleThreads",
+  "telemetryTier",
+  "telemetryTierUpdatedAt",
   "usageModelFilter",
   "providerInstances",
   "mcpServers",

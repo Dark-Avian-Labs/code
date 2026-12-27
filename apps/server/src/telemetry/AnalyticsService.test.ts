@@ -513,4 +513,44 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       yield* Fiber.join(shutdown);
     }),
   );
+
+  it.effect("blocks telemetry by default and for t3.codes hosts", () =>
+    Effect.gen(function* () {
+      for (const config of [{}, { T3CODE_TELEMETRY_HOST: "https://ingest.t3.codes" }] as const) {
+        const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+        const client = HttpClient.make((request) =>
+          Effect.sync(() => {
+            requests.push(request);
+            return HttpClientResponse.fromWeb(request, new Response(null, { status: 204 }));
+          }),
+        );
+        const recorded = yield* Effect.flatMap(AnalyticsService.AnalyticsService, (analytics) =>
+          Effect.gen(function* () {
+            const ok = yield* analytics.record("feature.used", { feature: "terminal.open" });
+            yield* analytics.flush;
+            return ok;
+          }),
+        ).pipe(
+          Effect.provide(
+            AnalyticsService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "t3-telemetry-" }),
+                  ConfigProvider.layer(ConfigProvider.fromUnknown(config)),
+                  Layer.succeed(HostProcess.Environment, {}),
+                  Layer.succeed(HostProcess.Platform, "linux"),
+                  Layer.succeed(HostProcess.Architecture, "arm64"),
+                  Layer.succeed(HttpClient.HttpClient, client),
+                  ManagedPolicy.layerTest(),
+                  ServerSettings.layerTest({}),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.isFalse(recorded);
+        assert.lengthOf(requests, 0);
+      }
+    }),
+  );
 });
