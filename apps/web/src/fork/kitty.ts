@@ -117,7 +117,7 @@ export function startKitty(
       return;
     }
     const asleep = mode === "sleep";
-    pose(asleep ? "SLEEP" : "IDLE", asleep ? Infinity : 2, asleep ? 1500 : undefined);
+    pose(asleep ? "SLEEP" : "IDLE", Infinity, asleep ? 1500 : undefined);
     if (!asleep && !reduced) timer = window.setTimeout(explore, 3000 + Math.random() * 5000);
   }
 
