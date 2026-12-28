@@ -7,6 +7,7 @@ import { applyLanguage } from "../../i18n/messages.ts";
 import * as DesktopClientSettings from "../../settings/DesktopClientSettings.ts";
 import * as DesktopSnapShot from "../../snapShot/DesktopSnapShot.ts";
 import * as DesktopTray from "../../window/DesktopTray.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 
@@ -28,9 +29,11 @@ export const setClientSettings = DesktopIpc.makeIpcMethod({
     const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
     const snapShot = yield* DesktopSnapShot.DesktopSnapShot;
     const tray = yield* DesktopTray.DesktopTray;
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
     yield* clientSettings.set(settings);
     yield* snapShot.configure(settings);
     yield* tray.configure(settings.keepRunningInTray);
+    yield* desktopWindow.setWindowMaterial(settings.windowMaterial);
     yield* applyLanguage(settings.language);
   }),
 });

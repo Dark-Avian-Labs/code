@@ -13181,5 +13181,14 @@
   "bb1270b2126e33f3": ["En ", ["count"], " entornos"],
   "7411bdeb7cecff5d": ["¿Cerrar la sesión de los demás clientes en ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["¿Cerrar la sesión de los demás clientes en ", ["count"], " entornos?"],
-  "5effc6199cade99e": ["Los vínculos de otros equipos dejan de funcionar: ", ["machines"], "."]
+  "5effc6199cade99e": ["Los vínculos de otros equipos dejan de funcionar: ", ["machines"], "."],
+  "affe358e41616033": "Desactivado",
+  "dc0b7d41959f075a": "Mica",
+  "a1c454edee792a27": "Mica Alt",
+  "95776abed1b4d6a1": "Acrylic",
+  "38c1ee59d31e0023": "Usar un fondo translúcido de Windows 11 detrás de la barra lateral y el espacio de trabajo.",
+  "8d4f19ad37887701": "Restablecer el material de ventana al valor predeterminado",
+  "9f9730097e6e96e4": "Material de ventana",
+  "b2c5d6675b8acece": "Desactivado (predeterminado)",
+  "2474b34f127668ff": "mica acrylic tabbed translúcido transparente cristal fondo windows"
 }

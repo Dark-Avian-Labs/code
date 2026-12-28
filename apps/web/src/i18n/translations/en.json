@@ -12653,5 +12653,14 @@
   "bb1270b2126e33f3": ["On ", ["count"], " environments"],
   "7411bdeb7cecff5d": ["Sign out all other clients on ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Sign out all other clients on ", ["count"], " environments?"],
-  "5effc6199cade99e": ["Links from other machines stop working: ", ["machines"], "."]
+  "5effc6199cade99e": ["Links from other machines stop working: ", ["machines"], "."],
+  "affe358e41616033": "Off",
+  "dc0b7d41959f075a": "Mica",
+  "a1c454edee792a27": "Mica Alt",
+  "95776abed1b4d6a1": "Acrylic",
+  "38c1ee59d31e0023": "Use a Windows 11 translucent backdrop behind the sidebar and workspace.",
+  "8d4f19ad37887701": "Reset window material to default",
+  "9f9730097e6e96e4": "Window material",
+  "b2c5d6675b8acece": "Off (default)",
+  "2474b34f127668ff": "mica acrylic tabbed translucent glass backdrop windows"
 }

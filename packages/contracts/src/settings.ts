@@ -168,6 +168,10 @@ export const GlassOpacity = Schema.Int.check(
 export type GlassOpacity = typeof GlassOpacity.Type;
 const DEFAULT_GLASS_OPACITY: GlassOpacity = 80;
 
+export const WindowMaterial = Schema.Literals(["none", "mica", "tabbed", "acrylic"]);
+export type WindowMaterial = typeof WindowMaterial.Type;
+export const DEFAULT_WINDOW_MATERIAL: WindowMaterial = "none";
+
 export const MIN_APPEARANCE_CONTRAST = 50;
 export const MAX_APPEARANCE_CONTRAST = 200;
 export const AppearanceContrast = Schema.Int.check(
@@ -550,6 +554,9 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   glassOpacity: GlassOpacity.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_GLASS_OPACITY)),
+  ),
+  windowMaterial: WindowMaterial.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_WINDOW_MATERIAL)),
   ),
   fontSizeInterface: InterfaceFontSize.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_INTERFACE_FONT_SIZE)),

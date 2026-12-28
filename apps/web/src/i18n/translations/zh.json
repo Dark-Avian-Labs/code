@@ -12214,5 +12214,14 @@
   "bb1270b2126e33f3": ["在 ", ["count"], " 个环境上"],
   "7411bdeb7cecff5d": ["退出 ", ["environment"], " 上的其他所有客户端？"],
   "a3ba97233cdeb61c": ["退出 ", ["count"], " 个环境上的其他所有客户端？"],
-  "5effc6199cade99e": ["来自其他机器的关联将失效：", ["machines"], "。"]
+  "5effc6199cade99e": ["来自其他机器的关联将失效：", ["machines"], "。"],
+  "affe358e41616033": "关闭",
+  "dc0b7d41959f075a": "Mica",
+  "a1c454edee792a27": "Mica Alt",
+  "95776abed1b4d6a1": "Acrylic",
+  "38c1ee59d31e0023": "在侧边栏和工作区后方使用 Windows 11 半透明背景。",
+  "8d4f19ad37887701": "将窗口材质重置为默认值",
+  "9f9730097e6e96e4": "窗口材质",
+  "b2c5d6675b8acece": "关闭（默认）",
+  "2474b34f127668ff": "mica acrylic tabbed 半透明 透明 玻璃 背景 windows"
 }

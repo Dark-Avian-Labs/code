@@ -1164,6 +1164,8 @@ export interface DesktopBridge {
   getRelayTelemetryEnabled: () => boolean | null;
   getPathForFile: (file: File) => string;
   getClientPlatform: () => string;
+  /** True on Windows 11 22H2+ where Electron's native DWM backgroundMaterial is available. */
+  supportsWindowMaterial?: () => boolean;
   restartAudioService?: () => Promise<boolean>;
   setNotificationBadge: (badge: { count: number; image: string | null }) => Promise<void>;
   onNotificationBadgeClear: (listener: () => void) => () => void;
