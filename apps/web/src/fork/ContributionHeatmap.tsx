@@ -17,7 +17,7 @@ import {
   buildHeatmapModel,
   contributionEntriesFromJson,
   githubPushEventsToEntries,
-} from "./contributionHeatmap";
+} from "./contributionHeatmap.logic";
 
 const ACCOUNT_KEY = "t3:contribution-account:v1";
 const CACHE_KEY = "t3:contribution-entries:v1";

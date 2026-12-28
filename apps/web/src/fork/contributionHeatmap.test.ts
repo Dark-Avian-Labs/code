@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildHeatmapModel, githubPushEventsToEntries } from "./contributionHeatmap";
+import { buildHeatmapModel, githubPushEventsToEntries } from "./contributionHeatmap.logic";
 
 describe("contribution heatmap", () => {
   it("buckets forgejo timestamps onto the local day and shades empty days", () => {
