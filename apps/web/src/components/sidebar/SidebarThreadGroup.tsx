@@ -29,7 +29,6 @@ import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Si
 import { requestCustomSnooze } from "../customSnoozeDialogStore";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
-import type { ProjectIconColor } from "@t3tools/contracts/project";
 import { T, useGT, useMessages } from "gt-react";
 import {
   AlarmClockOffIcon,
@@ -47,7 +46,11 @@ import {
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { ThreadGroupIcon } from "../ProjectFavicon";
-import { projectIconTintClassName } from "../../projectIconColors";
+import {
+  projectIconTintClassName,
+  projectIconTintStyle,
+  type IconTint,
+} from "../../projectIconColors";
 import {
   animateSidebarLayoutChanges,
   resolveThreadLastVisitedAt,
@@ -263,7 +266,7 @@ export function SidebarThreadGroup(props: {
   /** Read when the menu opens: the projects and machines a new thread in the group can start in. */
   newThreadDestinations: () => readonly ThreadGroupDestination[];
   onNewThread: (projectRef: ScopedProjectRef) => void;
-  tint: ProjectIconColor | undefined;
+  tint: IconTint | undefined;
 }) {
   const gt = useGT();
   const { group, active, collapsed, members, id, section } = props.outline;
@@ -360,6 +363,7 @@ export function SidebarThreadGroup(props: {
         dragging && "z-20 rounded-md bg-sidebar shadow-lg",
       )}
       style={{
+        ...projectIconTintStyle(props.tint),
         transform: props.contextDrag ? undefined : CSS.Translate.toString(transform),
         transition,
         visibility: !dragging && transform?.scaleY === 0 ? "hidden" : undefined,
@@ -401,7 +405,7 @@ export function SidebarThreadGroup(props: {
         <ChevronDownIcon
           className={cn("size-3 shrink-0 text-icon-muted", collapsed && "-rotate-90")}
         />
-        {group.icon ? <ThreadGroupIcon icon={group.icon} className="size-4 shrink-0" /> : null}
+        {group.icon ? <ThreadGroupIcon group={group} className="size-4 shrink-0" /> : null}
         <SharedTooltipTrigger
           render={
             <span

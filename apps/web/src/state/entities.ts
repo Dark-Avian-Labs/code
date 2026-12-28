@@ -47,6 +47,7 @@ import {
 import { environmentThreadDetails, environmentThreadShells, threadFamilies } from "./threads";
 import { waitForAtomValue } from "./waitForAtomValue";
 import { translatableError } from "@t3tools/client-runtime/errors";
+import { selectLatestSubagentsByChildThread } from "@t3tools/client-runtime/state/thread-relationships";
 import {
   hasAnyThreadSubagents,
   hasSettledDelegatedChild,
@@ -533,6 +534,12 @@ export function readThreadTurnItems(ref: ScopedThreadRef) {
     appAtomRegistry.get(environmentThreadDetails.quietThreadAtom(ref))?.projection
       .visibleTurnItems ?? []
   );
+}
+
+/** The thread's latest subagent record for `childThreadId`, read once instead of subscribing. */
+export function readThreadSubagent(ref: ScopedThreadRef, childThreadId: ThreadId) {
+  const projection = appAtomRegistry.get(environmentThreadDetails.quietThreadAtom(ref))?.projection;
+  return selectLatestSubagentsByChildThread(projection?.subagents ?? []).get(childThreadId) ?? null;
 }
 
 /** An environment's thread shells with `threadId`'s family, which the shell can leave out. */
