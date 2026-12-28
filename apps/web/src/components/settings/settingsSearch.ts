@@ -65,6 +65,7 @@ export interface SettingsSearchItem {
   readonly macOnly?: boolean;
   readonly nonMacOnly?: boolean;
   readonly windowsOnly?: boolean;
+  readonly windowMaterialOnly?: boolean;
   readonly releaseChannelOnly?: boolean;
   readonly secretProvidersOnly?: boolean;
   readonly cloudOnly?: boolean;
@@ -390,6 +391,15 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Glass opacity"),
     to: "/settings/appearance",
     searchTerms: [msg("transparent transparency solid menus dialogs composer")],
+  },
+  {
+    id: "window-material",
+    title: msg("Window material"),
+    to: "/settings/appearance",
+    searchTerms: [msg("mica acrylic tabbed translucent glass backdrop windows")],
+    desktopOnly: true,
+    windowsOnly: true,
+    windowMaterialOnly: true,
   },
   {
     id: "diff-color-scheme",
@@ -2006,7 +2016,10 @@ export function settingsForThisPlatform(
       (!item.releaseChannelOnly || isElectron || HOSTED_APP_CHANNEL !== null) &&
       (!item.macOnly || isMacPlatform(platform)) &&
       (!item.nonMacOnly || !isMacPlatform(platform)) &&
-      (!item.windowsOnly || isWindowsPlatform(platform)),
+      (!item.windowsOnly || isWindowsPlatform(platform)) &&
+      (!item.windowMaterialOnly ||
+        (typeof window !== "undefined" &&
+          window.desktopBridge?.supportsWindowMaterial?.() === true)),
   );
 }
 

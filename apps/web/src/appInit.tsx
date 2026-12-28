@@ -4,7 +4,11 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ClientSettings } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_WINDOW_MATERIAL,
+  type ClientSettings,
+  type WindowMaterial,
+} from "@t3tools/contracts/settings";
 import { createBrowserHistory, createHashHistory } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratch-project-title";
@@ -86,6 +90,7 @@ function startClientAppearance(): void {
   const root = document.documentElement;
   let applied: ClientSettings | null = null;
   let appliedSeparateFonts: boolean | null = null;
+  let appliedWindowMaterial: WindowMaterial | null = null;
   const apply = () => {
     const settings = getClientSettings();
     const previous = applied;
@@ -118,6 +123,19 @@ function startClientAppearance(): void {
         root.style.removeProperty("--glass-blur");
         root.style.removeProperty("--glass-backdrop-filter");
       }
+    }
+    const windowMaterial =
+      isElectron && window.desktopBridge?.supportsWindowMaterial?.() === true
+        ? settings.windowMaterial
+        : DEFAULT_WINDOW_MATERIAL;
+    if (appliedWindowMaterial !== windowMaterial) {
+      appliedWindowMaterial = windowMaterial;
+      if (windowMaterial === "none") {
+        delete root.dataset.windowMaterial;
+      } else {
+        root.dataset.windowMaterial = windowMaterial;
+      }
+      syncBrowserChromeTheme();
     }
     if (
       previous?.fontFamilySans !== settings.fontFamilySans ||

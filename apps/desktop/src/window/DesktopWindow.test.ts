@@ -1,6 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { DesktopSnapShotId } from "@t3tools/contracts/ipc";
+import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts/settings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -55,6 +57,7 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
+import { isWindows11BackdropSupported } from "./windowMaterialSupport.ts";
 import { QUIT_HOLD_DURATION_MS } from "./QuitHold.ts";
 import {
   PASSKEY_BRIDGE_ARGUMENT,
@@ -147,6 +150,7 @@ function makeFakeBrowserWindow() {
     }),
     restore: vi.fn(),
     setBackgroundColor: vi.fn(),
+    setBackgroundMaterial: vi.fn(),
     setAutoHideCursor: vi.fn(),
     setBounds: vi.fn(),
     setFullScreen: vi.fn(),
@@ -183,6 +187,9 @@ function makeFakeBrowserWindow() {
     setZoomLevel: webContents.setZoomLevel,
     setWindowButtonPosition: window.setWindowButtonPosition,
     setBackgroundThrottling: webContents.setBackgroundThrottling,
+    setBackgroundColor: window.setBackgroundColor,
+    setBackgroundMaterial: window.setBackgroundMaterial,
+    setWindowOpenHandler: webContents.setWindowOpenHandler,
     setAutoHideCursor: window.setAutoHideCursor,
     setFullScreen: window.setFullScreen,
     setOpacity: window.setOpacity,
@@ -272,6 +279,8 @@ function layerTest(input: {
   readonly focusedWindow?: Electron.BrowserWindow;
   readonly fallbackWindow?: Electron.BrowserWindow;
   readonly platform?: NodeJS.Platform;
+  readonly kernelRelease?: string;
+  readonly clientSettings?: Option.Option<ClientSettings>;
   readonly appearanceWindows?: ReadonlyArray<{
     readonly window: Electron.BrowserWindow;
     readonly titleBarOverlay: boolean;
@@ -364,9 +373,16 @@ function layerTest(input: {
           ? layerDesktopEnvironment
           : layerDesktopEnvironmentFor(input.platform),
         layerDesktopAppSettings,
-        layerDesktopClientSettings,
+        input.clientSettings === undefined
+          ? layerDesktopClientSettings
+          : Layer.mock(DesktopClientSettings.DesktopClientSettings)({
+              get: Effect.succeed(input.clientSettings),
+            }),
         layerDesktopServerExposure,
         DesktopState.layer,
+        ...(input.kernelRelease === undefined
+          ? []
+          : [Layer.succeed(HostProcess.KernelRelease, input.kernelRelease)]),
         layerElectronApp,
         Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor)({ onSimpleEvent: () => Effect.void }),
         Layer.succeed(ElectronMenu.ElectronMenu, {
@@ -1430,6 +1446,173 @@ describe("DesktopWindow", () => {
           Effect.provide(layer),
           Effect.ensuring(Effect.sync(() => getAllDisplays.mockReset())),
         );
+      }),
+  );
+
+  it("checks Windows 11 22H2+ build numbers for native backdrop support", () => {
+    assert.equal(isWindows11BackdropSupported("win32", "10.0.19045"), false);
+    assert.equal(isWindows11BackdropSupported("win32", "10.0.22000"), false);
+    assert.equal(isWindows11BackdropSupported("win32", "10.0.22621"), true);
+    assert.equal(isWindows11BackdropSupported("win32", "10.0.26100"), true);
+    assert.equal(isWindows11BackdropSupported("win32", "11.0.0"), true);
+    assert.equal(isWindows11BackdropSupported("win32", "invalid"), false);
+    assert.equal(isWindows11BackdropSupported("win32", ""), false);
+    assert.equal(isWindows11BackdropSupported("darwin", "10.0.26100"), false);
+    assert.equal(isWindows11BackdropSupported("linux", "10.0.26100"), false);
+  });
+
+  it.effect(
+    "applies persisted windowMaterial on Windows 11 22H2+ and omits opaque backgroundColor",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const createdWindowOptions: Array<Electron.BrowserWindowConstructorOptions> = [];
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          platform: "win32",
+          kernelRelease: "10.0.22621",
+          clientSettings: Option.some({ ...DEFAULT_CLIENT_SETTINGS, windowMaterial: "mica" }),
+          createdWindowOptions,
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+        }).pipe(Effect.provide(layer));
+
+        const options = createdWindowOptions[0];
+        assert.equal(options?.backgroundMaterial, "mica");
+        assert.equal(options?.backgroundColor, undefined);
+        const overlay = options?.titleBarOverlay;
+        assert.isObject(overlay);
+        if (typeof overlay === "object") {
+          assert.equal(overlay.color, "#00000000");
+        }
+      }),
+  );
+
+  it.effect("ignores persisted windowMaterial on Windows 10", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const createdWindowOptions: Array<Electron.BrowserWindowConstructorOptions> = [];
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        platform: "win32",
+        kernelRelease: "10.0.19045",
+        clientSettings: Option.some({ ...DEFAULT_CLIENT_SETTINGS, windowMaterial: "mica" }),
+        createdWindowOptions,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.createMain;
+      }).pipe(Effect.provide(layer));
+
+      const options = createdWindowOptions[0];
+      assert.equal(options?.backgroundMaterial, undefined);
+      assert.equal(options?.backgroundColor, "#ffffff");
+      const overlay = options?.titleBarOverlay;
+      assert.isObject(overlay);
+      if (typeof overlay === "object") {
+        assert.equal(overlay.color, "#01000000");
+      }
+    }),
+  );
+
+  it.effect(
+    "updates backgroundMaterial live, keeps background transparent across syncAppearance, and restores opaque background when turned off",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          platform: "win32",
+          kernelRelease: "10.0.26100",
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          yield* desktopWindow.setWindowMaterial("tabbed");
+          yield* desktopWindow.syncAppearance;
+          yield* desktopWindow.setWindowMaterial("none");
+        }).pipe(Effect.provide(layer));
+
+        assert.deepEqual(fakeWindow.setBackgroundMaterial.mock.calls, [["tabbed"], ["none"]]);
+        assert.deepEqual(fakeWindow.setBackgroundColor.mock.calls, [
+          ["#00000000"],
+          ["#00000000"],
+          ["#ffffff"],
+        ]);
+      }),
+  );
+
+  it.effect(
+    "applies windowMaterial to thread pop-outs while keeping preview pop-outs opaque and alwaysOnTop",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const threadPopout = makeFakeBrowserWindow();
+        const previewPopout = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: fakeWindow.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          platform: "win32",
+          kernelRelease: "10.0.26100",
+          clientSettings: Option.some({ ...DEFAULT_CLIENT_SETTINGS, windowMaterial: "acrylic" }),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+
+          const openHandler = fakeWindow.setWindowOpenHandler.mock.calls[0]?.[0] as
+            | ((details: { url: string; frameName: string }) => {
+                action: string;
+                overrideBrowserWindowOptions?: Electron.BrowserWindowConstructorOptions;
+              })
+            | undefined;
+          if (!openHandler) {
+            return yield* Effect.die("setWindowOpenHandler was not registered");
+          }
+          const didCreateWindow = fakeWindow.webContentsListeners.get("did-create-window");
+          if (!didCreateWindow) {
+            return yield* Effect.die("did-create-window listener was not registered");
+          }
+
+          yield* desktopWindow.allowThreadPopout("t3-thread-popout:1");
+          const threadResult = openHandler({
+            url: "about:blank",
+            frameName: "t3-thread-popout:1",
+          });
+          assert.equal(threadResult.action, "allow");
+          assert.equal(threadResult.overrideBrowserWindowOptions?.backgroundMaterial, "acrylic");
+          assert.equal(threadResult.overrideBrowserWindowOptions?.backgroundColor, undefined);
+          assert.equal(threadResult.overrideBrowserWindowOptions?.alwaysOnTop, undefined);
+          didCreateWindow(threadPopout.window, { frameName: "t3-thread-popout:1" });
+          assert.deepEqual(threadPopout.setBackgroundMaterial.mock.calls, [["acrylic"]]);
+          assert.deepEqual(threadPopout.setBackgroundColor.mock.calls, [["#00000000"]]);
+
+          yield* desktopWindow.allowThreadPopout("t3-preview-popout:1");
+          const previewResult = openHandler({
+            url: "about:blank",
+            frameName: "t3-preview-popout:1",
+          });
+          assert.equal(previewResult.action, "allow");
+          assert.equal(previewResult.overrideBrowserWindowOptions?.backgroundMaterial, undefined);
+          assert.equal(previewResult.overrideBrowserWindowOptions?.backgroundColor, "#ffffff");
+          assert.equal(previewResult.overrideBrowserWindowOptions?.alwaysOnTop, true);
+          didCreateWindow(previewPopout.window, { frameName: "t3-preview-popout:1" });
+          assert.deepEqual(previewPopout.setBackgroundMaterial.mock.calls, []);
+          assert.deepEqual(previewPopout.setBackgroundColor.mock.calls, []);
+        }).pipe(Effect.provide(layer));
       }),
   );
 });

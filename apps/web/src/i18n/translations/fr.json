@@ -13240,5 +13240,14 @@
   "bb1270b2126e33f3": ["Sur ", ["count"], " environnements"],
   "7411bdeb7cecff5d": ["Déconnecter tous les autres clients sur ", ["environment"], " ?"],
   "a3ba97233cdeb61c": ["Déconnecter tous les autres clients sur ", ["count"], " environnements ?"],
-  "5effc6199cade99e": ["Les liens d’autres machines cessent de fonctionner : ", ["machines"], "."]
+  "5effc6199cade99e": ["Les liens d’autres machines cessent de fonctionner : ", ["machines"], "."],
+  "affe358e41616033": "Désactivé",
+  "dc0b7d41959f075a": "Mica",
+  "a1c454edee792a27": "Mica Alt",
+  "95776abed1b4d6a1": "Acrylic",
+  "38c1ee59d31e0023": "Utiliser un arrière-plan translucide Windows 11 derrière la barre latérale et l’espace de travail.",
+  "8d4f19ad37887701": "Réinitialiser le matériau de fenêtre par défaut",
+  "9f9730097e6e96e4": "Matériau de fenêtre",
+  "b2c5d6675b8acece": "Désactivé (par défaut)",
+  "2474b34f127668ff": "mica acrylic tabbed translucide transparent verre arrière-plan windows"
 }

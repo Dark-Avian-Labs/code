@@ -66,3 +66,29 @@ describe("system appearance before the first subscriber", () => {
     unsubscribe();
   });
 });
+
+describe("window material chrome background sync", () => {
+  it("keeps html and body transparent while data-window-material is set and restores opaque colors when cleared", async () => {
+    using system = await loadThemeModuleWithSystemDark(false);
+    const { theme } = system;
+    const style = document.createElement("style");
+    style.textContent = "html, body { background-color: rgb(255, 255, 255); }";
+    document.head.append(style);
+    try {
+      document.documentElement.dataset.windowMaterial = "mica";
+      theme.syncBrowserChromeTheme();
+      expect(document.documentElement.style.backgroundColor).toBe("transparent");
+      expect(document.body.style.backgroundColor).toBe("transparent");
+
+      delete document.documentElement.dataset.windowMaterial;
+      theme.syncBrowserChromeTheme();
+      expect(document.documentElement.style.backgroundColor).toBe("rgb(255, 255, 255)");
+      expect(document.body.style.backgroundColor).toBe("rgb(255, 255, 255)");
+    } finally {
+      delete document.documentElement.dataset.windowMaterial;
+      document.documentElement.style.backgroundColor = "";
+      document.body.style.backgroundColor = "";
+      style.remove();
+    }
+  });
+});

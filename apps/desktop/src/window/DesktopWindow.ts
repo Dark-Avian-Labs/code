@@ -15,7 +15,11 @@ import { msg } from "gt-i18n";
 
 import type { DesktopSnapShotEvent } from "@t3tools/contracts/ipc";
 import type { DatabaseMigrationProgress } from "@t3tools/contracts/server";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_WINDOW_MATERIAL,
+  type WindowMaterial,
+} from "@t3tools/contracts/settings";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopClerk from "../app/DesktopClerk.ts";
@@ -61,6 +65,7 @@ import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { installMainWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
 import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
 import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
+import { isWindows11BackdropSupported } from "./windowMaterialSupport.ts";
 import { renderHtml } from "../DesktopHtml.ts";
 import connectingTemplate from "./connecting.html?raw";
 
@@ -105,6 +110,7 @@ function syncMacosWindowButtons(window: Electron.BrowserWindow): void {
 }
 
 const TITLEBAR_COLOR = "#01000000"; // #00000000 does not work correctly on Linux
+const TRANSPARENT_WINDOW_BACKGROUND = "#00000000";
 const TITLEBAR_LIGHT_SYMBOL_COLOR = "#1f2937";
 const TITLEBAR_DARK_SYMBOL_COLOR = "#f8fafc";
 const MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS = 500;
@@ -174,6 +180,7 @@ export class DesktopWindow extends Context.Service<
     readonly threadPopout: (name: string) => Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
+    readonly setWindowMaterial: (material: WindowMaterial) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopWindow") {}
 
@@ -194,6 +201,23 @@ function getIconOption(
 
 function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
   return shouldUseDarkColors ? "#000000" : "#ffffff";
+}
+
+function resolveEffectiveWindowMaterial(
+  material: WindowMaterial,
+  supportsWindowMaterial: boolean,
+): WindowMaterial {
+  return supportsWindowMaterial ? material : DEFAULT_WINDOW_MATERIAL;
+}
+
+function getWindowBackgroundOptions(
+  shouldUseDarkColors: boolean,
+  windowMaterial: WindowMaterial,
+): Pick<Electron.BrowserWindowConstructorOptions, "backgroundColor" | "backgroundMaterial"> {
+  if (windowMaterial !== "none") {
+    return { backgroundMaterial: windowMaterial };
+  }
+  return { backgroundColor: getInitialWindowBackgroundColor(shouldUseDarkColors) };
 }
 
 type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
@@ -470,6 +494,7 @@ function concealPendingQuitWindow(
 function getWindowTitleBarOptions(
   shouldUseDarkColors: boolean,
   platform: NodeJS.Platform,
+  windowMaterial: WindowMaterial = DEFAULT_WINDOW_MATERIAL,
 ): WindowTitleBarOptions {
   if (platform === "darwin") {
     return {
@@ -484,7 +509,10 @@ function getWindowTitleBarOptions(
   return {
     titleBarStyle: "hidden",
     titleBarOverlay: {
-      color: TITLEBAR_COLOR,
+      color:
+        platform === "win32" && windowMaterial !== "none"
+          ? TRANSPARENT_WINDOW_BACKGROUND
+          : TITLEBAR_COLOR,
       height: platform === "win32" ? WINDOWS_TITLEBAR_HEIGHT : WORKSPACE_TOPBAR_HEIGHT,
       symbolColor: shouldUseDarkColors ? TITLEBAR_DARK_SYMBOL_COLOR : TITLEBAR_LIGHT_SYMBOL_COLOR,
     },
@@ -496,14 +524,27 @@ function syncWindowAppearance(
   hasTitleBarOverlay: boolean,
   shouldUseDarkColors: boolean,
   platform: NodeJS.Platform,
+  windowMaterial: WindowMaterial,
+  applyMaterial = false,
 ): Effect.Effect<void> {
   return Effect.sync(() => {
     if (window.isDestroyed()) {
       return;
     }
 
-    window.setBackgroundColor(getInitialWindowBackgroundColor(shouldUseDarkColors));
-    const { titleBarOverlay } = getWindowTitleBarOptions(shouldUseDarkColors, platform);
+    if (applyMaterial && platform === "win32") {
+      window.setBackgroundMaterial(windowMaterial);
+    }
+    window.setBackgroundColor(
+      windowMaterial === "none"
+        ? getInitialWindowBackgroundColor(shouldUseDarkColors)
+        : TRANSPARENT_WINDOW_BACKGROUND,
+    );
+    const { titleBarOverlay } = getWindowTitleBarOptions(
+      shouldUseDarkColors,
+      platform,
+      windowMaterial,
+    );
     if (hasTitleBarOverlay && typeof titleBarOverlay === "object") {
       window.setTitleBarOverlay(titleBarOverlay);
     }
@@ -531,6 +572,8 @@ function bindFirstRevealTrigger(
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const env = yield* HostProcess.Environment;
+  const kernelRelease = yield* HostProcess.KernelRelease;
+  const supportsWindowMaterial = isWindows11BackdropSupported(environment.platform, kernelRelease);
   const isWsl = environment.platform === "linux" && (env.WSL_DISTRO_NAME || env.WSL_INTEROP);
   const desktopState = yield* DesktopState.DesktopState;
   const assets = yield* DesktopAssets.DesktopAssets;
@@ -566,6 +609,7 @@ export const make = Effect.gen(function* () {
   const threadPopouts = new Map<string, Electron.BrowserWindow>();
   // The theme as of the last sync, for the title bar of a pop-out opened after it.
   let shouldUseDarkColors = false;
+  let activeWindowMaterial: WindowMaterial = DEFAULT_WINDOW_MATERIAL;
 
   const dismissConnectingSplash = Effect.gen(function* () {
     const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
@@ -614,6 +658,16 @@ export const make = Effect.gen(function* () {
     const iconOption = getIconOption(iconPaths, environment.platform);
     shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
     const persistedSettings = yield* desktopSettings.get;
+    const persistedClientSettings = yield* clientSettings.get.pipe(
+      Effect.orElseSucceed(() => Option.none()),
+    );
+    activeWindowMaterial = resolveEffectiveWindowMaterial(
+      Option.match(persistedClientSettings, {
+        onNone: () => DEFAULT_WINDOW_MATERIAL,
+        onSome: (settings) => settings.windowMaterial,
+      }),
+      supportsWindowMaterial,
+    );
     const persistedBounds = persistedSettings.mainWindowBounds;
     const displayBoundsResult = yield* Effect.sync(() => {
       try {
@@ -644,10 +698,10 @@ export const make = Effect.gen(function* () {
       show: false,
       autoHideMenuBar: true,
       ...(environment.platform === "darwin" ? { disableAutoHideCursor: true } : {}),
-      backgroundColor: getInitialWindowBackgroundColor(shouldUseDarkColors),
+      ...getWindowBackgroundOptions(shouldUseDarkColors, activeWindowMaterial),
       ...iconOption,
       title: environment.displayName,
-      ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
+      ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform, activeWindowMaterial),
       webPreferences: {
         preload: environment.preloadPath,
         scrollBounce: true,
@@ -940,6 +994,7 @@ export const make = Effect.gen(function* () {
       const popoutMinSize = isPreviewPopout
         ? PREVIEW_POPOUT_MIN_SIZE
         : DesktopAppSettings.MIN_MAIN_WINDOW_SIZE;
+      const popoutMaterial = isPreviewPopout ? DEFAULT_WINDOW_MATERIAL : activeWindowMaterial;
       return {
         action: "allow",
         overrideBrowserWindowOptions: {
@@ -949,10 +1004,10 @@ export const make = Effect.gen(function* () {
           minHeight: popoutMinSize.height,
           ...(isPreviewPopout ? { alwaysOnTop: true } : {}),
           autoHideMenuBar: true,
-          backgroundColor: window.getBackgroundColor(),
+          ...getWindowBackgroundOptions(shouldUseDarkColors, popoutMaterial),
           ...iconOption,
           // Both pop-outs draw their own header, like the main window.
-          ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
+          ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform, popoutMaterial),
         },
       };
     });
@@ -1018,6 +1073,14 @@ export const make = Effect.gen(function* () {
     });
     window.webContents.on("did-create-window", (popout, { frameName }) => {
       threadPopouts.set(frameName, popout);
+      if (
+        !frameName.startsWith(PREVIEW_POPOUT_FRAME_PREFIX) &&
+        activeWindowMaterial !== "none" &&
+        environment.platform === "win32"
+      ) {
+        popout.setBackgroundMaterial(activeWindowMaterial);
+        popout.setBackgroundColor(TRANSPARENT_WINDOW_BACKGROUND);
+      }
       // The app runs in this window's page. A covered or minimized page stops its frames,
       // timers and resize observers, which would freeze every pop-out it draws.
       holdBackgroundThrottlingOff(window.webContents, "thread-popouts", true);
@@ -1675,14 +1738,64 @@ export const make = Effect.gen(function* () {
     }),
     syncAppearance: Effect.gen(function* () {
       shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
+      const main = yield* electronWindow.main;
       yield* electronWindow.syncAllAppearance((window, { titleBarOverlay }) =>
-        syncWindowAppearance(window, titleBarOverlay, shouldUseDarkColors, environment.platform),
+        syncWindowAppearance(
+          window,
+          titleBarOverlay,
+          shouldUseDarkColors,
+          environment.platform,
+          Option.isSome(main) && window === main.value
+            ? activeWindowMaterial
+            : DEFAULT_WINDOW_MATERIAL,
+        ),
       );
       // Chromium makes a pop-out's window, so ElectronWindow does not know it has an overlay.
-      for (const popout of threadPopouts.values()) {
-        yield* syncWindowAppearance(popout, true, shouldUseDarkColors, environment.platform);
+      for (const [frameName, popout] of threadPopouts) {
+        const popoutMaterial = frameName.startsWith(PREVIEW_POPOUT_FRAME_PREFIX)
+          ? DEFAULT_WINDOW_MATERIAL
+          : activeWindowMaterial;
+        yield* syncWindowAppearance(
+          popout,
+          true,
+          shouldUseDarkColors,
+          environment.platform,
+          popoutMaterial,
+        );
       }
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
+    setWindowMaterial: Effect.fn("desktop.window.setWindowMaterial")(function* (material) {
+      const nextMaterial = resolveEffectiveWindowMaterial(material, supportsWindowMaterial);
+      if (nextMaterial === activeWindowMaterial) {
+        return;
+      }
+      activeWindowMaterial = nextMaterial;
+      shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
+      const main = yield* electronWindow.main;
+      if (Option.isSome(main)) {
+        yield* syncWindowAppearance(
+          main.value,
+          true,
+          shouldUseDarkColors,
+          environment.platform,
+          activeWindowMaterial,
+          true,
+        );
+      }
+      for (const [frameName, popout] of threadPopouts) {
+        if (frameName.startsWith(PREVIEW_POPOUT_FRAME_PREFIX)) {
+          continue;
+        }
+        yield* syncWindowAppearance(
+          popout,
+          true,
+          shouldUseDarkColors,
+          environment.platform,
+          activeWindowMaterial,
+          true,
+        );
+      }
+    }),
   });
 });
 

@@ -13430,5 +13430,14 @@
   "bb1270b2126e33f3": ["Auf ", ["count"], " Umgebungen"],
   "7411bdeb7cecff5d": ["Alle anderen Clients auf ", ["environment"], " abmelden?"],
   "a3ba97233cdeb61c": ["Alle anderen Clients auf ", ["count"], " Umgebungen abmelden?"],
-  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."]
+  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."],
+  "affe358e41616033": "Aus",
+  "dc0b7d41959f075a": "Mica",
+  "a1c454edee792a27": "Mica Alt",
+  "95776abed1b4d6a1": "Acrylic",
+  "38c1ee59d31e0023": "Durchscheinenden Windows-11-Hintergrund hinter Seitenleiste und Arbeitsbereich verwenden.",
+  "8d4f19ad37887701": "Fenstermaterial auf Standard zurücksetzen",
+  "9f9730097e6e96e4": "Fenstermaterial",
+  "b2c5d6675b8acece": "Aus (Standard)",
+  "2474b34f127668ff": "mica acrylic tabbed durchscheinend transparent glas hintergrund fenster windows"
 }

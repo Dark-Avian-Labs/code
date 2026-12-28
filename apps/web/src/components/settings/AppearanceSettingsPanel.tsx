@@ -8,6 +8,7 @@ import {
   type HtmlPreviewWidth,
   type EffortDisplay,
   type EnvironmentIdentificationMode,
+  type WindowMaterial,
   MAX_APPEARANCE_CONTRAST,
   MAX_GLASS_OPACITY,
   MAX_PANEL_ANIMATION_DURATION_MS,
@@ -20,6 +21,7 @@ import {
   type SidebarStageBackdropVariant,
   useEnvironmentStageLabel,
 } from "../SidebarStageBackdrop";
+import { isElectron } from "../../env";
 import { useCustomThemes } from "../../hooks/useCustomThemes";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { useTheme } from "../../hooks/useTheme";
@@ -93,6 +95,13 @@ const EFFORT_DISPLAY_LABELS: Record<EffortDisplay, string | Msg> = {
   bars: msg({ context: "show effort as bars" })`Bars`,
 };
 
+const WINDOW_MATERIAL_LABELS: Record<WindowMaterial, string | Msg> = {
+  none: msg({ context: "window material" })`Off`,
+  mica: msg({ context: "Windows 11 Mica material" })`Mica`,
+  tabbed: msg({ context: "Windows 11 Mica Alt material" })`Mica Alt`,
+  acrylic: msg({ context: "Windows 11 Acrylic material" })`Acrylic`,
+};
+
 export function AppearanceSettingsPanel() {
   const searchableSetting = useSearchableSetting();
   const {
@@ -111,6 +120,8 @@ export function AppearanceSettingsPanel() {
   const [isImportThemeOpen, setIsImportThemeOpen] = useState(false);
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
+  const supportsWindowMaterial =
+    isElectron && window.desktopBridge?.supportsWindowMaterial?.() === true;
   const environmentStageLabel = useEnvironmentStageLabel();
   const environmentStageVariant = resolveSidebarStageBackdropVariant(environmentStageLabel);
   const environmentIdentificationOptionList =
@@ -269,6 +280,54 @@ export function AppearanceSettingsPanel() {
             </div>
           }
         />
+
+        {supportsWindowMaterial ? (
+          <SettingsRow
+            {...searchableSetting("window-material")}
+            description={gt`Use a Windows 11 translucent backdrop behind the sidebar and workspace.`}
+            resetAction={
+              settings.windowMaterial !== DEFAULT_UNIFIED_SETTINGS.windowMaterial ? (
+                <SettingResetButton
+                  ariaLabel={gt`Reset window material to default`}
+                  onClick={() =>
+                    updateSettings({ windowMaterial: DEFAULT_UNIFIED_SETTINGS.windowMaterial })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <div className="w-full sm:w-40">
+                <Select
+                  value={settings.windowMaterial}
+                  onValueChange={(value) => {
+                    if (
+                      value === "none" ||
+                      value === "mica" ||
+                      value === "tabbed" ||
+                      value === "acrylic"
+                    ) {
+                      updateSettings({ windowMaterial: value });
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    size="sm"
+                    className="w-full min-w-0"
+                    aria-label={gt`Window material`}
+                  >
+                    <SelectValue>{m(WINDOW_MATERIAL_LABELS[settings.windowMaterial])}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup align="end" alignItemWithTrigger={false}>
+                    <SelectItem value="none">{gt`Off (default)`}</SelectItem>
+                    <SelectItem value="mica">{m(WINDOW_MATERIAL_LABELS.mica)}</SelectItem>
+                    <SelectItem value="tabbed">{m(WINDOW_MATERIAL_LABELS.tabbed)}</SelectItem>
+                    <SelectItem value="acrylic">{m(WINDOW_MATERIAL_LABELS.acrylic)}</SelectItem>
+                  </SelectPopup>
+                </Select>
+              </div>
+            }
+          />
+        ) : null}
 
         <SettingsRow
           {...searchableSetting("shared-panel-width")}

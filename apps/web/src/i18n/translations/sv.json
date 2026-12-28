@@ -12927,5 +12927,14 @@
   "bb1270b2126e33f3": ["På ", ["count"], " miljöer"],
   "7411bdeb7cecff5d": ["Logga ut alla andra klienter på ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Logga ut alla andra klienter på ", ["count"], " miljöer?"],
-  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."]
+  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."],
+  "affe358e41616033": "Av",
+  "dc0b7d41959f075a": "Mica",
+  "a1c454edee792a27": "Mica Alt",
+  "95776abed1b4d6a1": "Acrylic",
+  "38c1ee59d31e0023": "Använd en genomskinlig Windows 11-bakgrund bakom sidopanelen och arbetsytan.",
+  "8d4f19ad37887701": "Återställ fönstermaterial till standard",
+  "9f9730097e6e96e4": "Fönstermaterial",
+  "b2c5d6675b8acece": "Av (standard)",
+  "2474b34f127668ff": "mica acrylic tabbed genomskinlig transparent glas bakgrund windows"
 }

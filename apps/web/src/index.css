@@ -2047,6 +2047,66 @@ body {
   background-size: var(--surface-grain-size);
 }
 
+/* Native Windows 11 DWM backdrop materials (Mica, Mica Alt, Acrylic).
+   Keep --background and --sidebar opaque so contrast mixing, dialogs, popovers,
+   cards, composer, browser preview, and terminal stay legible; paint one
+   translucent tint per outer shell region so nested layers do not compound. */
+html[data-window-material] {
+  --window-material-sidebar-tint: 14%;
+  --window-material-canvas-tint: 44%;
+
+  @variant dark {
+    --window-material-sidebar-tint: 20%;
+    --window-material-canvas-tint: 48%;
+  }
+}
+
+html[data-window-material="acrylic"] {
+  --window-material-sidebar-tint: 30%;
+  --window-material-canvas-tint: 58%;
+
+  @variant dark {
+    --window-material-sidebar-tint: 34%;
+    --window-material-canvas-tint: 60%;
+  }
+}
+
+html[data-window-material],
+html[data-window-material] body {
+  background-color: transparent;
+  background-image: none;
+}
+
+html[data-window-material] [data-app-sidebar] [data-slot="sidebar-inner"] {
+  background-color: color-mix(
+    in srgb,
+    var(--sidebar) var(--window-material-sidebar-tint),
+    transparent
+  );
+  background-image: none;
+}
+
+html[data-window-material] [data-app-sidebar] .sidebar-stage-backdrop::after {
+  display: none;
+}
+
+html[data-window-material] main[data-slot="sidebar-inset"],
+html[data-window-material] [data-thread-popout-root] {
+  background-color: color-mix(
+    in srgb,
+    var(--background) var(--window-material-canvas-tint),
+    transparent
+  );
+  background-image: none;
+}
+
+html[data-window-material]:not([data-window-material="none"]) [data-chat-workspace],
+html[data-window-material]:not([data-window-material="none"]) [data-chat-header],
+html[data-window-material]:not([data-window-material="none"]) [data-workspace-area="conversation"],
+html[data-window-material]:not([data-window-material="none"]) [data-window-material-transparent] {
+  background-color: transparent;
+}
+
 pre,
 code {
   font-family: var(--font-mono);

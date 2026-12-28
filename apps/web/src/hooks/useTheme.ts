@@ -284,6 +284,19 @@ function resolveBrowserChromeSurface(): HTMLElement {
 
 export function syncBrowserChromeTheme() {
   if (typeof document === "undefined" || typeof getComputedStyle === "undefined") return;
+  const hasWindowMaterial = Boolean(document.documentElement.dataset.windowMaterial);
+  if (hasWindowMaterial) {
+    document.documentElement.style.backgroundColor = "transparent";
+    document.body.style.backgroundColor = "transparent";
+  } else {
+    // Clear inline transparency before probing CSS so turning windowMaterial off restores the stylesheet color.
+    if (document.documentElement.style.backgroundColor === "transparent") {
+      document.documentElement.style.backgroundColor = "";
+    }
+    if (document.body.style.backgroundColor === "transparent") {
+      document.body.style.backgroundColor = "";
+    }
+  }
   const rootStyles = getComputedStyle(document.documentElement);
   const themeChromeColor = document.documentElement.dataset.themeId
     ? normalizeThemeColor(rootStyles.getPropertyValue("--app-chrome-background"))
@@ -295,8 +308,10 @@ export function syncBrowserChromeTheme() {
   const backgroundColor = themeChromeColor ?? surfaceColor ?? fallbackColor;
   if (!backgroundColor) return;
 
-  document.documentElement.style.backgroundColor = backgroundColor;
-  document.body.style.backgroundColor = backgroundColor;
+  if (!hasWindowMaterial) {
+    document.documentElement.style.backgroundColor = backgroundColor;
+    document.body.style.backgroundColor = backgroundColor;
+  }
   const themeColorMetas = document.querySelectorAll<HTMLMetaElement>(
     `meta[name="${THEME_COLOR_META_NAME}"]`,
   );
