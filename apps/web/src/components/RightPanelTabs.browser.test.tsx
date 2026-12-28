@@ -19,21 +19,60 @@ vi.mock(import("../localApi"), async (original) => ({
   readLocalApi: () => ({ contextMenu: { show: showContextMenu } }) as never,
 }));
 
-const SIDE_CHAT_TITLE = "مراجعة صفحة الإعدادات قبل إطلاق النسخة الجديدة (v2)";
+const { SIDE_CHAT_TITLE, SUBAGENT_TITLE, mockedShells } = vi.hoisted(() => ({
+  SIDE_CHAT_TITLE: "مراجعة صفحة الإعدادات قبل إطلاق النسخة الجديدة (v2)",
+  SUBAGENT_TITLE: "Check trail times",
+  mockedShells: new Map<string, Record<string, unknown>>(),
+}));
 vi.mock(import("../state/threads"), async (original) => {
   const { Atom: EffectAtom } = await import("effect/reactivity");
-  const sideChatShellAtom = EffectAtom.make(() => ({
+  const sideChatShell = {
     title: SIDE_CHAT_TITLE,
-    lineage: { sideChat: true },
+    lineage: { sideChat: true, parentThreadId: "parent-1" },
+    latestUserMessageAt: "2026-01-01T00:00:00.000Z",
     runtime: null,
-  }));
+    modelSelection: { instanceId: "claudeAgent" },
+    source: { id: "side-chat-1", lineage: { sideChat: true, parentThreadId: "parent-1" } },
+  };
+  const subagentShell = {
+    title: SUBAGENT_TITLE,
+    lineage: { sideChat: false, parentThreadId: "parent-1" },
+    latestUserMessageAt: "2026-01-01T00:00:00.000Z",
+    runtime: null,
+    modelSelection: { instanceId: "claudeAgent" },
+    source: { id: "subagent-1", lineage: { sideChat: false, parentThreadId: "parent-1" } },
+  };
+  mockedShells.set("side-chat-1", sideChatShell);
+  mockedShells.set("subagent-1", subagentShell);
+  const sideChatShellAtom = EffectAtom.make(() => sideChatShell);
+  const subagentShellAtom = EffectAtom.make(() => subagentShell);
   const emptyShellAtom = EffectAtom.make(null);
   return {
     ...(await original()),
     environmentThreadShells: {
       quietThreadShellAtom: (ref: { readonly threadId: string }) =>
-        ref.threadId === "side-chat-1" ? sideChatShellAtom : emptyShellAtom,
+        ref.threadId === "side-chat-1"
+          ? sideChatShellAtom
+          : ref.threadId === "subagent-1"
+            ? subagentShellAtom
+            : emptyShellAtom,
     } as never,
+  };
+});
+vi.mock(import("../state/entities"), async (original) => ({
+  ...(await original()),
+  readThreadShell: ((ref: { readonly threadId: string }) =>
+    mockedShells.get(ref.threadId) ?? null) as never,
+  readThreadSubagent: (() => null) as never,
+}));
+vi.mock(import("../state/server"), async (original) => {
+  const { Atom: EffectAtom } = await import("effect/reactivity");
+  const providersAtom = EffectAtom.make(() => [
+    { instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude" },
+  ]);
+  return {
+    ...(await original()),
+    providersIgnoringCheckedAtAtom: (() => providersAtom) as never,
   };
 });
 
@@ -268,6 +307,74 @@ describe("side chat tab", () => {
     await expect.element(tooltipTitle).toBeVisible();
     expect(tooltipTitle.element().closest("button")).toBeNull();
     expect(tooltipTitle.element().getAttribute("dir")).toBe("rtl");
+  });
+
+  it("shows Add to chat and Delete side chat in the side chat tab menu", async () => {
+    showContextMenu.mockReset();
+    showContextMenu.mockResolvedValueOnce(null);
+    const sideChat: RightPanelSurface = {
+      id: "thread:side-chat-1",
+      kind: "thread",
+      threadId: ThreadId.make("side-chat-1"),
+    };
+    await using screen = await render(
+      panel(sideChat, [sideChat, DIFF_SURFACE], {
+        panelThreadRef: {
+          environmentId: EnvironmentId.make("environment-local"),
+          threadId: ThreadId.make("parent-1"),
+        },
+        onOpenInMainView: vi.fn(),
+      }),
+    );
+
+    const tab = screen.getByRole("button", { name: SIDE_CHAT_TITLE }).element();
+    expect(tab.closest('[class*="max-w-60"]')).not.toBeNull();
+    await act(async () => {
+      tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => {
+      expect(showContextMenu).toHaveBeenCalledTimes(1);
+    });
+    const items = showContextMenu.mock.calls[0]?.[0] as Array<{ id: string; label: string }>;
+    expect(items.map((item) => item.id)).toContain("add-to-chat");
+    expect(items.map((item) => item.id)).toContain("delete-side-chat");
+    expect(items.map((item) => item.id)).toContain("open-in-main-view");
+  });
+
+  it("renders the provider logo and Show all subagents menu item for a subagent tab", async () => {
+    showContextMenu.mockReset();
+    const onAddSubagents = vi.fn();
+    showContextMenu.mockResolvedValueOnce("all-subagents");
+    const subagent: RightPanelSurface = {
+      id: "thread:subagent-1",
+      kind: "thread",
+      threadId: ThreadId.make("subagent-1"),
+    };
+    await using screen = await render(
+      panel(subagent, [subagent, DIFF_SURFACE], {
+        panelThreadRef: {
+          environmentId: EnvironmentId.make("environment-local"),
+          threadId: ThreadId.make("parent-1"),
+        },
+        subagentsAvailable: true,
+        onAddSubagents,
+        onOpenInMainView: vi.fn(),
+      }),
+    );
+
+    const tab = screen.getByRole("button", { name: SUBAGENT_TITLE }).element();
+    const tabContainer = tab.closest('[class*="max-w-60"]');
+    expect(tabContainer).not.toBeNull();
+    expect(tabContainer?.querySelector("svg")).not.toBeNull();
+    await act(async () => {
+      tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => {
+      expect(onAddSubagents).toHaveBeenCalledTimes(1);
+    });
+    const items = showContextMenu.mock.calls[0]?.[0] as Array<{ id: string; label: string }>;
+    expect(items.map((item) => item.id)).toContain("all-subagents");
+    expect(items.map((item) => item.id)).toContain("open-in-main-view");
   });
 });
 

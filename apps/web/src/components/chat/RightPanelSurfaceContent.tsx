@@ -104,10 +104,6 @@ interface RightPanelSurfaceContentProps {
   readonly issuesSupported: boolean;
   readonly files: RightPanelFileProps;
   readonly sideChatParentPanel: SideChatParentPanel;
-  readonly onBackToSubagents?: (() => void) | undefined;
-  readonly onOpenInMainView?:
-    | ((surface: Extract<RightPanelSurface, { kind: "thread" | "linked-thread" }>) => void)
-    | undefined;
 }
 
 type FilePanelSurface = Extract<RightPanelSurface, { kind: "files" | "file" }>;
@@ -249,7 +245,7 @@ function FilePanel(
 }
 
 function SelectedSurface(props: RightPanelSurfaceContentProps) {
-  const { surface, threadRef, visible, onCloseSurface } = props;
+  const { surface, threadRef, visible } = props;
   const gt = useGT();
   if (surface === null) return null;
   switch (surface.kind) {
@@ -417,11 +413,6 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
           parentRef={threadRef}
           surface={surface}
           parentPanel={props.sideChatParentPanel}
-          onClose={() => onCloseSurface(surface)}
-          onBackToSubagents={props.onBackToSubagents}
-          onOpenInMainView={
-            props.onOpenInMainView ? () => props.onOpenInMainView?.(surface) : undefined
-          }
         />
       );
     case "linked-thread":
@@ -431,11 +422,6 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
           panelRef={threadRef}
           surface={surface}
           visible={visible && props.activeSurfaceId === surface.id}
-          onBackToSubagents={props.onBackToSubagents}
-          onOpenInMainView={
-            props.onOpenInMainView ? () => props.onOpenInMainView?.(surface) : undefined
-          }
-          onClose={() => onCloseSurface(surface)}
         />
       );
     case "device":

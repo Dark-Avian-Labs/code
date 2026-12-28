@@ -281,9 +281,7 @@ const VALID_SUBAGENT_STATUSES = new Set<string>([
   "interrupted",
 ]);
 
-export function normalizeSubagentStatus(
-  status: string | null | undefined,
-): OrchestrationV2TurnItemStatus {
+function normalizeSubagentStatus(status: string | null | undefined): OrchestrationV2TurnItemStatus {
   if (status === "preparing" || status === "starting" || status === "queued") return "pending";
   if (status === "in_progress") return "running";
   if (status === "blocked") return "waiting";
@@ -351,7 +349,7 @@ export function resolveShellReconciledSubagentTiming(
   };
 }
 
-export function reconcileProjectedSubagentWithShell(
+function reconcileProjectedSubagentWithShell(
   subagent: Subagent,
   childShell: SubagentShellTimingSource | null,
 ): Subagent {

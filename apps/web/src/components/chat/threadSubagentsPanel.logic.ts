@@ -1,4 +1,3 @@
-import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 import type { RuntimeSubagent } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   isSubagentShellActive,
@@ -7,11 +6,9 @@ import {
   type OverviewSubagentStopTarget,
   type SubagentShellTimingSource,
 } from "@t3tools/client-runtime/state/thread-subagents";
-import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import type { NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
-  type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
@@ -29,31 +26,6 @@ export function toSubagentElapsedInput(input: {
     status: input.status,
     startedAt: input.startedAt ? DateTime.formatIso(input.startedAt) : null,
     completedAt: input.completedAt ? DateTime.formatIso(input.completedAt) : null,
-  };
-}
-
-export function projectionToTimingSource(
-  projection: Pick<ThreadStructure, "runs"> | null | undefined,
-): SubagentShellTimingSource | null {
-  if (projection == null) return null;
-  const liveRun = resolveActiveThreadRun(projection);
-  const latestRun = projection.runs.reduce<OrchestrationV2Run | null>(
-    (best, run) => (best === null || run.ordinal >= best.ordinal ? run : best),
-    null,
-  );
-  return {
-    status: liveRun?.status ?? latestRun?.status ?? "idle",
-    activityRunStatus: liveRun?.status ?? null,
-    activityRunStartedAt: liveRun?.startedAt ?? null,
-    latestRunRequestedAt: latestRun?.requestedAt ?? null,
-    latestRunStartedAt: latestRun?.startedAt ?? null,
-    latestRunCompletedAt: latestRun?.completedAt ?? null,
-    updatedAt:
-      liveRun?.startedAt ??
-      latestRun?.completedAt ??
-      latestRun?.startedAt ??
-      latestRun?.requestedAt ??
-      null,
   };
 }
 
