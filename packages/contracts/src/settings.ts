@@ -1537,6 +1537,68 @@ const UsageHistoryRetentionDays = Schema.Union([
   Schema.Literal("unlimited"),
 ]);
 
+const DISCORD_WEBHOOK_HOSTS = new Set([
+  "discord.com",
+  "ptb.discord.com",
+  "canary.discord.com",
+  "discordapp.com",
+]);
+const DISCORD_WEBHOOK_PATH_PATTERN = /^\/api(?:\/v\d+)?\/webhooks\/\d+\/[A-Za-z0-9._-]+\/?$/;
+const DISCORD_THREAD_ID_PATTERN = /^\d+$/;
+
+export function parseDiscordWebhookUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || !URL.canParse(trimmed)) return null;
+  const parsed = new URL(trimmed);
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.port !== "" ||
+    parsed.hash !== "" ||
+    !DISCORD_WEBHOOK_HOSTS.has(parsed.hostname.toLowerCase()) ||
+    !DISCORD_WEBHOOK_PATH_PATTERN.test(parsed.pathname)
+  ) {
+    return null;
+  }
+  for (const [key, value] of parsed.searchParams) {
+    if (key === "thread_id") {
+      if (!DISCORD_THREAD_ID_PATTERN.test(value)) return null;
+    } else if (key === "wait") {
+      if (value !== "true" && value !== "false") return null;
+    } else {
+      return null;
+    }
+  }
+  return parsed.href;
+}
+
+export function isValidDiscordWebhookUrl(raw: string): boolean {
+  return parseDiscordWebhookUrl(raw) !== null;
+}
+
+const DISCORD_NOTIFICATION_DELAY_MINUTES_MIN = 0;
+const DISCORD_NOTIFICATION_DELAY_MINUTES_MAX = 60;
+const DEFAULT_DISCORD_NOTIFICATION_DELAY_MINUTES = 5;
+export const DiscordNotificationDelayMinutes = Schema.Int.check(
+  Schema.isBetween({
+    minimum: DISCORD_NOTIFICATION_DELAY_MINUTES_MIN,
+    maximum: DISCORD_NOTIFICATION_DELAY_MINUTES_MAX,
+  }),
+);
+export type DiscordNotificationDelayMinutes = typeof DiscordNotificationDelayMinutes.Type;
+
+export const DiscordNotificationSettings = Schema.Struct({
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  webhookUrl: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed("")), secretSetting),
+  delayMinutes: DiscordNotificationDelayMinutes.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_DISCORD_NOTIFICATION_DELAY_MINUTES)),
+  ),
+  onlyWhenNeeded: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  suppressWhenActive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+});
+export type DiscordNotificationSettings = typeof DiscordNotificationSettings.Type;
+
 const CloudSpeechCredential = SettingsSecretValue.pipe(
   Schema.withDecodingDefault(Effect.succeed("")),
 );
@@ -1609,6 +1671,9 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(
       Effect.succeed({ openai: "", xai: "", openrouter: "", elevenlabs: "" }),
     ),
+  ),
+  discordNotifications: DiscordNotificationSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(DiscordNotificationSettings)({}))),
   ),
   speechModelId: Schema.String.pipe(
     Schema.withDecodingDefault(Effect.succeed("handy-computer/parakeet-unified-en-0.6b-gguf")),
@@ -1887,6 +1952,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "storageCleanup",
   "agentFeedback",
   "cloudSpeechCredentials",
+  "discordNotifications",
   "observability",
   "sourceControlWritingStyle",
 ]);
@@ -2423,6 +2489,15 @@ export const ServerSettingsPatch = Schema.Struct({
       xai: Schema.optionalKey(SettingsSecretValue),
       openrouter: Schema.optionalKey(SettingsSecretValue),
       elevenlabs: Schema.optionalKey(SettingsSecretValue),
+    }),
+  ),
+  discordNotifications: Schema.optionalKey(
+    Schema.Struct({
+      enabled: Schema.optionalKey(Schema.Boolean),
+      webhookUrl: Schema.optionalKey(TrimmedString),
+      delayMinutes: Schema.optionalKey(DiscordNotificationDelayMinutes),
+      onlyWhenNeeded: Schema.optionalKey(Schema.Boolean),
+      suppressWhenActive: Schema.optionalKey(Schema.Boolean),
     }),
   ),
   speechModelId: Schema.optionalKey(Schema.String),

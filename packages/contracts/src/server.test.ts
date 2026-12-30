@@ -36,6 +36,8 @@ import {
   decodeSparseServerSettings,
   diffServerSettingsWire,
   encodeSparseServerSettings,
+  isValidDiscordWebhookUrl,
+  parseDiscordWebhookUrl,
 } from "./settings.ts";
 import { type UsageLimitSourceSnapshot, UsageLimitSourceSnapshots } from "./providerUsageLimits.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
@@ -627,6 +629,39 @@ describe("model capability profiles", () => {
   });
 });
 
+describe("parseDiscordWebhookUrl", () => {
+  it("accepts Discord webhook URLs with optional thread_id and wait query params", () => {
+    expect(parseDiscordWebhookUrl("https://discord.com/api/webhooks/123456/abc_DEF-123")).toBe(
+      "https://discord.com/api/webhooks/123456/abc_DEF-123",
+    );
+    expect(
+      parseDiscordWebhookUrl(
+        "  https://canary.discord.com/api/v10/webhooks/123456/token.val?thread_id=987&wait=true  ",
+      ),
+    ).toBe("https://canary.discord.com/api/v10/webhooks/123456/token.val?thread_id=987&wait=true");
+    expect(isValidDiscordWebhookUrl("https://ptb.discord.com/api/webhooks/123/tok")).toBe(true);
+    expect(isValidDiscordWebhookUrl("https://discordapp.com/api/webhooks/123/tok/")).toBe(true);
+  });
+
+  it("rejects non-Discord, non-HTTPS, credentialed, ported, hashed, or unexpected query URLs", () => {
+    for (const invalid of [
+      "",
+      "not-a-url",
+      "http://discord.com/api/webhooks/123/tok",
+      "https://example.com/api/webhooks/123/tok",
+      "https://discord.com:8443/api/webhooks/123/tok",
+      "https://user:pass@discord.com/api/webhooks/123/tok",
+      "https://discord.com/api/webhooks/123/tok#frag",
+      "https://discord.com/api/webhooks/notanid/tok",
+      "https://discord.com/api/webhooks/123/tok?thread_id=abc",
+      "https://discord.com/api/webhooks/123/tok?wait=maybe",
+      "https://discord.com/api/webhooks/123/tok?extra=1",
+    ]) {
+      expect(isValidDiscordWebhookUrl(invalid)).toBe(false);
+    }
+  });
+});
+
 describe("SERVER_SETTINGS_DEFAULTS_DIGEST", () => {
   it("computes a key-order-independent hex digest that changes when defaults change", () => {
     expect(SERVER_SETTINGS_DEFAULTS_DIGEST).toMatch(/^[0-9a-f]{16}$/);
@@ -644,6 +679,7 @@ describe("SERVER_SETTINGS_DEFAULTS_DIGEST", () => {
       nested: [
         "agentFeedback",
         "cloudSpeechCredentials",
+        "discordNotifications",
         "observability",
         "sourceControlWritingStyle",
         "storageCleanup",
@@ -702,6 +738,12 @@ describe("sparse ServerSettings wire encoding", () => {
         ...DEFAULT_SERVER_SETTINGS.cloudSpeechCredentials,
         openai: "configured",
       },
+      discordNotifications: {
+        ...DEFAULT_SERVER_SETTINGS.discordNotifications,
+        enabled: true,
+        delayMinutes: 10,
+        suppressWhenActive: true,
+      },
       sourceControlWritingStyle: {
         ...DEFAULT_SERVER_SETTINGS.sourceControlWritingStyle,
         mode: "conventional_commits" as const,
@@ -759,6 +801,11 @@ describe("sparse ServerSettings wire encoding", () => {
     expect(sparseCustom.storageCleanup).toEqual({ worktreeOnMerge: true, logsAfterDays: 14 });
     expect(sparseCustom.observability).toEqual({
       otlpTracesUrl: "https://collector.example.test/v1/traces",
+    });
+    expect(sparseCustom.discordNotifications).toEqual({
+      enabled: true,
+      delayMinutes: 10,
+      suppressWhenActive: true,
     });
 
     const roundTripped = decodeSparseServerSettings(JSON.parse(JSON.stringify(sparseCustom)));

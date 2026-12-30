@@ -2856,3 +2856,52 @@ it.effect(
       ),
     ),
 );
+
+it.effect(
+  "stores discordNotifications.webhookUrl in the secret store and redacts it for clients",
+  () =>
+    Effect.gen(function* () {
+      const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const webhookUrl = "https://discord.com/api/webhooks/123456789/super-secret-token";
+
+      const saved = yield* serverSettings.updateSettings({
+        discordNotifications: {
+          enabled: true,
+          webhookUrl,
+          delayMinutes: 10,
+          suppressWhenActive: true,
+        },
+      });
+      assert.equal(saved.discordNotifications.webhookUrl, webhookUrl);
+
+      const onDisk = yield* fs.readFileString(serverConfig.settingsPath);
+      assert.notInclude(onDisk, webhookUrl);
+
+      const redacted = ServerSettingsModule.redactServerSettingsForClient(saved, {
+        secretReferences: true,
+      });
+      assert.equal(redacted.discordNotifications.webhookUrl, SECRET_REDACTED);
+
+      const echoed = yield* serverSettings.updateSettings({
+        discordNotifications: {
+          webhookUrl: redacted.discordNotifications.webhookUrl,
+          onlyWhenNeeded: true,
+        },
+      });
+      assert.equal(echoed.discordNotifications.webhookUrl, webhookUrl);
+      assert.isTrue(echoed.discordNotifications.onlyWhenNeeded);
+
+      const cleared = yield* serverSettings.updateSettings({
+        discordNotifications: { webhookUrl: "" },
+      });
+      assert.equal(cleared.discordNotifications.webhookUrl, "");
+    }).pipe(
+      Effect.provide(
+        layerServerSettingsWithSecrets().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);

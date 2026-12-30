@@ -46,6 +46,13 @@ describe("planMasterSettingsInherit", () => {
         openrouter: "",
         elevenlabs: "",
       },
+      discordNotifications: {
+        enabled: true,
+        webhookUrl: "https://discord.com/api/webhooks/123456/secret-token",
+        delayMinutes: 10,
+        onlyWhenNeeded: true,
+        suppressWhenActive: true,
+      },
       defaultModelSelection: {
         instanceId: ProviderInstanceId.make("codex"),
         model: "gpt-5.4",
@@ -111,6 +118,7 @@ describe("planMasterSettingsInherit", () => {
     expect(plan.patch.worktreesDirectory).toBeUndefined();
     expect(plan.patch.environmentName).toBeUndefined();
     expect(plan.patch.cloudSpeechCredentials).toBeUndefined();
+    expect(plan.patch.discordNotifications).toBeUndefined();
     expect(plan.patch.defaultModelSelection).toBeUndefined();
     expect(plan.patch.mcpServers?.notes?.transport).toMatchObject({
       type: "stdio",

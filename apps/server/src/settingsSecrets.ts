@@ -8,6 +8,7 @@ import {
   ClaudeSettings,
   CloudSpeechCredentials,
   CodexSettings,
+  DiscordNotificationSettings,
   TextGeneratorConfig,
   UsageLimitSourceConfig,
   secretSettingsFields,
@@ -46,6 +47,7 @@ const providerSecretFields = new Map([
 const usageLimitSecretFields = secretSettingsFields(UsageLimitSourceConfig);
 const textGeneratorSecretFields = secretSettingsFields(TextGeneratorConfig);
 const voiceSecretFields = secretSettingsFields(CloudSpeechCredentials);
+const discordNotificationSecretFields = secretSettingsFields(DiscordNotificationSettings);
 const easDeviceHostSecretFields = secretSettingsFields(EasDeviceHostConfig);
 const simlockDeviceHostSecretFields = secretSettingsFields(SimlockDeviceHostConfig);
 const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
@@ -251,6 +253,11 @@ function mapSecretFieldGroups(
       voiceSecretFields,
       (provider) => `voice-cloud-${provider}`,
     ) as ServerSettings["cloudSpeechCredentials"],
+    discordNotifications: mapFields(
+      settings.discordNotifications,
+      discordNotificationSecretFields,
+      (field) => `discord-notifications-${field}`,
+    ) as ServerSettings["discordNotifications"],
     providerInstances,
     sourceControlHosts,
     usageLimitSources,

@@ -924,6 +924,36 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("notification toast popup completion input approval failure")],
   },
   {
+    id: "discord-notifications",
+    title: msg("Discord notifications"),
+    to: "/settings/general",
+    searchTerms: [msg("discord webhook notification alert away unattended completion approval")],
+  },
+  {
+    id: "discord-webhook-url",
+    title: msg("Webhook URL"),
+    to: "/settings/general",
+    searchTerms: [msg("discord webhook url secret test")],
+  },
+  {
+    id: "discord-notification-delay",
+    title: msg("Delay before sending"),
+    to: "/settings/general",
+    searchTerms: [msg("discord webhook delay timeout minutes grace")],
+  },
+  {
+    id: "discord-notifications-only-when-needed",
+    title: msg("Only when a thread needs you"),
+    to: "/settings/general",
+    searchTerms: [msg("discord webhook quiet approval input failure finished")],
+  },
+  {
+    id: "discord-notifications-suppress-when-active",
+    title: msg("Suppress when active in another thread"),
+    to: "/settings/general",
+    searchTerms: [msg("discord webhook active suppress cancel react another thread")],
+  },
+  {
     id: "telemetry",
     title: msg("Telemetry"),
     to: "/settings/general",
