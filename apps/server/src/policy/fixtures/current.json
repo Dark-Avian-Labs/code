@@ -39,6 +39,16 @@
       "locked": true
     },
     "deviceOnboardingCompleted": { "value": false, "locked": true },
+    "discordNotifications": {
+      "value": {
+        "enabled": false,
+        "webhookUrl": "",
+        "delayMinutes": 5,
+        "onlyWhenNeeded": false,
+        "suppressWhenActive": false
+      },
+      "locked": true
+    },
     "disabledAgentMcpServers": { "value": [], "locked": true },
     "disabledSkills": { "value": [], "locked": true },
     "dismissedMcpSignIns": { "value": [], "locked": true },

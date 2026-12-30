@@ -2334,6 +2334,10 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:check-otlp-endpoint",
       tag: WS_METHODS.serverCheckOtlpEndpoint,
     }),
+    testDiscordWebhook: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:test-discord-webhook",
+      tag: WS_METHODS.serverTestDiscordWebhook,
+    }),
     setTelemetryTier: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:set-telemetry-tier",
       tag: WS_METHODS.serverSetTelemetryTier,

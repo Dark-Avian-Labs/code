@@ -253,6 +253,7 @@ export const make = Effect.gen(function* () {
       deleteOldToolCalls: true,
       databaseStorage: true,
       otlpEndpointCheck: true,
+      discordNotifications: true,
       textGeneratorUpdates: true,
       agentMcpServerUpdates: true,
       projectMcpServerEdits: true,

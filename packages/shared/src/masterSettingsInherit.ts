@@ -37,6 +37,7 @@ const SKIP_SETTING_KEYS = new Set<string>([
   "easDeviceHosts",
   "simlockDeviceHosts",
   "cloudSpeechCredentials",
+  "discordNotifications",
   "secretProviders",
   "sourceControlHosts",
   "usageLimitSources",

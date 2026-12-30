@@ -894,6 +894,18 @@ export const OtlpEndpointCheckResult = Schema.Union([
 ]);
 export type OtlpEndpointCheckResult = typeof OtlpEndpointCheckResult.Type;
 
+export const DiscordWebhookTestResult = Schema.Union([
+  Schema.TaggedStruct("Sent", {}),
+  Schema.TaggedStruct("NotConfigured", {}),
+  Schema.TaggedStruct("InvalidUrl", {}),
+  Schema.TaggedStruct("Rejected", {
+    status: Schema.Number,
+    rateLimited: Schema.Boolean,
+  }),
+  Schema.TaggedStruct("Unreachable", { timedOut: Schema.Boolean }),
+]);
+export type DiscordWebhookTestResult = typeof DiscordWebhookTestResult.Type;
+
 /** The client tells the server what it is, so the triage context can name it. */
 export const ServerPrepareTriageInput = Schema.Struct({
   client: AuthClientPresentationMetadata,
