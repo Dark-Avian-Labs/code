@@ -109,6 +109,8 @@
       "ignoreDependencies": ["playwright-core", "electron-builder"],
     },
     "apps/web": {
+      // src/lib/lobeIcons.ts loads the SVG files through Vite’s import.meta.glob.
+      "ignoreDependencies": ["@lobehub/icons-static-svg"],
       // Worktree setup (scripts/setup-worktree.ts) runs this directly, and evidence
       // fixtures run under node.
       "entry": [

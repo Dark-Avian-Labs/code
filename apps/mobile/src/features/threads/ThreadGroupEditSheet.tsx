@@ -22,6 +22,7 @@ import { FitSheet } from "../../components/ui/FitSheet";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { useControlTheme } from "../../components/ui/useControlTheme";
+import { resolveProjectIconGlyph } from "../../lib/projectIcon";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { THREAD_LIST_GROUP_INSETS } from "./thread-list-row-appearance";
 import { editThreadGroup, threadGroupDraft } from "./threadGroupActions";
@@ -54,12 +55,18 @@ export function ThreadGroupTint(props: {
   ) : null;
 }
 
-export function ThreadGroupIcon({ icon, size }: { icon: ProjectIconOverride; size: number }) {
-  return icon.kind === "lucide" ? (
-    <SvgXml xml={groupIconSvg(icon)} width={size} height={size} />
-  ) : (
-    <ProjectIconGlyphView glyph={icon} size={size} />
-  );
+export function ThreadGroupIcon({
+  icon,
+  name,
+  size,
+}: {
+  icon: ProjectIconOverride;
+  name: string;
+  size: number;
+}) {
+  if (icon.kind === "lucide") return <SvgXml xml={groupIconSvg(icon)} width={size} height={size} />;
+  const glyph = resolveProjectIconGlyph(icon, name);
+  return glyph ? <ProjectIconGlyphView glyph={glyph} size={size} /> : null;
 }
 
 export function ThreadGroupEditSheet({ route }: StaticScreenProps<ThreadGroup>) {
@@ -75,6 +82,7 @@ export function ThreadGroupEditSheet({ route }: StaticScreenProps<ThreadGroup>) 
     { value: "emoji", label: gt`Emoji` },
     { value: "monogram", label: gt`Monogram` },
   ] as const;
+  const canEditIcon = draft.mode !== "pack" && draft.mode !== "upload";
   const field = draft.mode === "emoji" ? "emoji" : "letters";
   const inputLabel =
     draft.mode === "lucide" ? gt`Search` : draft.mode === "emoji" ? gt`Emoji` : gt`Letters`;
@@ -112,7 +120,7 @@ export function ThreadGroupEditSheet({ route }: StaticScreenProps<ThreadGroup>) 
       }
     >
       <View className="flex-row items-center gap-3">
-        {next?.icon ? <ThreadGroupIcon icon={next.icon} size={28} /> : null}
+        {next?.icon ? <ThreadGroupIcon icon={next.icon} name={next.name} size={28} /> : null}
         <AppTextInput
           className={`${inputStyle} flex-1`}
           accessibilityLabel={gt`Group name`}
@@ -127,19 +135,21 @@ export function ThreadGroupEditSheet({ route }: StaticScreenProps<ThreadGroup>) 
         selected={draft.mode}
         onSelect={(mode) => setDraft({ ...draft, mode })}
       />
-      <AppTextInput
-        key={draft.mode}
-        className={inputStyle}
-        autoCorrect={false}
-        autoCapitalize="none"
-        accessibilityLabel={inputLabel}
-        placeholder={inputLabel}
-        value={draft.mode === "lucide" ? search : draft[field]}
-        onChangeText={(value) =>
-          draft.mode === "lucide" ? setSearch(value) : setDraft({ ...draft, [field]: value })
-        }
-      />
-      {draft.mode !== "emoji" ? (
+      {canEditIcon && (
+        <AppTextInput
+          key={draft.mode}
+          className={inputStyle}
+          autoCorrect={false}
+          autoCapitalize="none"
+          accessibilityLabel={inputLabel}
+          placeholder={inputLabel}
+          value={draft.mode === "lucide" ? search : draft[field]}
+          onChangeText={(value) =>
+            draft.mode === "lucide" ? setSearch(value) : setDraft({ ...draft, [field]: value })
+          }
+        />
+      )}
+      {canEditIcon && draft.mode !== "emoji" ? (
         <View className="flex-row flex-wrap">
           {ProjectIconColor.literals.map((color) => (
             <Pressable
@@ -186,7 +196,11 @@ export function ThreadGroupEditSheet({ route }: StaticScreenProps<ThreadGroup>) 
               }
               onPress={() => setDraft({ ...draft, iconName: name })}
             >
-              <ThreadGroupIcon icon={{ kind: "lucide", name, color: draft.color }} size={22} />
+              <ThreadGroupIcon
+                icon={{ kind: "lucide", name, color: draft.color }}
+                name={draft.name}
+                size={22}
+              />
             </Pressable>
           ))}
         </View>

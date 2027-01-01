@@ -30,5 +30,18 @@ describe("resolveProjectChipIcon", () => {
         favicon,
       ),
     ).toEqual({ kind: "monogram", text: "LP", color: "emerald" });
+    expect(
+      resolveProjectChipIcon(
+        project("Launch Pad", {
+          kind: "pack",
+          pack: "ph",
+          name: "rocket-duotone",
+          color: "blue",
+          secondary: "#ffffff",
+        }),
+        null,
+        favicon,
+      ),
+    ).toEqual({ kind: "monogram", text: "LP", color: "blue" });
   });
 });
