@@ -44,10 +44,12 @@ describe("ProjectIconPickerDialog", () => {
     await userEvent.keyboard("{Enter}");
 
     await userEvent.click(page.getByRole("button", { name: "Save icon", exact: true }));
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith(
-      { kind: "lucide", name: "rocket", color: nearestIconColor("#12ab34") },
-      "#12ab34",
-    );
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({
+      kind: "lucide",
+      name: "rocket",
+      color: nearestIconColor("#12ab34"),
+      hex: "#12ab34",
+    });
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
@@ -73,7 +75,7 @@ describe("ProjectIconPickerDialog", () => {
     await userEvent.click(page.getByRole("button", { name: "Remove icon", exact: true }));
     await userEvent.click(page.getByRole("button", { name: "Save", exact: true }));
 
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith("Closing night", undefined, undefined);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith("Closing night", undefined);
   });
 
   it("switches to monogram and emoji modes", async () => {
@@ -96,10 +98,90 @@ describe("ProjectIconPickerDialog", () => {
     await expect.element(letters).toHaveValue("da");
 
     await userEvent.click(page.getByRole("button", { name: "Emoji", exact: true }));
+    await userEvent.click(page.getByRole("button", { name: "System", exact: true }));
     const emojiSearch = page.getByRole("searchbox", { name: "Search or paste emoji" });
     await userEvent.fill(emojiSearch, "🚀");
     await userEvent.click(page.getByRole("button", { name: "Save icon", exact: true }));
 
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith({ kind: "emoji", emoji: "🚀" }, undefined);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({ kind: "emoji", emoji: "🚀" });
   });
+});
+
+it("renders local packs and saves independent duotone colors", async () => {
+  const onSelect = vi.fn();
+  await using _screen = await render(
+    <ProjectIconPickerDialog
+      current={{ kind: "lucide", name: "rocket", color: "blue", hex: "#123456" }}
+      colorKey="repo"
+      projectName="Launch"
+      open
+      onOpenChange={vi.fn()}
+      onSelect={onSelect}
+    />,
+  );
+  const click = (name: string) => userEvent.click(page.getByRole("button", { name, exact: true }));
+  for (const [tab, icon] of [
+    ["Brands", "React"],
+    ["Simple Icons", "GitHub"],
+    ["Lobe Icons", "Claude"],
+    ["Emoji", "Rocket"],
+    ["Icons", "Rocket"],
+    ["Phosphor", "Rocket Duotone"],
+  ] as const) {
+    await click(tab);
+    await userEvent.fill(page.getByRole("searchbox"), icon);
+    await click(icon);
+    if (tab !== "Icons")
+      await expect
+        .poll(() => document.querySelector<HTMLImageElement>('[role="dialog"] img')?.naturalWidth)
+        .toBeGreaterThan(0);
+  }
+  await click("Linked colors");
+  await click("Secondary color");
+  await userEvent.fill(page.getByRole("textbox", { name: "Custom hex accent color" }), "#abcd01");
+  await userEvent.keyboard("{Enter}");
+  await click("Swap colors");
+  await click("Save icon");
+  expect(onSelect).toHaveBeenCalledWith(
+    expect.objectContaining({
+      kind: "pack",
+      pack: "ph",
+      name: "rocket-duotone",
+      hex: "#abcd01",
+      secondary: "#123456",
+      opacity: 100,
+    }),
+  );
+});
+
+it("saves uploaded artwork as a bounded PNG", async () => {
+  const onSelect = vi.fn();
+  await using _screen = await render(
+    <ProjectIconPickerDialog
+      current={null}
+      colorKey="repo"
+      projectName="Launch"
+      open
+      onOpenChange={vi.fn()}
+      onSelect={onSelect}
+    />,
+  );
+  await userEvent.click(page.getByRole("button", { name: "Custom", exact: true }));
+  await userEvent.upload(
+    page.getByLabelText("Upload icon"),
+    new File(
+      [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><rect width="40" height="20" fill="red"/></svg>',
+      ],
+      "logo.svg",
+      { type: "image/svg+xml" },
+    ),
+  );
+  await userEvent.click(page.getByRole("button", { name: "Save icon" }));
+  expect(onSelect).toHaveBeenCalledWith(
+    expect.objectContaining({
+      kind: "upload",
+      png: expect.stringMatching(/^data:image\/png;base64,iVBORw0KGgo/),
+    }),
+  );
 });

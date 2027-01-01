@@ -598,17 +598,12 @@ export const ThreadGroup = Schema.Struct({
 });
 export type ThreadGroup = typeof ThreadGroup.Type;
 
-const iconKey = (icon: ProjectIconOverride | undefined) =>
-  icon === undefined
-    ? ""
-    : icon.kind === "emoji"
-      ? `emoji:${icon.emoji}`
-      : `${icon.kind}:${icon.kind === "lucide" ? icon.name : icon.text}:${icon.color}`;
+const sameIcon = Schema.toEquivalence(Schema.UndefinedOr(ProjectIconOverride));
 
 export const sameThreadGroup = (
   a: ThreadGroup | null | undefined,
   b: ThreadGroup | null | undefined,
-) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
+) => a?.id === b?.id && a?.name === b?.name && sameIcon(a?.icon, b?.icon);
 
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,

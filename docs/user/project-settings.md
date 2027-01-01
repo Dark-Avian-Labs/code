@@ -23,6 +23,10 @@ Use the **"Applying settings for …"** selector at the top of Settings (web/des
 ## Project icons and multi-repo projects
 
 - **Icons**: In **Settings → Projects**, set an icon, emoji, monogram, or image (applies across checkouts). Without one, DAL Code generates a two-character monogram (or single CJK character) from the project name.
+- **Two-color icons** — Choose **Icons → Phosphor → Duotone**. Select **Linked colors** to unlock the second picker, swap colors, or adjust the second color’s opacity.
+- **Emoji and brands** — Choose **Emoji → Fluent Emoji** for recolorable high-contrast symbols or **System** for native emoji. Under **Brands**, switch between original and custom colors.
+- **Custom artwork** — Upload a PNG, SVG, or WebP up to 5 MB. DAL Code saves an 80 × 80 PNG with the project.
+- **Sync** — New icon choices and exact colors are saved on the server. To sync an older device-local shade, save the icon again on the device where you chose that shade.
 - **Multiple repositories**: See [Projects with several repositories](./multi-repo-projects.md).
 
 ## Worktree settings

@@ -26,7 +26,22 @@ import { Button } from "../ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { ScrollArea } from "../ui/scroll-area";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { loadPack, PackGlyph, isBrand, type PackIcon } from "../../lib/projectIconPacks";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import type { ProjectIconDraft } from "./ProjectIconPickerDialog";
+
+export function packFromDraft(draft: ProjectIconDraft, name: string): PackIcon {
+  const duotone = draft.pack === "ph" && name.endsWith("-duotone");
+  return {
+    kind: "pack",
+    pack: draft.pack,
+    name,
+    color: draft.color,
+    hex: draft.hex ?? null,
+    ...(isBrand(draft.pack) ? { original: draft.original } : {}),
+    ...(duotone && draft.secondary ? { secondary: draft.secondary, opacity: draft.opacity } : {}),
+  };
+}
 
 const sectionSymbols = [
   LayoutGridIcon,
@@ -38,6 +53,7 @@ const sectionSymbols = [
   EarthIcon,
 ];
 const pageSize = 96;
+const styles = ["regular", "duotone", "fill", "bold", "light", "thin"];
 
 function iconLabel(name: string) {
   return name
@@ -106,9 +122,15 @@ function IconGrid({
                   )}
                   style={chosen && icon ? { color: draft.hex } : undefined}
                 >
-                  {icon
-                    ? createElement(icon, { className: "size-5", strokeWidth: 1.75 })
-                    : option.value}
+                  {draft.mode === "pack" ? (
+                    <span className="size-5">
+                      <PackGlyph icon={packFromDraft(draft, option.value)} />
+                    </span>
+                  ) : icon ? (
+                    createElement(icon, { className: "size-5", strokeWidth: 1.75 })
+                  ) : (
+                    option.value
+                  )}
                 </button>
               }
             />
@@ -160,24 +182,56 @@ export function IconBrowser({
   const [section, setSection] = useState(0);
   const grid = useRef<HTMLDivElement>(null);
   const emoji = draft.mode === "emoji";
+  const collection = draft.mode === "pack" ? use(loadPack(draft.pack)) : null;
+  const phosphor = draft.mode === "pack" && draft.pack === "ph";
+
+  const style = styles.find((s) => draft.packName.endsWith("-" + s)) ?? "regular";
   const query = emoji ? emojiQuery : iconQuery;
-  const selected = hasIcon ? (emoji ? draft.emoji : draft.iconName) : undefined;
+  const selected = hasIcon
+    ? emoji
+      ? draft.emoji
+      : collection
+        ? draft.packName
+        : draft.iconName
+    : undefined;
   const pick = (value: string) =>
-    change(emoji ? { ...draft, emoji: value } : { ...draft, iconName: value });
+    change(
+      collection
+        ? { ...draft, packName: value }
+        : emoji
+          ? { ...draft, emoji: value }
+          : { ...draft, iconName: value },
+    );
   const search = emoji ? gt`Search or paste emoji` : gt`Search icons`;
   const category = PROJECT_ICON_CATEGORIES[section - 1];
   const pasted = emoji ? firstEmoji(query) : null;
   const entries = emoji ? use(loadIconEmoji()) : [];
   const suggestions = PROJECT_EMOJIS.map((item) => ({ value: item.emoji, label: m(item.label) }));
   const names = draft.mode !== "lucide" ? [] : (category?.icons ?? filterProjectIconNames(query));
-  const options: readonly Option[] = emoji
-    ? pasted
-      ? [{ value: pasted, label: pasted }]
-      : searchIconEmoji(entries, query, suggestions)
-    : (savedIcon && !category && !query.trim()
-        ? [savedIcon, ...names.filter((name) => name !== savedIcon)]
-        : names
-      ).map((name) => ({ value: name, label: iconLabel(name) }));
+  const term = query.toLowerCase().replace(/[ \-_]/g, "");
+  const options: readonly Option[] = collection
+    ? Array.from(collection, ([value, glyph]) => ({
+        value,
+        label: glyph.title ?? iconLabel(value),
+      })).filter(({ value, label }) => {
+        if (phosphor && (styles.find((s) => value.endsWith("-" + s)) ?? "regular") !== style)
+          return false;
+        return (
+          !term ||
+          (label + value)
+            .toLowerCase()
+            .replace(/[ \-_]/g, "")
+            .includes(term)
+        );
+      })
+    : emoji
+      ? pasted
+        ? [{ value: pasted, label: pasted }]
+        : searchIconEmoji(entries, query, suggestions)
+      : (savedIcon && !category && !query.trim()
+          ? [savedIcon, ...names.filter((name) => name !== savedIcon)]
+          : names
+        ).map((name) => ({ value: name, label: iconLabel(name) }));
   const setQuery = (value: string) => {
     if (emoji) {
       setEmojiQuery(value);
@@ -192,7 +246,7 @@ export function IconBrowser({
     <>
       <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
         {children}
-        {draft.mode !== "monogram" ? (
+        {draft.mode !== "monogram" && draft.mode !== "upload" ? (
           <div className="min-w-36 flex-1">
             <InputGroup>
               <InputGroupAddon>
@@ -250,9 +304,32 @@ export function IconBrowser({
           </div>
         ) : null}
       </div>
-      {draft.mode !== "monogram" ? (
+      {draft.mode !== "monogram" && draft.mode !== "upload" ? (
         <div className="flex h-60 min-h-32 border-t border-border/60">
-          {!emoji ? (
+          {phosphor ? (
+            <div className="shrink-0 overflow-y-auto border-e border-border/60 p-2">
+              <ToggleGroup
+                orientation="vertical"
+                className="flex-col"
+                aria-label={gt`Icon style`}
+                value={[style]}
+                onValueChange={([next]) => {
+                  if (!next) return;
+                  const base =
+                    style === "regular"
+                      ? draft.packName
+                      : draft.packName.slice(0, -style.length - 1);
+                  change({ ...draft, packName: next === "regular" ? base : base + "-" + next });
+                }}
+              >
+                {styles.map((s) => (
+                  <Toggle key={s} value={s}>
+                    {iconLabel(s)}
+                  </Toggle>
+                ))}
+              </ToggleGroup>
+            </div>
+          ) : !emoji && !collection ? (
             <div className="w-12 shrink-0 overflow-y-auto border-e border-border/60 bg-foreground/2 p-2 sm:w-31">
               {[
                 gt({ context: "all icons" })`All`,
@@ -285,7 +362,7 @@ export function IconBrowser({
           ) : null}
           <div className="min-w-0 flex-1" ref={grid}>
             <IconGrid
-              key={draft.mode + ":" + section + ":" + query}
+              key={draft.mode + draft.pack + style + ":" + section + ":" + query}
               options={options}
               draft={draft}
               selected={selected}

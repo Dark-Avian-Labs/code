@@ -23,7 +23,7 @@ import {
 } from "../../sidebarProjectGrouping";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
 import { refreshProjectFaviconUrl } from "../../state/assets";
-import { projectColorKey, saveIconShade } from "../../iconColorStore";
+import { projectColorKey } from "../../iconColorStore";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -322,18 +322,11 @@ function ProjectDetail({
   const [iconPickerOpen, setIconPickerOpen] = useComposerMenuState(!canEditGroup);
   const [isSavingFavicon, setIsSavingFavicon] = useState(false);
   const savingFaviconRef = useRef(false);
-  const setProjectIcon = async (input: Parameters<typeof updateAllMembers>[0], hex?: string) => {
+  const setProjectIcon = async (input: Parameters<typeof updateAllMembers>[0]) => {
     if (savingFaviconRef.current) return;
     savingFaviconRef.current = true;
     setIsSavingFavicon(true);
-    const result = await updateAllMembers(input, gt`Failed to update project icon`);
-    if (result._tag === "Success") {
-      saveIconShade(
-        group.memberProjects.map(projectColorKey),
-        typeof input === "function" ? null : input.projectIcon,
-        hex,
-      );
-    }
+    await updateAllMembers(input, gt`Failed to update project icon`);
     for (const member of group.memberProjects) {
       const update = typeof input === "function" ? input(member) : input;
       if (update.faviconPath === undefined || update.projectIcon) continue;
@@ -535,13 +528,17 @@ function ProjectDetail({
           <SettingsRow
             title={gt`Project icon`}
             description={
-              projectIcon?.kind === "lucide"
-                ? `${projectIcon.name} · ${projectIcon.color}`
-                : projectIcon?.kind === "monogram"
-                  ? `${projectIcon.text} · ${projectIcon.color}`
-                  : projectIcon?.kind === "emoji"
-                    ? projectIcon.emoji
-                    : (faviconPath ?? gt`Automatic`)
+              projectIcon?.kind === "upload"
+                ? gt`Custom image`
+                : projectIcon?.kind === "pack"
+                  ? projectIcon.name
+                  : projectIcon?.kind === "lucide"
+                    ? `${projectIcon.name} · ${projectIcon.hex ?? projectIcon.color}`
+                    : projectIcon?.kind === "monogram"
+                      ? `${projectIcon.text} · ${projectIcon.hex ?? projectIcon.color}`
+                      : projectIcon?.kind === "emoji"
+                        ? projectIcon.emoji
+                        : (faviconPath ?? gt`Automatic`)
             }
             resetAction={
               group.memberProjects.some((member) => !hasDefaultProjectIcon(member)) ? (
@@ -692,9 +689,7 @@ function ProjectDetail({
             projectName={group.title}
             open
             onOpenChange={setIconPickerOpen}
-            onSelect={(icon, hex) =>
-              void setProjectIcon({ faviconPath: null, projectIcon: icon }, hex)
-            }
+            onSelect={(icon) => void setProjectIcon({ faviconPath: null, projectIcon: icon })}
           />
         </Suspense>
       ) : null}
