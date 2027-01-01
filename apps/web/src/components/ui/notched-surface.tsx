@@ -117,9 +117,14 @@ export function NotchedBackdrop({
         stopResize = observeResize(footer ? [root, footer] : [root], measure);
       }
 
+      const width = root.offsetWidth;
+      const height = root.offsetHeight;
+      // Preserve the last measured shell while hidden (display: none) to avoid a 1-frame flash on re-open.
+      if (width === 0 && height === 0) return;
+
       const geometry = computeNotchedGeometry({
-        width: root.offsetWidth,
-        height: root.offsetHeight,
+        width,
+        height,
         footerHeight: footer ? Math.round(footer.offsetHeight) : 0,
       });
 

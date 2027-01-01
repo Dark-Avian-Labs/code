@@ -104,33 +104,34 @@ describe("notched surface", () => {
     );
 
     await expect.element(page.getByText("Delete 3 invoices?")).toBeVisible();
-    const popup = document.querySelector<HTMLElement>('[data-slot="alert-dialog-popup"]');
-    const backdrop = popup?.querySelector<HTMLElement>('[data-slot="notched-backdrop"]');
-    const mainPath = popup?.querySelector<SVGPathElement>('[data-notched-part="main"]');
-    const iconPath = popup?.querySelector<SVGPathElement>('[data-notched-part="icon"]');
-    const iconSlot = popup?.querySelector<HTMLElement>("[data-notched-icon-slot]");
-    const iconSvg = iconSlot?.querySelector<SVGElement>("svg");
-    const title = popup?.querySelector<HTMLElement>('[data-slot="alert-dialog-title"]');
-    const keepBtn = page.getByRole("button", { name: "Keep them" }).element();
-    const deleteBtn = page.getByRole("button", { name: "Delete" }).element();
+    await vi.waitFor(() => {
+      const popup = document.querySelector<HTMLElement>('[data-slot="alert-dialog-popup"]');
+      const backdrop = popup?.querySelector<HTMLElement>('[data-slot="notched-backdrop"]');
+      const mainPath = popup?.querySelector<SVGPathElement>('[data-notched-part="main"]');
+      const iconPath = popup?.querySelector<SVGPathElement>('[data-notched-part="icon"]');
+      const iconSlot = popup?.querySelector<HTMLElement>("[data-notched-icon-slot]");
+      const iconSvg = iconSlot?.querySelector<SVGElement>("svg");
+      const title = popup?.querySelector<HTMLElement>('[data-slot="alert-dialog-title"]');
+      const keepBtn = page.getByRole("button", { name: "Keep them" }).element();
+      const deleteBtn = page.getByRole("button", { name: "Delete" }).element();
 
-    expect(popup).not.toBeNull();
-    expect(backdrop?.getAttribute("data-tone")).toBe("destructive");
-    expect(mainPath?.getAttribute("d")).toBeTruthy();
-    expect(iconPath?.getAttribute("d")).toBeTruthy();
-    expect(iconSvg).not.toBeNull();
-    expect(title).not.toBeNull();
+      expect(popup).not.toBeNull();
+      expect(backdrop?.getAttribute("data-tone")).toBe("destructive");
+      expect(mainPath?.getAttribute("d")).toBeTruthy();
+      expect(iconPath?.getAttribute("d")).toBeTruthy();
+      expect(iconSvg).not.toBeNull();
+      expect(title).not.toBeNull();
 
-    // Wait one frame for dialog scale animation check via layout rects (normalized by popup rect).
-    const iconSlotRect = iconSlot!.getBoundingClientRect();
-    const iconRect = iconSvg!.getBoundingClientRect();
-    const titleRect = title!.getBoundingClientRect();
-    const keepRect = keepBtn.getBoundingClientRect();
-    const deleteRect = deleteBtn.getBoundingClientRect();
+      const iconSlotRect = iconSlot!.getBoundingClientRect();
+      const iconRect = iconSvg!.getBoundingClientRect();
+      const titleRect = title!.getBoundingClientRect();
+      const keepRect = keepBtn.getBoundingClientRect();
+      const deleteRect = deleteBtn.getBoundingClientRect();
 
-    expect(Math.abs(titleRect.left - iconRect.left)).toBeLessThanOrEqual(2);
-    expect(keepRect.left).toBeGreaterThanOrEqual(iconSlotRect.right);
-    expect(deleteRect.left).toBeGreaterThan(keepRect.left);
+      expect(Math.abs(titleRect.left - iconRect.left)).toBeLessThanOrEqual(2);
+      expect(keepRect.left).toBeGreaterThanOrEqual(iconSlotRect.right);
+      expect(deleteRect.left).toBeGreaterThan(keepRect.left);
+    });
   });
 
   it("renders docked question box with notched SVG, aligned axis, collapse/expand, and dismiss", async () => {
@@ -158,18 +159,20 @@ describe("notched surface", () => {
         isCompacting={false}
         providerStartingLabel={null}
       />,
-      { router: false },
     );
 
     await expect.element(page.getByText("Rollout")).toBeVisible();
-    const surface = document.querySelector<HTMLElement>('[data-slot="notched-surface"]');
-    expect(surface?.querySelector('[data-slot="notched-svg"]')).not.toBeNull();
+    await vi.waitFor(() => {
+      const surface = document.querySelector<HTMLElement>('[data-slot="notched-surface"]');
+      expect(surface?.querySelector('[data-slot="notched-svg"]')).not.toBeNull();
 
-    const iconSvg = surface?.querySelector<SVGElement>("[data-notched-icon-slot] svg");
-    const header = page.getByText("Rollout").element();
-    expect(
-      Math.abs(header.getBoundingClientRect().left - iconSvg!.getBoundingClientRect().left),
-    ).toBeLessThanOrEqual(2);
+      const iconSvg = surface?.querySelector<SVGElement>("[data-notched-icon-slot] svg");
+      const header = page.getByText("Rollout").element();
+      expect(iconSvg).not.toBeNull();
+      expect(
+        Math.abs(header.getBoundingClientRect().left - iconSvg!.getBoundingClientRect().left),
+      ).toBeLessThanOrEqual(2);
+    });
 
     await userEvent.click(page.getByRole("button", { name: "Dismiss question without answering" }));
     expect(onDismiss).toHaveBeenCalledWith(RuntimeRequestId.make("q-notched"));
@@ -215,11 +218,13 @@ describe("notched surface", () => {
     );
 
     await expect.element(page.getByText("Command approval")).toBeVisible();
-    const surface = document.querySelector<HTMLElement>('[data-slot="notched-surface"]');
-    expect(surface?.querySelector('[data-slot="notched-svg"]')).not.toBeNull();
-    expect(
-      surface?.querySelector('[data-slot="notched-backdrop"]')?.getAttribute("data-tone"),
-    ).toBe("warning");
+    await vi.waitFor(() => {
+      const surface = document.querySelector<HTMLElement>('[data-slot="notched-surface"]');
+      expect(surface?.querySelector('[data-slot="notched-svg"]')).not.toBeNull();
+      expect(
+        surface?.querySelector('[data-slot="notched-backdrop"]')?.getAttribute("data-tone"),
+      ).toBe("warning");
+    });
   });
 
   it("preserves secret input across collapse/expand and restores SVG dimensions", async () => {
@@ -262,8 +267,10 @@ describe("notched surface", () => {
     await expect.element(page.getByText("Needed to deploy.")).toBeVisible();
     expect(input!.value).toBe("super-secret-value");
 
-    const svg = document.querySelector<SVGSVGElement>('[data-slot="notched-svg"]');
-    expect(Number(svg?.getAttribute("width"))).toBeGreaterThan(160);
-    expect(Number(svg?.getAttribute("height"))).toBeGreaterThan(80);
+    await vi.waitFor(() => {
+      const svg = document.querySelector<SVGSVGElement>('[data-slot="notched-svg"]');
+      expect(Number(svg?.getAttribute("width"))).toBeGreaterThan(160);
+      expect(Number(svg?.getAttribute("height"))).toBeGreaterThan(80);
+    });
   });
 });
