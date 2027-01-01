@@ -14,10 +14,12 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 export function IconColorPicker({
+  label,
   color,
   hex,
   onChange,
 }: {
+  label?: string;
   color: ProjectIconColor;
   hex: string | undefined;
   onChange: (color: ProjectIconColor, hex?: string) => void;
@@ -31,7 +33,12 @@ export function IconColorPicker({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         render={
-          <Button type="button" size="compact" variant="outline" aria-label={gt`Icon color`} />
+          <Button
+            type="button"
+            size="compact"
+            variant="outline"
+            aria-label={label ?? gt`Icon color`}
+          />
         }
       >
         <span
@@ -41,9 +48,14 @@ export function IconColorPicker({
         <span className="max-sm:sr-only">{hex?.toUpperCase() ?? m(option.label)}</span>
         <ChevronDownIcon aria-hidden className="size-3 text-muted-foreground" />
       </PopoverTrigger>
-      <PopoverPopup padding="compact" align="end" sideOffset={6} aria-label={gt`Icon color`}>
+      <PopoverPopup
+        padding="compact"
+        align="end"
+        sideOffset={6}
+        aria-label={label ?? gt`Icon color`}
+      >
         <div className="w-54 space-y-3 pb-1">
-          <div className="grid grid-cols-9" role="group" aria-label={gt`Icon color`}>
+          <div className="grid grid-cols-9" role="group" aria-label={label ?? gt`Icon color`}>
             {PROJECT_ICON_COLORS.map((item) => (
               <SharedTooltipTrigger
                 key={item.value}
@@ -135,7 +147,7 @@ function CustomShade({
           />
         </div>
         <span className="text-xs text-muted-foreground">
-          <T>On this device</T>
+          <T>Hex color</T>
         </span>
       </div>
     </div>

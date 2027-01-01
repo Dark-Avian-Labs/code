@@ -37,7 +37,6 @@ import {
 } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { toastManager } from "./ui/toast";
-import { saveIconShade } from "../iconColorStore";
 import { ThreadGroupIcon } from "./ProjectFavicon";
 
 // The full Lucide set loads only when a group is edited.
@@ -223,7 +222,7 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () => 
     retryGroups.find((g) => g.name === groupName);
   const matchesSearch = threadGroupSearch(groupName ?? "");
 
-  const apply = async (target: ThreadGroup | null, hex?: string) => {
+  const apply = async (target: ThreadGroup | null) => {
     setBusy(true);
     // A rename or ungroup covers every member, including threads a filter or the archive hides.
     const targets =
@@ -251,7 +250,6 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () => 
     releaseCreated?.();
     release();
     if (failed.length === 0) {
-      if (request.kind !== "add") saveIconShade([request.group.id], target?.icon, hex);
       close();
       return;
     }
@@ -302,11 +300,12 @@ function ThreadGroupDialog({ request, close }: { request: Request; close: () => 
           onOpenChange={(open) => {
             if (!open && !busy) close();
           }}
-          onSelect={(nextName, nextIcon, hex) =>
-            void apply(
-              { id: request.group.id, name: nextName, ...(nextIcon ? { icon: nextIcon } : {}) },
-              hex,
-            )
+          onSelect={(nextName, nextIcon) =>
+            void apply({
+              id: request.group.id,
+              name: nextName,
+              ...(nextIcon ? { icon: nextIcon } : {}),
+            })
           }
         />
       </Suspense>

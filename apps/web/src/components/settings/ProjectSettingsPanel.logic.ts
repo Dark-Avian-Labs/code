@@ -52,6 +52,7 @@ export function hasDefaultProjectIcon(
   return (
     icon?.kind === "lucide" &&
     icon.name === SCRATCH_PROJECT_ICON.name &&
+    !icon.hex &&
     icon.color === SCRATCH_PROJECT_ICON.color
   );
 }

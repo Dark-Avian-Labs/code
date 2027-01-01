@@ -142,7 +142,15 @@ export function editedThreadGroup(draft: Draft): ThreadGroup | null {
   const name = threadGroupName(draft.name);
   if (!name) return null;
   const { id, mode: kind, color, originalIcon } = draft;
+  if (kind === "pack" || kind === "upload")
+    return originalIcon?.kind === kind ? { id, name, icon: originalIcon } : null;
   if (kind === "lucide") {
+    if (
+      originalIcon?.kind === kind &&
+      originalIcon.name === draft.iconName &&
+      originalIcon.color === color
+    )
+      return { id, name, icon: originalIcon };
     return draft.iconName
       ? { id, name, icon: { kind, name: draft.iconName, color } }
       : { id, name };
@@ -156,7 +164,11 @@ export function editedThreadGroup(draft: Draft): ThreadGroup | null {
       : null;
   }
   if (originalIcon?.kind === kind && originalIcon.text === draft.letters)
-    return { id, name, icon: { ...originalIcon, color } };
+    return {
+      id,
+      name,
+      icon: originalIcon.color === color ? originalIcon : { kind, text: originalIcon.text, color },
+    };
   const text = draft.letters.normalize("NFKC").trim().toUpperCase();
   return isMonogram(text) && countProjectMonogramGraphemes(text) <= 2
     ? { id, name, icon: { kind, text, color } }

@@ -14,6 +14,7 @@ import { projectFaviconUrlAtom, refreshProjectFaviconUrl } from "../state/assets
 import { deriveProjectIdentity } from "../projectIdentity";
 import { iconShade, projectColorKey, useIconColors } from "../iconColorStore";
 import { projectIconColorClassName } from "../projectIconColors";
+import { PackGlyph } from "../lib/projectIconPacks";
 import { ProjectMonogram } from "./ProjectMonogram";
 import { observeIntersection } from "~/lib/observeIntersection";
 import { cn } from "~/lib/utils";
@@ -58,6 +59,19 @@ function renderExplicitProjectIcon(
   hex?: string,
   fallback: ReactNode = <DynamicProjectIconFallback />,
 ): ReactNode | null {
+  if (icon?.kind === "pack" || icon?.kind === "upload") {
+    return (
+      <span aria-hidden className={cn("inline-flex size-3.5 shrink-0", className)}>
+        {icon.kind === "pack" ? (
+          <Suspense fallback={fallback}>
+            <PackGlyph icon={icon} />
+          </Suspense>
+        ) : (
+          <img alt="" className="size-full object-contain" src={icon.png} />
+        )}
+      </span>
+    );
+  }
   if (icon?.kind === "monogram") {
     return <ProjectMonogram text={icon.text} color={icon.color} hex={hex} className={className} />;
   }

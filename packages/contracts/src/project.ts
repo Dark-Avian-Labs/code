@@ -108,10 +108,33 @@ export const ProjectMonogramText = TrimmedNonEmptyString.check(
   Schema.isPattern(/^[\p{L}\p{N}][\p{L}\p{N}\p{M}\u200c\u200d]*$/u),
 );
 
+const iconHex = Schema.String.check(Schema.isPattern(/^#[a-fA-F0-9]{6}$/));
+const iconColors = {
+  color: ProjectIconColor,
+  // Null explicitly selects the palette over a legacy device-local shade.
+  hex: Schema.optional(Schema.NullOr(iconHex)),
+};
+const ProjectPackIcon = Schema.Struct({
+  kind: Schema.Literal("pack"),
+  pack: Schema.Literals(["ph", "fluent", "devicon", "simple", "lobe"]),
+  name: Schema.String.check(Schema.isPattern(/^[a-z0-9_-]{1,96}$/)),
+  ...iconColors,
+  original: Schema.optional(Schema.Boolean),
+  secondary: Schema.optional(iconHex),
+  opacity: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 }))),
+});
+const ProjectUploadIcon = Schema.Struct({
+  kind: Schema.Literal("upload"),
+  png: Schema.String.check(
+    Schema.isMaxLength(40000),
+    Schema.isPattern(/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/),
+  ),
+  ...iconColors,
+});
 const ProjectLucideIcon = Schema.Struct({
   kind: Schema.Literal("lucide"),
   name: ProjectLucideIconName,
-  color: ProjectIconColor,
+  ...iconColors,
 });
 const ProjectEmojiIcon = Schema.Struct({
   kind: Schema.Literal("emoji"),
@@ -120,7 +143,7 @@ const ProjectEmojiIcon = Schema.Struct({
 const ProjectMonogramIcon = Schema.Struct({
   kind: Schema.Literal("monogram"),
   text: ProjectMonogramText,
-  color: ProjectIconColor,
+  ...iconColors,
 });
 export const ProjectFaviconPath = NonBlankString.check(
   Schema.isMaxLength(1024),
@@ -130,6 +153,8 @@ export type ProjectFaviconPath = typeof ProjectFaviconPath.Type;
 
 export const ProjectIconOverride = Schema.Union([
   ProjectLucideIcon,
+  ProjectPackIcon,
+  ProjectUploadIcon,
   ProjectEmojiIcon,
   ProjectMonogramIcon,
 ]);
@@ -142,6 +167,8 @@ const ProjectLucideIconWithLegacyMonogram = Schema.Struct({
 });
 const projectIconMembers = [
   ProjectLucideIconWithLegacyMonogram,
+  ProjectPackIcon,
+  ProjectUploadIcon,
   ProjectEmojiIcon,
   ProjectMonogramIcon,
 ] as const;
@@ -151,7 +178,12 @@ const fromLegacyMonogram = (icon: ProjectIconMember): ProjectIconOverride => {
   if (icon.kind !== "lucide") return icon;
   const text = icon.monogramText ?? icon.monogram;
   return text === undefined
-    ? { kind: "lucide", name: icon.name, color: icon.color }
+    ? {
+        kind: "lucide",
+        name: icon.name,
+        color: icon.color,
+        ...(icon.hex !== undefined ? { hex: icon.hex } : {}),
+      }
     : { kind: "monogram", text, color: icon.color };
 };
 

@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 
-import { ProjectFaviconPath, ReceivedProjectIcon } from "./project.ts";
+import { ProjectFaviconPath, StoredProjectIcon, ReceivedProjectIcon } from "./project.ts";
 
 const decodeFaviconPath = Schema.decodeUnknownEffect(ProjectFaviconPath);
 
@@ -54,5 +54,28 @@ effectIt.effect("an icon kind from a newer server shows the default icon", () =>
     assert.isNull(shell.projectIcon);
     const broken = yield* Effect.exit(decodeReceivedIcon({ kind: "emoji" }));
     assert.strictEqual(broken._tag, "Failure");
+  }),
+);
+
+effectIt.effect("stored project colors survive decoding on another client", () =>
+  Effect.gen(function* () {
+    const stored = Schema.fromJsonString(StoredProjectIcon);
+    for (const icon of [
+      { kind: "lucide", name: "rocket", color: "blue", hex: "#123456" },
+      { kind: "monogram", text: "DA", color: "blue", hex: null },
+      {
+        kind: "pack",
+        pack: "ph",
+        name: "rocket-duotone",
+        color: "blue",
+        hex: "#123456",
+        secondary: "#abcdef",
+        opacity: 65,
+      },
+    ] as const) {
+      const json = yield* Schema.encodeEffect(stored)(icon);
+      const saved = yield* Schema.decodeEffect(stored)(json);
+      assert.deepStrictEqual(yield* decodeReceivedIcon(saved), icon);
+    }
   }),
 );

@@ -41,6 +41,8 @@ export function resolveProjectIconGlyph(
       return { kind: "emoji", emoji: projectIcon.emoji };
     case "monogram":
       return { kind: "monogram", text: projectIcon.text, color: projectIcon.color };
+    case "pack":
+    case "upload":
     case "lucide":
       return { kind: "monogram", text: projectMonogram(projectTitle), color: projectIcon.color };
     case undefined:
