@@ -197,6 +197,9 @@ overrides:
   http-cache-semantics: 4.3.0
   domutils: 4.1.2
   dompurify: 3.5.2
+  "js-yaml@4": 4.3.3
+  "js-yaml@3": 3.15.3
+  node-forge: 1.7.0
   # The SDK always launches the user's Copilot executable, so its bundled runtimes are unused.
   "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-arm64": "-"
   "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-x64": "-"
@@ -497,3 +500,15 @@ minimumReleaseAgeExclude:
   - nitro-ui-runtime@0.6.1
   - knip@6.53.0
   - agent-device@0.22.0
+  - node-forge@1.7.0
+
+# Dev-only vite-plus 1.9.0 CLI advisories (fixed in 1.11.1/1.12.0).
+# Bumping vite-plus also requires @effect/tsgo >=0.81.1, oxfmt, oxlint, and tsrs.
+# Remove once upstream updates vite-plus to >=1.12.0.
+auditConfig:
+  ignoreGhsas:
+    - GHSA-w3fr-4c3g-xhw3
+    - GHSA-9hp4-wvx6-pwcw
+    - GHSA-h9gv-f842-2hfx
+    - GHSA-ff83-cvp9-h5h3
+    - GHSA-wjh6-3hx9-jchm
