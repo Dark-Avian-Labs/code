@@ -160,7 +160,7 @@ function TelemetryChangeDialog({
             {m(tier === "off" ? OFF_CONFIRMATION : TIER_DESCRIPTIONS[tier])}
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <div className="flex flex-col gap-3 px-6 pb-4 text-sm">
+        <div className="flex flex-col gap-3 px-4 pb-4 text-sm">
           {raised.length > 0 ? (
             <fieldset>
               <legend className="pb-1 text-xs text-muted-foreground">

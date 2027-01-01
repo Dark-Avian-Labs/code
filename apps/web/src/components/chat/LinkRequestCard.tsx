@@ -49,6 +49,7 @@ import {
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { NotchedSurface } from "../ui/notched-surface";
 import { Radio, RadioGroup } from "../ui/radio-group";
 import { WizardFooter, WizardHeader, WizardPanel, WizardPopup, WizardSteps } from "../ui/wizard";
 import { WorkLogRow } from "./WorkLog";
@@ -133,54 +134,59 @@ function PendingLinkRequest(props: {
   };
 
   return (
-    <div
-      data-v2-item-type={item.type}
-      className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
-    >
-      <div className="flex min-w-0 flex-col gap-1">
-        <p className="text-sm font-medium text-foreground">
-          {item.url === undefined
-            ? gt`Link a machine to this environment`
-            : gt`Link ${{ target }} to this environment`}
-        </p>
-        {item.reason.trim() ? (
-          <p dir={textDirection(item.reason)} className="text-sm text-muted-foreground">
-            {item.reason}
+    <>
+      <NotchedSurface
+        tone="info"
+        icon={<LinkIcon aria-hidden className="size-4.5 shrink-0" />}
+        data-v2-item-type={item.type}
+        footer={
+          canAnswer ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={declining}
+                onClick={() => void decline()}
+              >
+                <T>Decline</T>
+              </Button>
+              <Button type="button" size="sm" disabled={declining} onClick={() => setOpen(true)}>
+                {picksMachine(item) ? gt`Choose machine…` : gt`Review link…`}
+              </Button>
+            </>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              <T>Only a session that manages access here can answer this.</T>
+            </p>
+          )
+        }
+      >
+        <div className="flex min-w-0 flex-col gap-2 px-4 pt-3.5 pb-3.5">
+          <p className="text-sm font-semibold text-foreground">
+            {item.url === undefined
+              ? gt`Link a machine to this environment`
+              : gt`Link ${{ target }} to this environment`}
           </p>
-        ) : null}
-      </div>
-      {error !== null ? (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      ) : null}
-      {canAnswer ? (
-        <div className="flex min-w-0 items-center justify-end gap-2">
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost-muted"
-            disabled={declining}
-            onClick={() => void decline()}
-          >
-            <T>Decline</T>
-          </Button>
-          <Button type="button" size="xs" disabled={declining} onClick={() => setOpen(true)}>
-            {picksMachine(item) ? gt`Choose machine…` : gt`Review link…`}
-          </Button>
+          {item.reason.trim() ? (
+            <p dir={textDirection(item.reason)} className="text-sm text-muted-foreground">
+              {item.reason}
+            </p>
+          ) : null}
+          {error !== null ? (
+            <p role="alert" className="text-xs text-destructive">
+              {error}
+            </p>
+          ) : null}
         </div>
-      ) : (
-        <p className="text-xs text-muted-foreground">
-          <T>Only a session that manages access here can answer this.</T>
-        </p>
-      )}
+      </NotchedSurface>
       <LinkRequestDialog
         environmentId={props.environmentId}
         item={item}
         open={open}
         onOpenChange={setOpen}
       />
-    </div>
+    </>
   );
 }
 

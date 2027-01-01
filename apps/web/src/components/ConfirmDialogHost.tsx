@@ -80,7 +80,7 @@ export function ConfirmDialogHost() {
         if (!open) queue.completeClose(state);
       }}
     >
-      <AlertDialogPopup>
+      <AlertDialogPopup tone={confirmVariant === "destructive" ? "destructive" : "default"}>
         <AlertDialogHeader className={details ? "shrink-0" : undefined}>
           <AlertDialogTitle>{copy.title}</AlertDialogTitle>
           {copy.description ? (
@@ -91,7 +91,7 @@ export function ConfirmDialogHost() {
         </AlertDialogHeader>
         {details ? (
           <ScrollArea scrollFade>
-            <div className="px-6 pb-4">{details}</div>
+            <div className="px-4 pb-4">{details}</div>
           </ScrollArea>
         ) : null}
         <AlertDialogFooter>

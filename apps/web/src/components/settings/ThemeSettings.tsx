@@ -979,7 +979,7 @@ export function ThemeLibrary({
             </AlertDialogDescription>
           </AlertDialogHeader>
           {canRemoveCollection ? (
-            <div className="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto px-6 pb-6 sm:grid-cols-2">
+            <div className="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto px-4 pb-4 sm:grid-cols-2">
               {removeDialogCollectionThemes.map((customTheme) => {
                 const checked = themeIdsToRemoveSet.has(customTheme.id);
                 const card = getThemeCardDefinition(customTheme);

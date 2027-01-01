@@ -274,7 +274,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         ref={optionsRef}
         role="group"
         aria-labelledby={questionTextId}
-        className={embeddedInActivityPill ? "mt-1.5" : "-ms-2 mt-1.5 sm:-ms-1.5"}
+        className={embeddedInActivityPill ? "-ms-2 mt-2 sm:-ms-1.5" : "-ms-2 mt-1.5 sm:-ms-1.5"}
       >
         {activeQuestion.options.map((option, index) => {
           const optionValue = option.value ?? option.label;
@@ -354,7 +354,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
       <div
         dir={promptDirection}
         data-pending-user-input-options={shortcutOptionCount > 0 ? shortcutOptionCount : undefined}
-        className="px-3.5 py-2.5 text-sm wrap-anywhere"
+        className="px-4 pt-1 pb-3.5 text-sm wrap-anywhere"
       >
         {isCollapsed ? null : questionOptionsBody}
       </div>

@@ -1,18 +1,16 @@
 import { AlertDialog as AlertDialogPrimitive } from "@base-ui/react/alert-dialog";
 import { useRender } from "@base-ui/react/use-render";
+import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
-import {
-  DIALOG_BACKDROP_CLASS,
-  DIALOG_MOBILE_SHEET_CLASS,
-  DIALOG_POPUP_CLASS,
-} from "~/components/ui/dialog-styles";
+import { DIALOG_BACKDROP_CLASS, DIALOG_POPUP_BASE_CLASS } from "~/components/ui/dialog-styles";
 import {
   ControlledOpenContext,
   DialogAction,
   renderRetainedPopup,
   useDialogActionInitialFocus,
 } from "~/components/ui/dialog";
+import { NotchedBackdrop, type NotchedTone } from "~/components/ui/notched-surface";
 import { PopupActionsProvider, usePopupActionsRef } from "./open-popups";
 import { usePortalContainer } from "./portal-container";
 
@@ -56,12 +54,17 @@ function AlertDialogViewport({ className, ...props }: AlertDialogPrimitive.Viewp
 
 function AlertDialogPopup({
   className,
+  children,
   bottomStickOnMobile = true,
   portalContainer,
+  tone,
+  icon,
   ...props
 }: AlertDialogPrimitive.Popup.Props & {
   bottomStickOnMobile?: boolean;
   portalContainer?: AlertDialogPrimitive.Portal.Props["container"];
+  tone?: NotchedTone | undefined;
+  icon?: ReactNode | undefined;
 }) {
   const inheritedContainer = usePortalContainer();
   const { popupRef, initialFocus } = useDialogActionInitialFocus();
@@ -70,23 +73,34 @@ function AlertDialogPopup({
     render: (
       <AlertDialogPrimitive.Popup
         className={cn(
-          DIALOG_POPUP_CLASS,
-          "row-start-2 max-h-full max-w-lg text-popover-foreground",
-          bottomStickOnMobile && DIALOG_MOBILE_SHEET_CLASS,
+          DIALOG_POPUP_BASE_CLASS,
+          "row-start-2 max-h-full max-w-lg overflow-visible border-0 bg-transparent text-popover-foreground shadow-none [&>*:not([data-slot=notched-backdrop])]:relative [&>*:not([data-slot=notched-backdrop])]:z-10",
           className,
         )}
         data-slot="alert-dialog-popup"
         initialFocus={initialFocus}
         render={renderRetainedPopup}
         {...props}
-      />
+      >
+        <NotchedBackdrop
+          containerRef={popupRef}
+          tone={tone}
+          icon={icon}
+          autoDetectDestructive
+          elevation="dialog"
+        />
+        {children}
+      </AlertDialogPrimitive.Popup>
     ),
   });
   return (
     <AlertDialogPortal container={portalContainer ?? inheritedContainer}>
       <AlertDialogBackdrop />
       <AlertDialogViewport
-        className={cn(bottomStickOnMobile && "max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-12")}
+        className={cn(
+          bottomStickOnMobile &&
+            "max-sm:grid-rows-[1fr_auto] max-sm:p-3 max-sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]",
+        )}
       >
         {popup}
       </AlertDialogViewport>
@@ -97,10 +111,7 @@ function AlertDialogPopup({
 function AlertDialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
-      className={cn(
-        "flex min-h-0 flex-col gap-2 p-6 text-center max-sm:pb-4 sm:text-left",
-        className,
-      )}
+      className={cn("flex min-h-0 flex-col gap-1.5 px-4 pt-5 pb-4 text-start", className)}
       data-slot="alert-dialog-header"
       {...props}
     />
@@ -117,11 +128,11 @@ function AlertDialogFooter({
   return (
     <div
       className={cn(
-        "flex flex-col-reverse gap-2 px-6 sm:flex-row sm:flex-wrap sm:justify-end sm:rounded-b-[calc(var(--radius-2xl)-1px)]",
-        variant === "default" && "border-t bg-muted/72 py-4",
-        variant === "bare" && "pb-6",
+        "mt-[11px] flex min-h-[54px] shrink-0 flex-row flex-wrap items-center justify-end gap-2 py-2.5 ps-[var(--notched-footer-inset,5.75rem)] pe-2.5",
+        variant === "bare" && "pt-2",
         className,
       )}
+      data-notched-footer=""
       data-slot="alert-dialog-footer"
       {...props}
     />
@@ -131,7 +142,10 @@ function AlertDialogFooter({
 function AlertDialogTitle({ className, ...props }: AlertDialogPrimitive.Title.Props) {
   return (
     <AlertDialogPrimitive.Title
-      className={cn("wrap-anywhere shrink-0 font-semibold text-xl leading-snug", className)}
+      className={cn(
+        "wrap-anywhere shrink-0 font-semibold text-base sm:text-[17px] leading-snug",
+        className,
+      )}
       data-slot="alert-dialog-title"
       {...props}
     />

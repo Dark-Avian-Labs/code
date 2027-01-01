@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
-import { ChevronRightIcon } from "lucide-react";
+import { ChevronRightIcon, DownloadIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part, Var } from "gt-react";
 import { Fragment, type ReactNode, type RefObject, useRef } from "react";
 
@@ -82,6 +82,8 @@ export function UpdateEverythingDialog({
       {/* Refocusing the trigger after a pointer close shows its focus ring and opens its tooltip. */}
       <AlertDialogPopup
         className="sm:max-w-xl"
+        tone="info"
+        icon={<DownloadIcon aria-hidden="true" className="size-4.5 shrink-0" />}
         initialFocus={cancelRef}
         finalFocus={(closeType) => closeType === "keyboard"}
       >
@@ -191,7 +193,7 @@ function UpdateEverythingDialogContent({
       </AlertDialogHeader>
       {hasBody ? (
         <ScrollArea scrollFade>
-          <div className="flex flex-col gap-3 px-6 pb-4">
+          <div className="flex flex-col gap-3 px-4 pb-4">
             {notes.map((note) => (
               <p key={note} className="text-muted-foreground text-sm">
                 {note}
