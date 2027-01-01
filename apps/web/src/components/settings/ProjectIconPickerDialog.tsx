@@ -415,34 +415,41 @@ function IconEditor(props: PickerProps & { label: string }) {
   );
 }
 
+async function projectIconPng(file: File) {
+  if (
+    file.size > 5 * 1024 * 1024 ||
+    !["image/svg+xml", "image/png", "image/webp"].includes(file.type)
+  ) {
+    throw new Error("Unsupported image");
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 80;
+    const scale = 80 / Math.max(image.naturalWidth, image.naturalHeight);
+    const width = image.naturalWidth * scale,
+      height = image.naturalHeight * scale;
+    canvas.getContext("2d")!.drawImage(image, (80 - width) / 2, (80 - height) / 2, width, height);
+    return canvas.toDataURL();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function UploadIcon({ onChange }: { onChange: (png: string) => void }) {
   const gt = useGT();
   const [status, setStatus] = useState<"busy" | "error" | "idle">("idle");
   async function upload(file: File) {
     onChange("");
     setStatus("busy");
-    const url = URL.createObjectURL(file);
     try {
-      if (
-        file.size > 5 * 1024 * 1024 ||
-        !["image/svg+xml", "image/png", "image/webp"].includes(file.type)
-      )
-        throw new Error("Unsupported image");
-      const image = new Image();
-      image.src = url;
-      await image.decode();
-      const canvas = document.createElement("canvas");
-      canvas.width = canvas.height = 80;
-      const scale = 80 / Math.max(image.naturalWidth, image.naturalHeight);
-      const width = image.naturalWidth * scale,
-        height = image.naturalHeight * scale;
-      canvas.getContext("2d")!.drawImage(image, (80 - width) / 2, (80 - height) / 2, width, height);
-      onChange(canvas.toDataURL());
+      onChange(await projectIconPng(file));
       setStatus("idle");
     } catch {
       setStatus("error");
-    } finally {
-      URL.revokeObjectURL(url);
     }
   }
   return (
