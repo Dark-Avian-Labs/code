@@ -5,6 +5,7 @@ import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-reposito
 import { useAtomValue } from "@effect/atom-react";
 import { T, Var } from "gt-react";
 import * as Atom from "effect/reactivity/Atom";
+import { GitBranchIcon } from "lucide-react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useRightPanelStore } from "~/rightPanelStore";
@@ -163,7 +164,10 @@ export function BranchRestoreConfirmHost(props: {
         if (!nextOpen) closeThreadOverlay(branchRestoreConfirmAtom);
       }}
     >
-      <AlertDialogPopup>
+      <AlertDialogPopup
+        tone="warning"
+        icon={<GitBranchIcon aria-hidden="true" className="size-4.5 shrink-0" />}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>
             <T>
@@ -257,7 +261,7 @@ export function RevertConfirmHost(props: {
         if (!open) closeThreadOverlay(revertConfirmAtom);
       }}
     >
-      <AlertDialogPopup>
+      <AlertDialogPopup tone="warning">
         <AlertDialogHeader>
           <AlertDialogTitle>
             <T>Edit from here?</T>

@@ -30,6 +30,7 @@ import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
   EyeIcon,
   EyeOffIcon,
   KeyRoundIcon,
@@ -46,6 +47,7 @@ import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
+import { NotchedSurface } from "../ui/notched-surface";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SecretSourceSelect } from "../settings/SecretSourceInput";
@@ -147,8 +149,11 @@ export function PendingSecretRequestForm(props: {
   readonly environmentId: EnvironmentId;
   readonly item: SecretRequestItem;
   readonly embedded?: boolean;
+  readonly onCollapse?: (() => void) | undefined;
+  readonly countLabel?: string | null | undefined;
 }) {
-  const { item, embedded = false } = props;
+  const { item, embedded = false, onCollapse, countLabel } = props;
+  const gt = useGT();
   const messages = useMessages();
   const formId = useId();
   const errorId = useId();
@@ -299,15 +304,46 @@ export function PendingSecretRequestForm(props: {
     </>
   );
 
+  const footer = (
+    <>
+      {onCollapse ? (
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost-muted"
+          className="me-auto"
+          onClick={onCollapse}
+        >
+          <ChevronDownIcon aria-hidden className="size-3.5" />
+          {countLabel ? <span className="tabular-nums">{countLabel}</span> : null}
+          <span className="sr-only">{gt`Hide`}</span>
+        </Button>
+      ) : null}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={submitting}
+        onClick={() => void send({ type: "decline" })}
+      >
+        <T>Decline</T>
+      </Button>
+      <Button type="submit" size="sm" disabled={submitting || !canSave}>
+        <T>Save securely</T>
+      </Button>
+    </>
+  );
+
   return (
-    <form
+    <NotchedSurface
+      as="form"
       ref={formRef}
+      tone="warning"
+      icon={<KeyRoundIcon aria-hidden className="size-4.5 shrink-0" />}
+      onIconClick={onCollapse}
+      iconLabel={onCollapse ? gt`Hide` : undefined}
       data-v2-item-type={item.type}
-      className={
-        embedded
-          ? "flex min-w-0 flex-col p-3"
-          : "flex min-w-0 flex-col rounded-xl border border-border/60 bg-card p-1"
-      }
+      footer={footer}
       onSubmit={onSubmit}
       autoComplete="off"
       // On click, not pointerdown: the mousedown that follows a pointerdown
@@ -323,57 +359,36 @@ export function PendingSecretRequestForm(props: {
         ownerDocument.getElementById(inputId(Math.max(empty, 0)))?.focus();
       }}
     >
-      {embedded ? null : (
-        <div className="flex min-h-9 min-w-0 items-center gap-2 px-2.5 py-1.5">
-          <KeyRoundIcon aria-hidden className="size-4 shrink-0 text-warning" />
+      <div
+        className={
+          embedded
+            ? "flex max-h-72 min-w-0 flex-col gap-2.5 overflow-y-auto overscroll-contain px-4 pt-3.5 pb-3.5"
+            : "flex min-w-0 flex-col gap-2.5 px-4 pt-3.5 pb-3.5"
+        }
+      >
+        <div className="flex min-w-0 items-center justify-between gap-2">
           {multiple ? (
-            <p dir={labelDirection} className="flex-1 truncate text-sm font-medium text-foreground">
+            <p
+              dir={labelDirection}
+              className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground"
+            >
               {item.label}
             </p>
           ) : (
             <label
               dir={labelDirection}
               htmlFor={inputId(0)}
-              className="flex-1 truncate text-sm font-medium text-foreground"
+              className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground"
             >
               {item.label}
             </label>
           )}
           {privacyPopover}
         </div>
-      )}
-      <div
-        className={
-          embedded
-            ? "flex min-w-0 flex-col gap-2.5"
-            : "flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-background px-2.5 pt-2 pb-2.5"
-        }
-      >
-        {embedded ? (
-          <div className="flex min-w-0 items-center justify-between gap-2">
-            {multiple ? (
-              <p
-                dir={labelDirection}
-                className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
-              >
-                {item.label}
-              </p>
-            ) : (
-              <label
-                dir={labelDirection}
-                htmlFor={inputId(0)}
-                className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
-              >
-                {item.label}
-              </label>
-            )}
-            {privacyPopover}
-          </div>
-        ) : null}
         {reason.before !== "" || reason.link !== null ? (
           <p
             dir={textDirection(item.reason)}
-            className="min-w-0 px-1 text-sm wrap-anywhere whitespace-pre-line text-muted-foreground"
+            className="min-w-0 text-sm wrap-anywhere whitespace-pre-line text-muted-foreground"
           >
             {reason.before}
             {reason.link !== null ? (
@@ -383,69 +398,57 @@ export function PendingSecretRequestForm(props: {
           </p>
         ) : null}
         {multiple ? <div className="flex min-w-0 flex-col gap-2">{inputs.map(field)}</div> : null}
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          {sources.length > 0 ? (
-            <SecretSourceSelect
-              value={source?.id ?? null}
-              sources={sources}
-              label={item.label}
-              disabled={submitting}
-              onValueChange={(next) => {
-                setSourceId(next);
-                setError(null);
-              }}
-            />
-          ) : null}
-          {multiple ? null : (
-            <div className={prefix ? "min-w-0 grow basis-72" : "min-w-40 flex-1"}>
-              {source === null ? (
-                inputs.map(field)
-              ) : (
-                <InputGroup>
-                  {prefix !== null ? <SecretVariablePrefix prefix={prefix} /> : null}
-                  <InputGroupInput
-                    id={inputId(0)}
-                    font="mono"
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                    placeholder={source.referencePlaceholder}
-                    value={reference}
-                    disabled={submitting}
-                    aria-invalid={error !== null || undefined}
-                    aria-describedby={describedBy}
-                    onChange={(event) => {
-                      setReference(event.currentTarget.value);
-                      setError(null);
-                    }}
-                  />
-                </InputGroup>
-              )}
-            </div>
-          )}
-          {/* One group, so a narrow pane wraps both buttons together. */}
-          <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-1">
-            <Button type="submit" disabled={submitting || !canSave}>
-              <T>Save securely</T>
-            </Button>
-            <Button
-              type="button"
-              variant="ghost-muted"
-              disabled={submitting}
-              onClick={() => void send({ type: "decline" })}
-            >
-              <T>Decline</T>
-            </Button>
+        {sources.length > 0 || !multiple ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {sources.length > 0 ? (
+              <SecretSourceSelect
+                value={source?.id ?? null}
+                sources={sources}
+                label={item.label}
+                disabled={submitting}
+                onValueChange={(next) => {
+                  setSourceId(next);
+                  setError(null);
+                }}
+              />
+            ) : null}
+            {multiple ? null : (
+              <div className={prefix ? "min-w-0 grow basis-72" : "min-w-40 flex-1"}>
+                {source === null ? (
+                  inputs.map(field)
+                ) : (
+                  <InputGroup>
+                    {prefix !== null ? <SecretVariablePrefix prefix={prefix} /> : null}
+                    <InputGroupInput
+                      id={inputId(0)}
+                      font="mono"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      placeholder={source.referencePlaceholder}
+                      value={reference}
+                      disabled={submitting}
+                      aria-invalid={error !== null || undefined}
+                      aria-describedby={describedBy}
+                      onChange={(event) => {
+                        setReference(event.currentTarget.value);
+                        setError(null);
+                      }}
+                    />
+                  </InputGroup>
+                )}
+              </div>
+            )}
           </div>
-        </div>
+        ) : null}
         {error !== null ? (
-          <p id={errorId} role="alert" className="px-1 text-xs text-destructive">
+          <p id={errorId} role="alert" className="text-xs text-destructive">
             {error}
           </p>
         ) : null}
       </div>
-    </form>
+    </NotchedSurface>
   );
 }
 

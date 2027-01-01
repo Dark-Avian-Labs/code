@@ -21,7 +21,7 @@ interface ComposerPendingApprovalActionsProps {
   isResponding: boolean;
   canRespond: boolean;
   disabled?: boolean;
-  layout?: "default" | "pill";
+  layout?: "default" | "pill" | "notched";
   options?: ReadonlyArray<ProviderApprovalOption> | undefined;
   onRespondToApproval: (
     requestId: RuntimeRequestId,
@@ -98,6 +98,15 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
               className="min-w-0 flex-1"
               size="sm-pill"
               variant="soft"
+            >
+              {content}
+            </Button>
+          ) : layout === "notched" ? (
+            <Button
+              key={option.decision}
+              {...buttonProps}
+              size="sm"
+              variant={option.decision === "accept" ? "default" : "outline"}
             >
               {content}
             </Button>

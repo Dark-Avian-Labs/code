@@ -9,6 +9,7 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { McpServerIcon } from "../McpServerIcon";
 import { Button } from "../ui/button";
+import { NotchedSurface } from "../ui/notched-surface";
 import { useMcpSignInDialog } from "./McpSignInDialog";
 import { WorkLogRow } from "./WorkLog";
 
@@ -88,32 +89,34 @@ export function McpSignInCard({
   }
 
   return (
-    <div
-      data-v2-item-type="system_notice"
-      className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
-    >
-      <div className="flex min-w-0 items-center gap-3">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background">
-          <McpServerIcon icon={listed?.icon} className="size-5" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <p className="truncate text-sm font-medium text-foreground">
-            {gt`Sign in to ${{ server }}`}
-          </p>
-          {listed?.summary ? (
-            <p dir="auto" className="truncate text-xs text-muted-foreground">
-              {listed.summary}
+    <>
+      <NotchedSurface
+        tone="info"
+        icon={<McpServerIcon icon={listed?.icon} className="size-4.5 shrink-0" />}
+        data-v2-item-type="system_notice"
+        footer={
+          <Button type="button" size="sm" onClick={() => void begin()}>
+            <T>Sign in</T>
+          </Button>
+        }
+      >
+        <div className="flex min-w-0 flex-col gap-2 px-4 pt-3.5 pb-3.5">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <p className="truncate text-sm font-semibold text-foreground">
+              {gt`Sign in to ${{ server }}`}
             </p>
-          ) : null}
+            {listed?.summary ? (
+              <p dir="auto" className="truncate text-xs text-muted-foreground">
+                {listed.summary}
+              </p>
+            ) : null}
+          </div>
+          <p className="text-sm text-muted-foreground">
+            <T>The agent needs this sign-in to use the server. You'll finish it in your browser.</T>
+          </p>
         </div>
-        <Button type="button" size="xs" className="shrink-0" onClick={() => void begin()}>
-          <T>Sign in</T>
-        </Button>
-      </div>
-      <p className="text-sm text-muted-foreground">
-        <T>The agent needs this sign-in to use the server. You'll finish it in your browser.</T>
-      </p>
+      </NotchedSurface>
       {dialog}
-    </div>
+    </>
   );
 }

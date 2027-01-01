@@ -12,12 +12,14 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
+import { ShieldIcon } from "lucide-react";
 import { useState } from "react";
 import { useEnvironmentScope } from "../../state/session";
 import { childThreadApprovalsAtom, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ApprovalText } from "./ApprovalText";
 import { InlineButton } from "../ui/button";
+import { NotchedSurface } from "../ui/notched-surface";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 
@@ -41,42 +43,19 @@ function ChildApproval({
     </InlineButton>
   );
   return (
-    <section
+    <NotchedSurface
+      as="section"
       aria-label={gt`Approval from ${{ title: entry.title }}`}
-      className="rounded-lg border border-border bg-background p-3 text-xs"
-    >
-      <p className="mb-2 font-medium">
-        <T>
-          Approval needed from <Var>{childLink}</Var>
-        </T>
-      </p>
-      {approval.pushHooks ? (
-        <>
-          <p className="mb-1">{messages(PUSH_HOOKS_APPROVAL_QUESTION)}</p>
-          <PushHooksApprovalDetails pushHooks={approval.pushHooks} />
-        </>
-      ) : (
-        <ApprovalText text={approval.detail || approval.requestKind} />
-      )}
-      {approval.appName ? <p className="mt-2 text-muted-foreground">{approval.appName}</p> : null}
-      {approval.responseCapability !== "live" ? (
-        <p className="mt-2 text-warning">
-          <T>Provider process is gone. Interrupt or restart the child thread to respond.</T>
-        </p>
-      ) : null}
-      {approval.reason ? <p className="mt-2 text-muted-foreground">{approval.reason}</p> : null}
-      {approval.fullAccessOverride ? (
-        <p className="mt-2 text-muted-foreground">
-          {fullAccessOverrideExplanation(approval.fullAccessOverride, messages)}
-        </p>
-      ) : null}
-      <div className="mt-2 flex flex-wrap gap-2">
+      tone="warning"
+      icon={<ShieldIcon aria-hidden className="size-4.5 shrink-0" />}
+      footer={
         <ComposerPendingApprovalActions
           environmentId={entry.thread.environmentId}
           requestId={approval.requestId}
           isResponding={responding}
           canRespond={approval.responseCapability === "live"}
           disabled={!canRespond}
+          layout="notched"
           options={approval.options}
           onRespondToApproval={async (requestId, decision) => {
             if (!canRespond || responding) return;
@@ -98,13 +77,41 @@ function ChildApproval({
             return result;
           }}
         />
-      </div>
-      {error !== null ? (
-        <p role="alert" className="mt-2 text-destructive">
-          {error}
+      }
+    >
+      <div className="flex min-w-0 flex-col gap-2 px-4 pt-3.5 pb-3.5 text-xs">
+        <p className="text-sm font-semibold text-foreground">
+          <T>
+            Approval needed from <Var>{childLink}</Var>
+          </T>
         </p>
-      ) : null}
-    </section>
+        {approval.pushHooks ? (
+          <>
+            <p>{messages(PUSH_HOOKS_APPROVAL_QUESTION)}</p>
+            <PushHooksApprovalDetails pushHooks={approval.pushHooks} />
+          </>
+        ) : (
+          <ApprovalText text={approval.detail || approval.requestKind} />
+        )}
+        {approval.appName ? <p className="text-muted-foreground">{approval.appName}</p> : null}
+        {approval.responseCapability !== "live" ? (
+          <p className="text-warning">
+            <T>Provider process is gone. Interrupt or restart the child thread to respond.</T>
+          </p>
+        ) : null}
+        {approval.reason ? <p className="text-muted-foreground">{approval.reason}</p> : null}
+        {approval.fullAccessOverride ? (
+          <p className="text-muted-foreground">
+            {fullAccessOverrideExplanation(approval.fullAccessOverride, messages)}
+          </p>
+        ) : null}
+        {error !== null ? (
+          <p role="alert" className="text-destructive">
+            {error}
+          </p>
+        ) : null}
+      </div>
+    </NotchedSurface>
   );
 }
 

@@ -83,7 +83,7 @@ export function LocalEnvironmentSetting() {
                 : gt`DAL Code will restart and start running a server on this computer again.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          {error ? <p className="px-6 pb-4 text-sm text-destructive">{error}</p> : null}
+          {error ? <p className="px-4 pb-4 text-sm text-destructive">{error}</p> : null}
           <AlertDialogFooter>
             <AlertDialogClose disabled={isUpdating} render={<Button variant="outline" />}>
               <T>Cancel</T>

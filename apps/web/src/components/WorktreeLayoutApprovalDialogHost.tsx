@@ -1,5 +1,6 @@
 import type { WorktreeLayoutCommandKind } from "@t3tools/contracts/workspaceFolders";
 import { msg, T, useMessages, Var } from "gt-react";
+import { ShieldAlertIcon } from "lucide-react";
 import { useSyncExternalStore } from "react";
 
 import {
@@ -45,7 +46,11 @@ export function WorktreeLayoutApprovalDialogHost() {
           if (!next) decline();
         }}
       >
-        <AlertDialogPopup className="max-w-2xl">
+        <AlertDialogPopup
+          className="max-w-2xl"
+          tone="warning"
+          icon={<ShieldAlertIcon aria-hidden="true" className="size-4.5 shrink-0" />}
+        >
           <AlertDialogHeader>
             <AlertDialogTitle>
               <T>Let this project run its worktree commands?</T>
