@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { redirect, useLocation } from "@tanstack/react-router";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -7,6 +9,7 @@ import "~/index.css";
 import { render } from "../../test/render";
 import { useCommitOnBlur } from "../hooks/useCommitOnBlur";
 import { AppRouteModal } from "./AppRouteModal";
+import { ProjectFaviconPickerDialog } from "./settings/ProjectFaviconPickerDialog";
 
 vi.mock("./chat/GlobalVoiceInputIndicator", () => ({ GlobalVoiceInputIndicator: () => null }));
 
@@ -14,7 +17,50 @@ function CommitOnBlurField({ onCommit }: { onCommit: (next: string) => void }) {
   return <input aria-label="Instructions" {...useCommitOnBlur("", onCommit)} />;
 }
 
+function FilePicker() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Choose file
+      </button>
+      {open && (
+        <ProjectFaviconPickerDialog
+          open
+          cwd="/project"
+          environmentId={EnvironmentId.make("local")}
+          projectName="Project"
+          onOpenChange={setOpen}
+          onSelect={() => {}}
+        />
+      )}
+    </>
+  );
+}
+
 describe("AppRouteModal", () => {
+  it("dismisses a nested picker on outside press or Escape without closing settings", async () => {
+    await using _screen = await render(
+      <AppRouteModal label="Settings">
+        <FilePicker />
+      </AppRouteModal>,
+      { router: "/settings/projects" },
+    );
+    const choose = page.getByRole("button", { name: "Choose file" });
+    const files = page.getByRole("dialog", { name: "Choose project icon" });
+    await choose.click();
+    await expect.element(files).toBeVisible();
+    const backdrop = document.querySelector('[data-slot="command-dialog-backdrop"]');
+    expect(document.elementFromPoint(10, 10)).toBe(backdrop);
+    await userEvent.click(page.elementLocator(backdrop!), { position: { x: 10, y: 10 } });
+    await expect.element(files).not.toBeInTheDocument();
+    await choose.click();
+    await expect.element(files).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(files).not.toBeInTheDocument();
+    await expect.element(choose).toBeVisible();
+  });
+
   it("commits a focused field when Esc closes it", async () => {
     const onCommit = vi.fn();
     await using _screen = await render(
