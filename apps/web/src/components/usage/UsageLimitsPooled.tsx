@@ -44,7 +44,14 @@ import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
+import {
+  LimitDots,
+  PaceIcon,
+  ResetCreditDialog,
+  barColor,
+  usePaceMark,
+  useResetCredit,
+} from "./UsageLimits";
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
@@ -348,7 +355,6 @@ function PoolSegment({
   readonly account: LimitAccount;
   readonly window: LimitPoolMember["window"];
   readonly reset: LimitPoolWindow["resets"][number] | undefined;
-  readonly refillPercent: number;
   readonly color: string;
   readonly now: number;
   readonly index: number;
@@ -395,13 +401,11 @@ function SegmentTriggers({
   window,
   reset,
   redeem,
-  refillPercent,
   color,
   now,
   index,
   showAccountName,
 }: SegmentPayload & {
-  readonly refillPercent: number;
   readonly color: string;
   readonly now: number;
   readonly index: number;
@@ -441,13 +445,6 @@ function SegmentTriggers({
   ]
     .filter(Boolean)
     .join(", ");
-  const showRefillHatch = remaining < 100 && Boolean(reset) && refillPercent > 0;
-  const hatchWidth = Math.min(100 - remaining, refillPercent);
-  // A bare 45° gradient repeats every 5√2px, so some stripes rasterize thinner; a whole-pixel tile doesn't.
-  const hatchPattern = {
-    backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, ${color} 1px 2px, transparent 2px 50%)`,
-    backgroundSize: "7px 7px",
-  };
   return (
     <>
       <PopoverTrigger
@@ -460,38 +457,12 @@ function SegmentTriggers({
             type="button"
             style={{ gridColumn: index, gridRow: 1 }}
             aria-label={segmentLabel}
-            className="relative h-5 min-w-0 cursor-pointer rounded-md bg-muted text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-border @2xl/pool:h-8"
+            className="relative h-5 min-w-0 cursor-pointer rounded-md text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-border @2xl/pool:h-8"
           />
         }
       >
         <div aria-hidden className="absolute inset-0 overflow-hidden rounded-md">
-          <div
-            aria-hidden
-            className="absolute inset-y-0 left-0 overflow-hidden rounded-md"
-            style={{ width: `${displayed}%` }}
-          >
-            <div className="absolute inset-0 opacity-35" style={{ backgroundColor: color }} />
-            {showUsed && showRefillHatch && displayed > 0 ? (
-              <div
-                aria-hidden
-                className="absolute inset-y-0 right-0 opacity-20"
-                style={{
-                  width: `${(hatchWidth / displayed) * 100}%`,
-                  ...hatchPattern,
-                }}
-              />
-            ) : null}
-          </div>
-          {!showUsed && showRefillHatch ? (
-            <div
-              aria-hidden
-              className="absolute inset-y-0 right-0 opacity-20"
-              style={{
-                width: `${hatchWidth}%`,
-                ...hatchPattern,
-              }}
-            />
-          ) : null}
+          <LimitDots displayed={displayed} color={color} />
           {paceMark ? (
             <span
               className="absolute inset-y-0 flex w-1.5 -translate-x-1/2 flex-col justify-between"
@@ -521,19 +492,18 @@ function SegmentTriggers({
           aria-hidden
           className="absolute inset-0 flex items-center justify-center overflow-hidden rounded-md text-3xs leading-none font-semibold text-foreground/80 tabular-nums @2xl/pool:hidden"
         >
-          {index}
+          <span className="rounded-sm bg-background/85 px-1 py-0.5">{index}</span>
         </span>
         <div className="relative hidden h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs @2xl/pool:flex">
           {showAccountName ? (
-            <AccountName
-              account={account}
-              className="min-w-0 truncate font-medium text-foreground"
-            />
-          ) : null}
-          {/* A single-account bar repeats the headline percentage. */}
-          {showAccountName ? (
-            <span className="shrink-0 font-semibold text-foreground tabular-nums">
-              {usageLimitDisplayPercent(remaining, showUsed)}%
+            <span className="flex min-w-0 items-center gap-1.5 rounded-sm bg-background/85 px-1.5 py-0.5">
+              <AccountName
+                account={account}
+                className="min-w-0 truncate font-medium text-foreground"
+              />
+              <span className="shrink-0 font-semibold text-foreground tabular-nums">
+                {usageLimitDisplayPercent(remaining, showUsed)}%
+              </span>
             </span>
           ) : null}
           {resetsIn || credits ? (
@@ -661,7 +631,6 @@ function PoolBar({
               account={member.account}
               window={member.window}
               reset={restores.get(member.account.key)}
-              refillPercent={member.refillPercent}
               color={resolveUsageWindowColor({
                 usageColors: member.account.usageColors,
                 windowId: member.window.id,
@@ -714,7 +683,7 @@ function PoolWindowCard({
           <span className="text-sm font-medium text-foreground">{label ?? pool.label}</span>
         ) : null}
         <span className="flex items-baseline gap-2">
-          <span className="text-3xl font-semibold text-foreground tabular-nums">
+          <span className="font-pixel text-3xl text-foreground tabular-nums">
             {usageLimitDisplayPercent(pool.remainingPercent, showUsed)}%
           </span>
           <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">

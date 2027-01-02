@@ -710,7 +710,7 @@ function UsageOverview({
           <div className="flex flex-col gap-1">
             <p
               className={cn(
-                "text-4xl font-semibold text-foreground tabular-nums",
+                "font-pixel text-4xl text-foreground tabular-nums",
                 figureClass(loadingPartial),
               )}
             >
@@ -797,7 +797,7 @@ function UsageOverview({
                   </dt>
                   <dd
                     className={cn(
-                      "shrink-0 text-sm font-medium text-foreground tabular-nums",
+                      "shrink-0 font-pixel text-lg text-foreground tabular-nums",
                       figureClass(providerLoading),
                     )}
                   >
@@ -1156,9 +1156,7 @@ function Metric({
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd
-        className={cn("text-base font-medium text-foreground tabular-nums", figureClass(loading))}
-      >
+      <dd className={cn("font-pixel text-xl text-foreground tabular-nums", figureClass(loading))}>
         {value}
       </dd>
     </div>

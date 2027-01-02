@@ -134,7 +134,7 @@ function CommandDialogPopup({
   return (
     <CommandDialogPortal>
       <CloseOpenPopups triggerRef={triggerRef} />
-      <CommandDialogBackdrop onPointerDown={onBackdropPointerDown} />
+      <CommandDialogBackdrop forceRender onPointerDown={onBackdropPointerDown} />
       <CommandDialogViewport>
         <CommandDialogPrimitive.Popup
           // The first tabbable can be an input addon, such as a submenu's Back button.

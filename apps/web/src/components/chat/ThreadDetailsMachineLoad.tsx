@@ -14,6 +14,8 @@ import * as Atom from "effect/reactivity/Atom";
 import { useGT, plural, part } from "gt-react";
 import { use, useState, useSyncExternalStore } from "react";
 
+import { cn } from "../../lib/utils";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { formatBytes } from "../../lib/formatBytes";
 import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
@@ -149,6 +151,61 @@ function DiskTooltip({
   );
 }
 
+function LoadGauge({
+  label,
+  percent,
+  detail,
+  tone,
+  tooltip,
+}: {
+  label: string;
+  percent: number | null;
+  detail?: string;
+  tone: UsageTone;
+  tooltip: React.ReactNode;
+}) {
+  const gt = useGT();
+  const value = percent === null ? gt`Unavailable` : `${percent}%`;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<div role="img" tabIndex={0} />}
+        aria-label={[gt`${{ label }}: ${{ value }}`, detail].filter(Boolean).join(". ")}
+        className={cn(
+          "col-span-3 cursor-default rounded-lg px-2.5 py-1.5 outline-none hover:bg-foreground/5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          tone === "error" && "text-error-foreground",
+          tone === "warning" && "text-warning-foreground",
+        )}
+      >
+        <div className="flex items-center justify-between">
+          <span className="text-muted-foreground">{label}</span>
+          <span
+            className={percent === null ? "text-muted-foreground" : "font-pixel text-xl leading-5"}
+          >
+            {value}
+          </span>
+        </div>
+        {percent !== null && (
+          <div className="mt-1 flex h-[35px] flex-col [mask-image:radial-gradient(circle,black_26%,transparent_38%)] [mask-size:2.5%_20%]">
+            {/* 40 columns × 5 rows, filling two dots per percent from the bottom up. */}
+            {[0, 1, 2, 3, 4].map((row) => (
+              <div key={row} className="flex-1 bg-foreground/10">
+                <div
+                  className="h-full bg-linear-to-r from-current/35 via-current/65 to-current"
+                  style={{ width: `${Math.floor((percent * 2 + row) / 5) * 2.5}%` }}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </TooltipTrigger>
+      <TooltipPopup side="left" sideOffset={16}>
+        <div className="flex flex-col gap-0.5">{tooltip}</div>
+      </TooltipPopup>
+    </Tooltip>
+  );
+}
+
 /** CPU, memory and disk on the machine the thread runs on, colored by whether work there stalls. */
 export function ThreadDetailsMachineLoad({
   environmentId,
@@ -195,16 +252,10 @@ export function ThreadDetailsMachineLoad({
       data-thread-details-compact-rows
     >
       <div className="grid grid-cols-[auto_minmax(1.5rem,1fr)_auto] gap-x-3 text-xs">
-        <UsageRow
+        <LoadGauge
           label={gt({ context: "machine load row label" })`CPU`}
-          fill={snapshot.cpuUtilization === null ? null : percentOf(snapshot.cpuUtilization)}
+          percent={snapshot.cpuUtilization === null ? null : percentOf(snapshot.cpuUtilization)}
           tone={cpuTone}
-          muted
-          value={
-            snapshot.cpuUtilization === null
-              ? gt`Unavailable`
-              : `${percentOf(snapshot.cpuUtilization)}%`
-          }
           tooltip={
             <span className="text-foreground">
               {cpuTone === null
@@ -219,16 +270,15 @@ export function ThreadDetailsMachineLoad({
             </span>
           }
         />
-        <UsageRow
+        <LoadGauge
           label={gt({ context: "machine load row label" })`Memory`}
-          fill={
+          percent={
             snapshot.totalMemoryBytes > 0 ? percentOf(usedMemory / snapshot.totalMemoryBytes) : null
           }
           tone={toneOf(pressure?.memory)}
-          muted
-          value={`${formatBytes(usedMemory)} / ${formatBytes(snapshot.totalMemoryBytes)}`}
           tooltip={
             <span className="text-foreground">
+              <span className="block">{`${formatBytes(usedMemory)} / ${formatBytes(snapshot.totalMemoryBytes)}`}</span>
               {pressure?.memory === undefined || pressure.memory === "none"
                 ? gt`${{ available: formatBytes(snapshot.availableMemoryBytes) }} available`
                 : gt`Agents keep waiting while the system frees up memory.`}
@@ -236,13 +286,11 @@ export function ThreadDetailsMachineLoad({
           }
         />
         {storage !== null ? (
-          <UsageRow
+          <LoadGauge
             label={gt({ context: "machine load row label" })`Disk`}
-            fill={storage.primary.usedPercent}
+            percent={storage.primary.usedPercent}
+            detail={gt`${{ used: formatBytes(storage.primary.usedBytes) }} of ${{ total: formatBytes(storage.primary.totalBytes) }} used, ${{ free: formatBytes(storage.primary.freeBytes) }} free`}
             tone={toneOf(pressure?.disk)}
-            muted
-            value={`${formatBytes(storage.primary.usedBytes)} / ${formatBytes(storage.primary.totalBytes)}`}
-            ariaValue={gt`${{ used: formatBytes(storage.primary.usedBytes) }} of ${{ total: formatBytes(storage.primary.totalBytes) }} used, ${{ free: formatBytes(storage.primary.freeBytes) }} free`}
             tooltip={
               <DiskTooltip
                 storage={storage}

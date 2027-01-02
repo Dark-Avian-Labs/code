@@ -17,6 +17,7 @@ describe("usage hover rows", () => {
     const rows = buildUsageHoverRows(
       [
         {
+          key: "cursor",
           driver: ProviderDriverKind.make("cursor"),
           label: "Grok Build",
           windows: [
@@ -37,11 +38,13 @@ describe("usage hover rows", () => {
     const rows = buildUsageHoverRows(
       [
         {
+          key: "codex",
           driver: ProviderDriverKind.make("codex"),
           label: "Codex",
           windows: [window("primary", "session", 20), window("spark", "session", 60)],
         },
         {
+          key: "codex-2",
           driver: ProviderDriverKind.make("codex"),
           label: "Codex",
           windows: [window("primary", "session", 40)],
@@ -50,6 +53,10 @@ describe("usage hover rows", () => {
       true,
     );
 
+    expect(rows[0]?.bars[0]?.members.map(({ key, window }) => [key, window.usedPercent])).toEqual([
+      ["codex", 20],
+      ["codex-2", 40],
+    ]);
     expect(rows[0]?.bars.map((bar) => [bar.id, bar.displayed])).toEqual([
       ["primary", 30],
       ["spark", 60],
@@ -60,6 +67,7 @@ describe("usage hover rows", () => {
     const rows = buildUsageHoverRows(
       [
         {
+          key: "claude",
           driver: ProviderDriverKind.make("claudeAgent"),
           label: "Claude",
           windows: [
@@ -84,6 +92,7 @@ describe("usage hover rows", () => {
     const rows = buildUsageHoverRows(
       [
         {
+          key: "antigravity",
           driver: ProviderDriverKind.make("antigravity"),
           label: "Antigravity",
           accentColor: "#445566",
@@ -95,6 +104,7 @@ describe("usage hover rows", () => {
           ],
         },
         {
+          key: "codex",
           driver: ProviderDriverKind.make("codex"),
           label: "Codex",
           windows: [window("primary", "session", 15)],
@@ -117,12 +127,14 @@ describe("usage hover rows", () => {
     const rows = buildUsageHoverRows(
       [
         {
+          key: "antigravity",
           driver: ProviderDriverKind.make("antigravity"),
           label: "Antigravity",
           accentColor: "#445566",
           windows: [window("3p-5h", "session", 20)],
         },
         {
+          key: "antigravity-2",
           driver: ProviderDriverKind.make("antigravity"),
           label: "Antigravity",
           usageColors: { "3p-5h": "#cc5500" },
