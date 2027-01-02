@@ -102,7 +102,7 @@ export function UsageModelDialog({
               {stats.map((stat) => (
                 <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
                   <dt className="text-xs text-muted-foreground">{stat.label}</dt>
-                  <dd className="text-2xl font-semibold text-foreground">{stat.value}</dd>
+                  <dd className="font-pixel text-2xl text-foreground">{stat.value}</dd>
                 </div>
               ))}
             </dl>

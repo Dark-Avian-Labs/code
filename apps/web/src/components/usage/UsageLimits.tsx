@@ -65,6 +65,14 @@ export function barColor(driver: ServerProvider["driver"]): string {
   return presentation?.color ?? "var(--foreground)";
 }
 
+export function LimitDots({ displayed, color }: { displayed: number; color: string }) {
+  return (
+    <div className="absolute inset-0 bg-muted-foreground/25 [mask-image:radial-gradient(circle,black_27%,transparent_40%)] [mask-repeat:round] [mask-size:7px_7px]">
+      <div className="h-full" style={{ width: `${displayed}%`, backgroundColor: color }} />
+    </div>
+  );
+}
+
 export function PaceIcon({ pace }: { readonly pace: LimitPace }) {
   const Icon = PACE[pace].icon;
   const m = useMessages();

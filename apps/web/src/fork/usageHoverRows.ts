@@ -23,6 +23,7 @@ const CURSOR_RANK: Record<string, number> = {
 };
 
 export interface UsageHoverAccount {
+  readonly key: string;
   readonly driver: ServerProvider["driver"];
   readonly label: string;
   readonly accentColor?: string | undefined;
@@ -36,6 +37,12 @@ export interface UsageHoverBar {
   readonly title: string;
   readonly displayed: number;
   readonly color: string | undefined;
+  readonly members: readonly {
+    key: string;
+    label: string;
+    window: ServerProviderUsageWindow;
+    color: string | undefined;
+  }[];
 }
 
 export interface UsageHoverRow {
@@ -83,7 +90,7 @@ function poolWindows(driver: string, accounts: readonly UsageHoverAccount[]) {
     {
       window: ServerProviderUsageWindow;
       usedSum: number;
-      count: number;
+      members: Array<UsageHoverBar["members"][number]>;
       color: string | undefined;
       accentColor: string | undefined;
     }
@@ -95,20 +102,26 @@ function poolWindows(driver: string, accounts: readonly UsageHoverAccount[]) {
         account.usageColors && Object.hasOwn(account.usageColors, window.id)
           ? normalizeHexColor(account.usageColors[window.id])
           : undefined;
+      const member = {
+        key: account.key,
+        label: account.label,
+        window,
+        color: explicitColor ?? accountAccent,
+      };
       const key = `${window.kind}:${window.id}`;
       const group = groups.get(key);
       if (!group) {
         groups.set(key, {
           window,
           usedSum: window.usedPercent,
-          count: 1,
+          members: [member],
           color: explicitColor,
           accentColor: accountAccent,
         });
         continue;
       }
       group.usedSum += window.usedPercent;
-      group.count += 1;
+      group.members.push(member);
       group.color ??= explicitColor;
       group.accentColor ??= accountAccent;
     }
@@ -116,8 +129,9 @@ function poolWindows(driver: string, accounts: readonly UsageHoverAccount[]) {
   return [...groups.values()]
     .map((group) => ({
       ...group.window,
-      usedPercent: Math.round(group.usedSum / group.count),
+      usedPercent: Math.round(group.usedSum / group.members.length),
       color: group.color ?? group.accentColor,
+      members: group.members,
     }))
     .sort(
       (left, right) =>
@@ -150,6 +164,7 @@ export function buildUsageHoverRows(
         title: window.label,
         displayed: usageLimitDisplayPercent(remainingPercent(window), showUsed),
         color: window.color,
+        members: window.members,
       })),
     });
   }
