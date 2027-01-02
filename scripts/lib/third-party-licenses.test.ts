@@ -138,4 +138,30 @@ describe("third-party license generation", () => {
       }),
     ).rejects.toThrow("does not include a license or notice file");
   });
+
+  it("resolves every production dependency notice for the workspace bundles", async () => {
+    const manifest = await generateThirdPartyLicenseManifest({
+      configFile: new URL("../../third-party-licenses.config.json", import.meta.url),
+      packageManifests: [
+        { bundle: "web", path: new URL("../../apps/web/package.json", import.meta.url) },
+        { bundle: "server", path: new URL("../../apps/server/package.json", import.meta.url) },
+        { bundle: "desktop", path: new URL("../../apps/desktop/package.json", import.meta.url) },
+      ],
+      bundleName: "web",
+    });
+
+    const byName = new Map(manifest.entries.map((entry) => [entry.name, entry]));
+    for (const name of [
+      "@iconify-json/devicon",
+      "@iconify-json/fluent-emoji-high-contrast",
+      "@iconify-json/ph",
+      "@lobehub/icons-static-svg",
+    ]) {
+      const entry = byName.get(name);
+      expect(entry).toBeDefined();
+      expect(entry?.license).toBe("MIT");
+      expect(entry?.noticeText).toContain("MIT License");
+      expect(entry?.noticeText).not.toContain("<copyright holders>");
+    }
+  });
 });

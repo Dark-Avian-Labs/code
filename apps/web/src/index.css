@@ -207,14 +207,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 /* The font tokens are declared outside the inline theme so utilities reference
    the variables and Settings -> Appearance can override them at runtime. The
    default stacks are mirrored in `appearanceFonts.ts`. */
-@font-face {
-  font-family: "Geist Pixel Grid";
-  src: url("/fonts/geist/GeistPixel-Grid.woff2") format("woff2");
-  font-display: swap;
-}
-
 @theme {
-  --font-pixel: "Geist Pixel Grid", monospace;
+  --font-pixel: "Geist Pixel Variable", monospace;
+  --font-pixel--font-variation-settings: "ELSH" 40;
   --color-usage-highlight: var(--color-orange-500);
   --font-sans:
     -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
