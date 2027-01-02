@@ -820,6 +820,34 @@
           "copyrights": ["Copyright (c) Microsoft Corporation"]
         }
       ]
+    },
+    {
+      "name": "@iconify-json/devicon",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) 2015 konpa"]
+      }
+    },
+    {
+      "name": "@iconify-json/fluent-emoji-high-contrast",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Microsoft Corporation."]
+      }
+    },
+    {
+      "name": "@iconify-json/ph",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) 2023 Phosphor Icons"]
+      }
+    },
+    {
+      "name": "@lobehub/icons-static-svg",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) 2023 LobeHub"]
+      }
     }
   ]
 }
